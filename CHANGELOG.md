@@ -5,6 +5,8 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and [Sem
 
 ## [Unreleased]
 
+## [5.3.0] - 2026-11-28
+
 ### Added
 - **Antigravity cache telemetry (`services/antigravity_cache.py`):** `--usage` shows cache-loss steps by cause, cache read by context band.
 - **Repeat-block escalation (`policies/repeat_deny.py`):** Repeat same-rule deny in 600 s adds a stop-and-report note (not retry denies).
