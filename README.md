@@ -122,6 +122,7 @@ Enforced by `tests/test_module_boundaries.py` and `tests/test_version_source.py`
 | `services/replay_benchmark.py` | Services | `--replay`, `--benchmark`, Schema v4 totals, hygiene. |
 | `services/mcp_inventory.py` | Services | Passive 4-harness MCP inventory, overlaps, `--probe`. |
 | `services/budget_advisor.py` | Services | Preamble measurements, `session_profiles`, advice. |
+| `services/antigravity_cache.py` | Services | Antigravity cache-loss causes, context bands. |
 | `services/token_usage.py` | Services | Incremental log reader (`token_usage.json` v3). |
 | `services/transcript_parsers.py` | Services | Stateless record parsers & UTC normalizer for 4 CLIs. |
 | `services/preamble_attribution.py` | Services | Instruction sizing, CLI/Desktop split, `sunset_verdict`. |

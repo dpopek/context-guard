@@ -26,6 +26,7 @@ from hooks.model_identity import (
     normalize_model_label,
     pinned_model,
 )
+from services import antigravity_cache
 from services.preamble_attribution import (
     CODEX_CLI_HARNESS,
     MalformedAttachment,
@@ -97,6 +98,7 @@ def empty_usage_state() -> dict[str, Any]:
         "backlog": {},
         "antigravity_coverage": {"planner": 0, "with_usage": 0},
         "antigravity_last_model": UNKNOWN_MODEL,
+        "antigravity_cache": {},
         "skipped_lines": 0,
         "saved_tokens_at_start": 0,
         "started_at": None,
@@ -154,6 +156,7 @@ def _normalise_usage_raw(raw: dict[str, Any]) -> dict[str, Any]:
         for harness, vals in state["preamble"].items()
         if isinstance(vals, list)
     }
+    state["antigravity_cache"] = antigravity_cache.normalise(state["antigravity_cache"])
     state["preamble_parts"] = [row for row in state["preamble_parts"] if isinstance(row, dict)]
     state["codex_preamble_parts"] = [row for row in state["codex_preamble_parts"] if isinstance(row, dict)]
     return state
@@ -420,6 +423,7 @@ def _reconcile_rewind(state: dict[str, Any], key: str, cursor: dict[str, Any], k
     folded_ag = cursor.get("folded_ag_coverage")
     if isinstance(folded_ag, dict) and isinstance(state.get("antigravity_coverage"), dict):
         _subtract_counts(state["antigravity_coverage"], folded_ag)
+    antigravity_cache.rollback(state, cursor)
     old_ids = _id_list(state["seen_ids"].pop(key, None))
     known.subtract(old_ids)
     for mid in old_ids:
@@ -486,6 +490,8 @@ def fold_jsonl_file(
             continue
         if harness == "claude":
             _note_claude_record(state, cursor, record, main_thread, seen, known, fallback_day)
+        elif harness == "antigravity":
+            antigravity_cache.note_record(cursor, record)
         event = _event_from(state, harness, record, cursor, default_model)
         if event is None:
             continue
@@ -504,6 +510,8 @@ def fold_jsonl_file(
         if not event.day:
             event = replace(event, day=fallback_day)
         add_event(state, event, cursor)
+        if harness == "antigravity":
+            antigravity_cache.fold_step(state, cursor, event, record)
         if first_main:
             measured = add_preamble(state, harness, event)
             cursor["preamble_done"] = True
