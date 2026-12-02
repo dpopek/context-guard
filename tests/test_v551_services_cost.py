@@ -1,4 +1,4 @@
-"""Tests for v5.5.1 retention keys, cross-poll turn cost seeds, Codex resets, and transcript-group cost caps."""
+"""Tests for retention keys, cross-poll turn cost seeds, Codex resets, and transcript-group cost caps."""
 
 from __future__ import annotations
 

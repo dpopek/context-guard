@@ -745,7 +745,7 @@ def fold_antigravity_step_metrics(
             pending_plan, loss_tokens, loss_transition = None, 0, ""
         elif m.plan_mode_marker is not None:
             pending_plan = m.plan_mode_marker
-        elif m.record_type == "USER_INPUT" and m.model:
+        elif m.record_type in ("USER_INPUT", "assistant") and m.model:
             latest_model = m.model
     return {
         "max_metric_step_idx": max_step,

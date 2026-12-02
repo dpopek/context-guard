@@ -325,20 +325,15 @@ def _advance_spool_step_and_model(ctx: _PostCtx, payload: dict[str, Any], call_i
         step_idx = ps
     elif step_idx <= 0:
         if ctx.sdir.is_dir() and int(snap.get("auto_step_seq") or 0) > 0:
-            step_idx = state_store.advance_session_step(ctx.sdir)
+            step_idx = state_store.advance_session_step(ctx.sdir, call_id)
         else:
             arch_floor = read_session_archived_max_step(ctx.out_p, ctx.outcomes_sess_id)
             with state_store.locked_state(ctx.sdir) as txn:
                 cur = int(txn.state.get("auto_step_seq") or 0)
                 nxt = (max(cur, arch_floor) if cur <= 0 else cur) + 1
                 txn.state["auto_step_seq"], txn.dirty, step_idx = nxt, True, nxt
+                state_store.record_spool_call_step(txn.state, call_id, nxt)
                 mod = mod or str(txn.state.get("model") or "")
-        if call_id and step_idx > 0:
-            with state_store.locked_state(ctx.sdir) as txn:
-                scs = {k: v for k, v in (txn.state.get("spool_call_steps") or {}).items() if isinstance(k, str) and isinstance(v, int)} if isinstance(txn.state.get("spool_call_steps"), dict) else {}
-                if len(scs) >= 32: scs = dict(list(scs.items())[-31:])
-                scs[call_id] = step_idx
-                txn.state["spool_call_steps"], txn.dirty = scs, True
     if not mod or mod == "unknown":
         tr = payload.get("transcript_path") or payload.get("transcriptPath")
         mod = model_identity.detect_model(ctx.harness, ctx.sess_id, tr if isinstance(tr, str) else None, state_dir=ctx.sdir)

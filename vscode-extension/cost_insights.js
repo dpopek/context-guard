@@ -271,8 +271,8 @@ function computeSunsetVerdict(norm, tokenUsage, outcomes) {
 }
 
 function coerceTurnCostEntry(entry) {
-  if (!entry || typeof entry !== "object" || typeof entry.usd === "boolean") return null;
-  const usd = Number(entry.usd);
+  if (!entry || typeof entry !== "object" || Array.isArray(entry) || typeof entry.usd !== "number") return null;
+  const usd = entry.usd;
   if (!Number.isFinite(usd) || usd < 0) return null;
   const k = typeof entry.k === "number" && Number.isInteger(entry.k) && entry.k >= 1 ? entry.k : 1;
   const model = typeof entry.model === "string" && entry.model.trim() ? entry.model.trim() : "unknown";
@@ -333,7 +333,8 @@ function attributeOutcomesWithCallJoin(outcomes, tokenUsage) {
       const outKey = pKey.slice(0, pKey.indexOf("\0"));
       const partUsd = sliceUsd * (pairW / totalW);
       perKeyCost[outKey] = (perKeyCost[outKey] || 0) + partUsd;
-      const h = outKey.slice(0, outKey.indexOf("|"));
+      const p1 = outKey.indexOf("|");
+      const h = p1 >= 0 ? outKey.slice(0, p1) : outKey;
       const tg = `${h}|${entry.model}`;
       const tm = perKeyTgroups[outKey] || (perKeyTgroups[outKey] = {});
       tm[tg] = (tm[tg] || 0) + partUsd;
@@ -341,11 +342,15 @@ function attributeOutcomesWithCallJoin(outcomes, tokenUsage) {
   }
   const out = {};
   for (const outKey of Object.keys(perKeyCalls).sort()) {
+    const rawTg = perKeyTgroups[outKey] || {};
+    const byTranscriptGroup = Object.fromEntries(
+      Object.entries(rawTg).map(([tg, val]) => [tg, Math.round(val * 1e8) / 1e8])
+    );
     out[outKey] = {
       matchedCalls: perKeyCalls[outKey],
       matchedCostUsd: Math.round((perKeyCost[outKey] || 0) * 1e8) / 1e8,
       matchedWeightedSteps: round6(perKeyWeight[outKey]),
-      byTranscriptGroup: perKeyTgroups[outKey] || {},
+      byTranscriptGroup,
     };
   }
   return out;
@@ -383,7 +388,7 @@ function summarizeOutcomesCostImpact(outcomes, tokenUsage) {
     totalMatchedCalls += matchedCalls;
     totalMatchedCost += matchedCost;
     const g = metrics[gKey], unpriced = resolveModelTariff(parts[1] || "unknown") === null;
-    if (unpriced && matchedCalls === 0 && w > 0) anyUnpriced = true;
+    if (unpriced && matchedCalls === 0) anyUnpriced = true;
     const canFallback = Boolean(g && g.meanEventCostUsd !== null && !unpriced);
     const fallbackUsd = remW > 0 && canFallback ? remW * g.meanEventCostUsd : 0;
     const isPriced = matchedCalls > 0 || canFallback;

@@ -161,7 +161,9 @@ def _read_safe_regular_json(target: Path) -> tuple[Any, str | None, str | None]:
             if not stat.S_ISREG(st.st_mode) or st.st_nlink > 1 or not same_file:
                 return None, "unsafe", "unsafe link"
             return json.loads(fh.read().decode("utf-8")), None, None
-    except (OSError, UnicodeDecodeError, ValueError, TypeError) as exc:
+    except OSError as exc:
+        return None, "io_error", str(exc)
+    except (UnicodeDecodeError, ValueError, TypeError) as exc:
         return None, "parse_error", str(exc)
 
 
@@ -347,7 +349,7 @@ def check_pilot_readiness(
 
     hooks_ok = (
         bool(hooks_info.get("ok"))
-        and (out_spool_mode not in ("active", "shadow") or bool(hooks_info.get("spool_hook_ok", True)))
+        and bool(hooks_info.get("spool_hook_ok", True))
         and ("codex_hooks_feature_disabled" not in (hooks_info.get("drift_codes") or ()))
     )
     hooks_info["ok"] = hooks_ok

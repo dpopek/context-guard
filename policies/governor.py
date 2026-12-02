@@ -620,7 +620,7 @@ def _load_verified_disk_evidence_gate(gate_path: Path, clean_harness: str) -> bo
     tier = parsed.get("tier")
     if tier not in ("small_live_pilot", "release_evaluation"):
         return False
-    if tier == "release_evaluation" and parsed.get("statistical_proof") is False:
+    if tier == "release_evaluation" and parsed.get("statistical_proof") is not True:
         return False
     verdict = parsed.get("gate_verdict")
     if not isinstance(verdict, Mapping) or verdict.get("ok") is not True:

@@ -136,6 +136,14 @@ def test_pilot_readiness_schema_version_config_hooks_and_load_runs_toctou(
     assert r_bad_spool["checks"]["spool_healthy"] is False
     assert r_bad_spool["checks"]["hooks_registered"] is False and r_bad_spool["hooks"]["ok"] is False
 
+    # Stale spool matcher in Claude settings must fail hooks_registered even when output_spool == "off"
+    cl_p.write_text(json.dumps({"hooks": {
+        "PreToolUse": [{"matcher": "Read|Bash", "hooks": [{"type": "command", "command": f"python3 {pre_script} --harness claude"}]}],
+        "PostToolUse": [{"matcher": "Bash|mcp__.*", "hooks": [{"type": "command", "command": f"python3 {post_script} --harness claude"}]}],
+    }}), encoding="utf-8")
+    r_off_stale = check_pilot_readiness("claude", runtime_cfg={"optimizers": {"output_spool": "off"}}, state_dir=sdir)
+    assert r_off_stale["checks"]["hooks_registered"] is False and r_off_stale["hooks"]["spool_hook_ok"] is False
+
     # Codex drift_codes "codex_hooks_feature_disabled" blocks hooks_registered
     cx_p = isolated_user_env / ".codex" / "hooks.json"
     cx_p.parent.mkdir(parents=True, exist_ok=True)
@@ -188,6 +196,8 @@ def test_governor_disk_gate_hardening_and_toctou(tmp_path: Path, monkeypatch: py
         {**_valid_gate_doc(), "schema_version": 2},
         {**_valid_gate_doc(), "environment": {**_valid_gate_doc()["environment"], "harness_build_id": "offline-replay"}},
         {**_valid_gate_doc(), "tier": "release_evaluation", "statistical_proof": False},
+        {k: v for k, v in {**_valid_gate_doc(), "tier": "release_evaluation"}.items() if k != "statistical_proof"},
+        {**_valid_gate_doc(), "tier": "release_evaluation", "statistical_proof": None},
     ):
         gpath.write_text(json.dumps(bad_doc), encoding="utf-8")
         assert evaluate_governor("claude", runtime_cfg=cfg, state_dir=sdir)["evidence_gate_passed"] is False

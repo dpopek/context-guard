@@ -27,8 +27,8 @@ from hooks.session_lifecycle import invalidate_mutated_paths, prune_state_on_rew
 from hooks.shell_parser import (CLI_REWRITE_HEADER_CAPS, cli_rewrite_rule_for, command_uses_rtk, extract_outline_pull_targets,  # noqa: E402 -- sys.path setup precedes local imports
                                 extract_shell_read_targets, is_bounded_shell_read, is_outline_pull, rewrite_quiet_cli_flags)
 from hooks.state_store import (StatePersistenceError, advance_session_step, emit_json_and_sanitize_stdio,  # noqa: E402 -- sys.path setup precedes local imports
-                               enqueue_pending_cli_rewrite, locked_state, outcomes_session_id, resolve_state_dir,
-                               run_telemetry_safely, state_file_in)
+                               enqueue_pending_cli_rewrite, locked_state, outcomes_session_id, record_spool_call_step,
+                               resolve_state_dir, run_telemetry_safely, state_file_in)
 from hooks.telemetry import (DEFAULT_SHADOW_PATH, estimate_slice_bytes, invalidate_shadow_ledger,  # noqa: E402 -- sys.path setup precedes local imports
                              record_credit_reversal, record_file_read_outcome, record_telemetry_count,
                              record_telemetry_event, shadow_path_for)
@@ -72,14 +72,20 @@ def _format_deny_safely(dec: dict[str, Any], norm: NormalizedToolCall, fallback:
     try: return format_pre_tool_output(dec, norm)
     except Exception: return _static_harness_deny_output(norm.harness, str(dec.get("reason") or fallback))
 
-def _memoize_session_model(state_dir_path: Path, norm: NormalizedToolCall, transcript_path: str | None, step_hint: int = 1) -> str:
+def _memoize_session_model(
+    state_dir_path: Path, norm: NormalizedToolCall, transcript_path: str | None, step_hint: int = 1, call_id: str = "",
+) -> str:
     try:
         with locked_state(state_dir_path) as txn:
             prev = (txn.state.get("model"), txn.state.get("model_step"))
             raw_seq = txn.state.get("auto_step_seq")
             auto_seq = raw_seq if isinstance(raw_seq, int) and not isinstance(raw_seq, bool) else 0
             eff_step = step_hint if step_hint > 0 else max(1, auto_seq)
-            if norm.harness != "antigravity" and step_hint <= 0 and auto_seq == 0: txn.state["auto_step_seq"], txn.dirty = eff_step, True
+            if norm.harness != "antigravity" and step_hint <= 0:
+                if auto_seq == 0: txn.state["auto_step_seq"], txn.dirty = eff_step, True
+                if call_id and eff_step > 0:
+                    record_spool_call_step(txn.state, call_id, eff_step)
+                    txn.dirty = True
             model = model_identity.memoize_model(norm.harness, norm.session_id, transcript_path, txn.state, eff_step, state_dir=state_dir_path)
             if (txn.state.get("model"), txn.state.get("model_step")) != prev: txn.dirty = True
     except OSError:
@@ -399,7 +405,7 @@ def evaluate_hook(payload: dict[str, Any], state_dir: str | None = None, cli_har
                         output = _allow({"decision": "allow", "overwrite": {**pack_ow, **cand_ow} if pack_ow else cand_ow}, norm)
                         def _rec_cli() -> None:
                             record_telemetry_count(norm.harness, "cli_rewrites", stats_path)
-                            mod = _memoize_session_model(state_dir_path, norm, transcript_path, cur_cmd_step)
+                            mod = _memoize_session_model(state_dir_path, norm, transcript_path, cur_cmd_step, call_id=(eff_cid or "") if cur_cmd_step <= 0 else "")
                             cli_step = cur_cmd_step or (1 if norm.harness != "antigravity" else 0)
                             cli_sig_val = compute_command_signature(orig_norm.original_tool_name or "Bash", cmd_line)
                             if (rule := cli_rewrite_rule_for(cmd_line, rewritten)) in CLI_REWRITE_HEADER_CAPS:

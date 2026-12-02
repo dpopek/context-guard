@@ -164,3 +164,22 @@ def test_summarize_outcomes_cost_impact_matches_python_when_hook_model_diverges(
                 assert js_row[f] == py_row[f]
             for af in ("weighted_intervention_steps", "estimated_associated_model_cost_usd", "matched_cost_usd"):
                 assert js_row[af] == pytest.approx(py_row[af])
+
+
+def test_cost_insights_rejects_null_empty_usd_and_matches_zero_weight_unpriced() -> None:
+    out_zero = {"schema_version": 4, "by_key": {"claude|custom-unpriced|outline": {"total": 1, "applied": 1, "weighted_turns": 0.0}}, "step_ledger": {"s:1": [{"event_id": "c1:outline", "key": "claude|custom-unpriced|outline"}]}}
+    bad_usage = {"totals": {}, "recent_turn_costs": {"claude|c1": {"usd": None, "k": 1}, "claude|c2": {"usd": "", "k": 1}, "claude|c3": ["bad"]}}
+    script = (
+        'const path=require("path"),ci=require(path.resolve(process.argv[1],"cost_insights.js"));'
+        'console.log(JSON.stringify(ci.summarizeOutcomesCostImpact(JSON.parse(process.argv[2]),JSON.parse(process.argv[3]))));'
+    )
+    js_res = _run_node(script, str(EXT_DIR), json.dumps(out_zero), json.dumps(bad_usage))
+    py_res = compute_associated_model_costs(out_zero, bad_usage)
+    assert js_res["matched_calls"] == py_res["matched_calls"] == 0
+    assert js_res["matched_cost_usd"] == py_res["matched_cost_usd"] == 0
+    assert js_res["attribution_method"] == py_res["attribution_method"] == "unpriced"
+    assert js_res["unpriced"] is True
+    assert js_res["estimated_associated_model_cost_usd"] is None and py_res["estimated_associated_model_cost_usd"] is None
+    assert js_res["by_key"]["claude|custom-unpriced|outline"]["unpriced"] is True
+    assert js_res["by_key"]["claude|custom-unpriced|outline"]["attribution_method"] == "unpriced"
+

@@ -135,7 +135,7 @@ def _reconcile_windows(
 ) -> bool:
     if not (ledger_path or DEFAULT_OUTCOMES_PATH).is_file():
         return False
-    sub_prefix = f"{session_id}#sub:" if (include_subagents and "#sub:" not in session_id) else ""
+    sub_prefix = f"{session_id}#sub:" if (bool(session_id) and include_subagents and "#sub:" not in session_id) else ""
 
     def _step(st: dict[str, Any], _key: str) -> bool:
         mutated = False

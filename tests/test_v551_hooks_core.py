@@ -98,6 +98,15 @@ def test_contracts_assistant_prefilter_and_same_step_ctrl_dedupe(tmp_path: Path)
     c3 = fold_antigravity_step_metrics([AntigravityStepMetrics("SYSTEM_MESSAGE", 5, plan_mode_marker="on")], (), prev_cursor=c2)
     assert c3["pending_plan_mode"] is None
 
+    # Assistant record updates folded latest_model and triggers model-switch cache loss on next PLANNER_RESPONSE.
+    c_asst = fold_antigravity_step_metrics([
+        AntigravityStepMetrics("PLANNER_RESPONSE", 1, input_tokens=1000, cache_read_tokens=90000, context_tokens=91000, model="claude-sonnet-4-6"),
+        AntigravityStepMetrics("assistant", 2, model="claude-opus-5-5"),
+    ], ())
+    assert c_asst["latest_model"] == "claude-opus-5-5"
+    c_sw = fold_antigravity_step_metrics([AntigravityStepMetrics("PLANNER_RESPONSE", 3, input_tokens=4000, cache_read_tokens=0, context_tokens=4000, model="claude-sonnet-4-6")], (), prev_cursor=c_asst)
+    assert c_sw["plan_mode_transition"] == "claude-opus-5-5->claude-sonnet-4-6" and c_sw["plan_mode_loss_tokens"] == 4000
+
 
 def test_advance_session_step_spool_call_steps_and_cli_queue_filter(
     isolated_user_env: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
@@ -158,6 +167,22 @@ def test_advance_session_step_spool_call_steps_and_cli_queue_filter(
     )
     assert read_session_state(sd)["spool_call_steps"]["c-mcp"] == 3
 
+    # Fresh non-existent state_dir first call CLI rewrite persists spool_call_steps[cid]=1 and PostToolUse reuses step 1.
+    fresh_sd = tmp_path / "sd_fresh"
+    pre_tool_use.evaluate_hook(
+        {"session_id": "s-fresh", "tool_use_id": "c-first", "tool_name": "Bash", "tool_input": {"command": "pytest tests/"}, "permission_mode": "bypassPermissions", "cwd": str(tmp_path)},
+        state_dir=str(fresh_sd), cli_harness="claude",
+    )
+    st_first = read_session_state(fresh_sd)
+    assert st_first["auto_step_seq"] == 1 and st_first["spool_call_steps"] == {"c-first": 1}
+    post_tool_use.handle_post_tool_use(
+        "claude",
+        {"hook_event_name": "PostToolUse", "session_id": "s-fresh", "tool_use_id": "c-first", "tool_name": "Bash", "tool_input": {"command": "pytest tests/"}, "tool_response": {"stdout": big_out, "stderr": ""}, "cwd": str(tmp_path)},
+        state_dir=str(fresh_sd),
+    )
+    assert read_session_state(fresh_sd)["auto_step_seq"] == 1
+    assert "s-fresh:1" in read_outcomes_ledger(fresh_sd)["step_ledger"]
+
 
 def test_shell_edit_bypasses_repo_ignored_segments_and_ln_targets(tmp_path: Path) -> None:
     ws = tmp_path / "ws"
@@ -186,6 +211,10 @@ def test_shell_edit_bypasses_repo_ignored_segments_and_ln_targets(tmp_path: Path
     assert dec_src is not None and dec_src.decision == "deny"
     for ignored_rel in (".venv/lib/mod.py", "node_modules/pkg/index.js", "__pycache__/a.pyc", "dist/out.js", "build/gen.py", ".git/config"):
         assert evaluate_shell_edit_guard(_ctx(f"echo x > {ignored_rel}"), "active") is None
+    wt = tmp_path / "wt_repo"
+    wt.mkdir()
+    (wt / ".git").write_text("gitdir: ../repo/.git/worktrees/wt\n", encoding="utf-8")
+    assert evaluate_shell_edit_guard(PolicyContext("claude", "c1", "run_command", {"CommandLine": "echo x > .git"}, (), "Bash", {"command": "echo x > .git"}, str(wt), "s1", 1, str(wt), {}, None, {}, "echo x > .git"), "active") is None
 
     # cli_mutation (ln/rm) invalidates read cache without inflating shell_edit_bypasses; inline_or_redir does record bypass.
     sd = tmp_path / "sd_byp"

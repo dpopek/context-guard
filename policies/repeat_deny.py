@@ -112,7 +112,10 @@ def _is_existing_git_repo_file(path_str: str) -> bool:
     try:
         if not os.path.isfile(path_str):
             return False
-        cur = os.path.dirname(os.path.abspath(path_str))
+        abs_path = os.path.abspath(path_str)
+        if os.path.basename(abs_path) == ".git":
+            return False
+        cur = os.path.dirname(abs_path)
         segments: list[str] = []
         while cur:
             base = os.path.basename(cur)
