@@ -86,7 +86,7 @@ function buildTooltipMarkdown(MarkdownStringCls, version, stats, updateLine = ""
     norm.installedAt ? String(norm.installedAt).slice(0, 16).replace("T", " ") : "unknown"
   );
 
-  md.appendMarkdown(`### $(shield) Context-Guard v${safeVer} — \`-${formatCompactTokens(savedTok)} tok\` (**-${pct}%**)\n\n`);
+  md.appendMarkdown(`### $(shield) Context-Guard v${safeVer} — \`${formatCompactTokens(savedTok)} tok\` (**${pct}%**)\n\n`);
   md.appendMarkdown(
     `\`${gauge}\` &nbsp; **API Savings:** \`≈$${costUsd}\` *(${COST_BASIS_NOTE})* &nbsp;&bull;&nbsp; **Ctx Windows (200k):** \`~${ctxWindows}x\` *(since ${installedAt})*\n\n`
   );
@@ -104,7 +104,7 @@ function buildTooltipMarkdown(MarkdownStringCls, version, stats, updateLine = ""
     const fullLabel = EVENT_FULL_LABELS[lastEv.kind] || "Guard Intervention";
     const hName = escapeMarkdownCodeSpan(lastEv.harness || "agent");
     md.appendMarkdown(
-      `$(zap) **Last Hit:** ${fullLabel} (\`-${formatCompactTokens(lastEv.savedTokens)} tok\` via \`${hName}\`)\n\n`
+      `$(zap) **Last Hit:** ${fullLabel} (\`${formatCompactTokens(lastEv.savedTokens)} tok\` via \`${hName}\`)\n\n`
     );
   }
   md.appendMarkdown(`| Protection Layer | Hits |\n|---|---:|\n`);
@@ -124,7 +124,7 @@ function buildTooltipMarkdown(MarkdownStringCls, version, stats, updateLine = ""
     const hPctNum = hObj.reductionPct;
     const hGauge = formatBlockGauge(hPctNum, 5);
     md.appendMarkdown(
-      `| \`${escapeMarkdownCodeSpan(h)}\` | -${formatCompactTokens(hObj.savedTokens)} | \`${hGauge}\` **-${hPctNum.toFixed(1)}%** |\n`
+      `| \`${escapeMarkdownCodeSpan(h)}\` | ${formatCompactTokens(hObj.savedTokens)} | \`${hGauge}\` **${hPctNum.toFixed(1)}%** |\n`
     );
   }
   md.appendMarkdown(
@@ -155,7 +155,7 @@ function renderSidebarHtml(version, stats, insights = null) {
       return `<div class="h-item">
         <div class="h-header">
           <span class="h-name">${escapeHtml(h)} <span class="h-hits">(${hObj.hits})</span></span>
-          <span class="h-val">-${formatCompactTokens(hObj.savedTokens)} <strong>-${hPctNum.toFixed(1)}%</strong></span>
+          <span class="h-val">${formatCompactTokens(hObj.savedTokens)} <strong>${hPctNum.toFixed(1)}%</strong></span>
         </div>
         <div class="bar-bg"><div class="bar-fill" style="width:${hPctNum}%"></div></div>
       </div>`;
@@ -233,13 +233,13 @@ ${WEBVIEW_CSP_META}
         <circle class="donut-fg" cx="41" cy="41" r="${radius}"></circle>
       </svg>
       <div class="donut-center">
-        <span class="donut-pct">-${pct}%</span>
+        <span class="donut-pct">${pct}%</span>
         <span class="donut-lbl">Saved</span>
       </div>
     </div>
     <div class="hero-right">
       <div class="hero-title">🛡️ Context-Guard v${safeVer}</div>
-      <div class="hero-tokens">-${formatCompactTokens(savedTok)} tok</div>
+      <div class="hero-tokens">${formatCompactTokens(savedTok)} tok</div>
       <span class="cost-pill" title="${escapeHtml(COST_BASIS_NOTE)}">≈$${costUsd} saved (approx.)</span>
     </div>
   </div>
@@ -277,7 +277,7 @@ function renderWebviewHtml(version, stats, insights = null) {
       const hObj = norm.harnesses[h];
       const hPctNum = hObj.reductionPct;
       const hGauge = formatBlockGauge(hPctNum, 5);
-      return `<tr><td><code>${escapeHtml(h)}</code></td><td>${hObj.hits.toLocaleString()}</td><td>${hObj.baselineTokens.toLocaleString()}</td><td>-${hObj.savedTokens.toLocaleString()}</td><td><code>${hGauge}</code> <strong>-${hPctNum.toFixed(1)}%</strong></td></tr>`;
+      return `<tr><td><code>${escapeHtml(h)}</code></td><td>${hObj.hits.toLocaleString()}</td><td>${hObj.baselineTokens.toLocaleString()}</td><td>${hObj.savedTokens.toLocaleString()}</td><td><code>${hGauge}</code> <strong>${hPctNum.toFixed(1)}%</strong></td></tr>`;
     })
     .join("");
 
@@ -347,8 +347,8 @@ ${WEBVIEW_CSP_META}
   <h1>🛡️ Context-Guard v${safeVer} — Cumulative Token Savings</h1>
   <p>Installed since: <code>${escapeHtml(norm.installedAt || "N/A")}</code> &bull; Last updated: <code>${escapeHtml(norm.updatedAt || "N/A")}</code></p>
   <div class="cards">
-    <div class="card"><div class="label">Tokens Saved</div><div class="value accent">-${savedTok.toLocaleString()} (${formatCompactTokens(savedTok)})</div></div>
-    <div class="card"><div class="label">Overall Reduction</div><div class="value accent">-${pct}%</div></div>
+    <div class="card"><div class="label">Tokens Saved</div><div class="value accent">${savedTok.toLocaleString()} (${formatCompactTokens(savedTok)})</div></div>
+    <div class="card"><div class="label">Overall Reduction</div><div class="value accent">${pct}%</div></div>
     <div class="card"><div class="label">API Cost Saved (approx.)</div><div class="value accent">≈$${costUsd}</div><div class="label">${escapeHtml(COST_BASIS_NOTE)}</div></div>
     <div class="card"><div class="label">Baseline vs Actual</div><div class="value">${formatCompactTokens(baseTok)} &rarr; ${formatCompactTokens(actualTok)}</div></div>${v4Cards}
   </div>

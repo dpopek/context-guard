@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from dataclasses import dataclass
 import json
 import os
 from pathlib import Path, PurePath
@@ -20,8 +21,9 @@ from services.codex_toml import sync_codex_config_toml
 from services.harness_status import (
     CLAUDE_MATCHER, CODEX_MATCHER, CODEX_POST_MATCHER, CURSOR_MATCHER, CURSOR_POST_MATCHER,
     DEFAULT_CLAUDE_SETTINGS, DEFAULT_CODEX_HOOKS, DEFAULT_CURSOR_HOOKS,
-    check_status as check_harness_status, claude_post_hook_groups, cursor_post_matcher,
-    merge_harness_matcher, native_fail_closed_hook_extras, verify_harness_hooks, without_cg_handlers,
+    check_status as check_harness_status, claude_post_hook_groups, cursor_post_matcher, cursor_pre_matcher,
+    is_cursor_post_failure_configured, merge_harness_matcher, native_fail_closed_hook_extras,
+    verify_harness_hooks, without_cg_handlers,
 )
 from services.instruction_block import (
     BUDGET_SHIM_MARKER, BUDGET_SHIM_NAME, CG_SHIM_MARKER, CG_SHIM_NAME,
@@ -245,12 +247,30 @@ def _update_nested_hooks_json(
     return ("updated", data)
 
 
+@dataclass(frozen=True)
+class _CursorHookSpecs:
+    """Managed hook commands and matchers written into Cursor hooks.json."""
+
+    pre_cmd: str | None = None
+    compact_cmd: str | None = None
+    post_cmd: str | None = None
+    pre_matcher: str = CURSOR_MATCHER
+    post_matcher: str = CURSOR_POST_MATCHER
+    post_failure_cmd: str | None = None
+    post_failure_matcher: str | None = None
+    pre_entry_extra: dict[str, Any] | None = None
+
+
 def _update_cursor_hooks_json(
-    cfg_path: Path, pre_cmd: str | None, compact_cmd: str | None, dry_run: bool = False,
-    post_cmd: str | None = None, pre_matcher: str = CURSOR_MATCHER, extra_hooks: Sequence[InstallerHookSpec] = (),
-    managed_cmds: frozenset[str] = frozenset(), managed_frags: tuple[tuple[str, ...], ...] = (),
-    managed_events: frozenset[str] = frozenset(), pre_entry_extra: dict[str, Any] | None = None,
-    post_matcher: str = CURSOR_POST_MATCHER, journal: RollbackJournal | None = None,
+    cfg_path: Path,
+    cursor_hooks: _CursorHookSpecs,
+    *,
+    dry_run: bool = False,
+    extra_hooks: Sequence[InstallerHookSpec] = (),
+    managed_cmds: frozenset[str] = frozenset(),
+    managed_frags: tuple[tuple[str, ...], ...] = (),
+    managed_events: frozenset[str] = frozenset(),
+    journal: RollbackJournal | None = None,
 ) -> str:
     if not cfg_path.exists():
         return "skipped (not found)"
@@ -266,7 +286,7 @@ def _update_cursor_hooks_json(
         hooks_root = {}
         data["hooks"] = hooks_root
 
-    events_to_clean = ("preToolUse", "preCompact", "postToolUse", "sessionStart", "stop", *sorted(managed_events | {s.event_name for s in extra_hooks}))
+    events_to_clean = ("preToolUse", "preCompact", "postToolUse", "postToolUseFailure", "sessionStart", "stop", *sorted(managed_events | {s.event_name for s in extra_hooks}))
     for evt_key in dict.fromkeys(events_to_clean):
         if isinstance((existing := hooks_root.get(evt_key)), list):
             filtered = without_cg_handlers(existing, managed_cmds, managed_frags)
@@ -275,12 +295,25 @@ def _update_cursor_hooks_json(
             else:
                 hooks_root.pop(evt_key, None)
 
-    if pre_cmd is not None:
-        hooks_root.setdefault("preToolUse", []).append({"command": pre_cmd, "matcher": pre_matcher, **(pre_entry_extra or {})})
-    if compact_cmd is not None:
-        hooks_root.setdefault("preCompact", []).append({"command": compact_cmd})
-    if post_cmd is not None:
-        hooks_root.setdefault("postToolUse", []).append({"command": post_cmd, "matcher": post_matcher})
+    if cursor_hooks.pre_cmd is not None:
+        hooks_root.setdefault("preToolUse", []).append(
+            {"command": cursor_hooks.pre_cmd, "matcher": cursor_hooks.pre_matcher, **(cursor_hooks.pre_entry_extra or {})}
+        )
+    if cursor_hooks.compact_cmd is not None:
+        hooks_root.setdefault("preCompact", []).append({"command": cursor_hooks.compact_cmd})
+    if cursor_hooks.post_cmd is not None:
+        hooks_root.setdefault("postToolUse", []).append(
+            {"command": cursor_hooks.post_cmd, "matcher": cursor_hooks.post_matcher}
+        )
+    eff_post_failure_cmd = (
+        cursor_hooks.post_failure_cmd
+        if cursor_hooks.post_failure_cmd is not None
+        else (f"{cursor_hooks.post_cmd} --event PostToolUseFailure" if cursor_hooks.post_cmd is not None else None)
+    )
+    if eff_post_failure_cmd is not None:
+        hooks_root.setdefault("postToolUseFailure", []).append(
+            {"command": eff_post_failure_cmd, "matcher": cursor_hooks.post_failure_matcher or cursor_hooks.post_matcher}
+        )
     for spec in extra_hooks:
         entry: dict[str, Any] = {"command": spec.command}
         if spec.matcher is not None:
@@ -448,13 +481,14 @@ def install_all(
         session_end_script = format_hook_script_path(Path(plugin_root) / "hooks" / "session_end.py")
 
         pack_matchers, pack_hooks, managed_cmds, managed_frags, managed_events = _collect_pack_contributions(py_cmd, workspace_root=workspace_root)
-        claude_matcher = merge_harness_matcher(CLAUDE_MATCHER, pack_matchers.get("claude", ()))
-        cursor_matcher = merge_harness_matcher(CURSOR_MATCHER, pack_matchers.get("cursor", ()))
-        codex_matcher = merge_harness_matcher(CODEX_MATCHER, pack_matchers.get("codex", ()), regex_anchored=True)
-        claude_post_cmd = f"{py_cmd} {post_script} --harness claude"
         runtime_cfg = load_runtime_config()
         opt_mode = str(runtime_cfg.get("optimizers", {}).get("output_spool", "off"))
         mcp_mode = str(runtime_cfg.get("integrations", {}).get("cursor_spool_mcp", "off"))
+        claude_matcher = merge_harness_matcher(CLAUDE_MATCHER, pack_matchers.get("claude", ()))
+        cursor_matcher = merge_harness_matcher(cursor_pre_matcher(opt_mode), pack_matchers.get("cursor", ()))
+        codex_matcher = merge_harness_matcher(CODEX_MATCHER, pack_matchers.get("codex", ()), regex_anchored=True)
+        claude_post_cmd = f"{py_cmd} {post_script} --harness claude"
+        cursor_post_cmd = f"{py_cmd} {post_script} --harness cursor"
         claude_pre_extra, cursor_pre_extra = native_fail_closed_hook_extras(
             runtime_cfg, claude_version=claude_version,
             probe_claude_fn=(probe_claude_cli_version if claude_settings_path.exists() else None),
@@ -469,13 +503,25 @@ def install_all(
             extra_hooks=pack_hooks.get("claude", ()), managed_cmds=managed_cmds, managed_frags=managed_frags,
             managed_events=managed_events, pre_handler_extra=claude_pre_extra, journal=j_arg,
         )
+        cursor_post_matcher_val = cursor_post_matcher(opt_mode)
         cursor_status = _update_cursor_hooks_json(
-            cursor_hooks_path, pre_cmd=f"{py_cmd} {pre_script} --harness cursor",
-            compact_cmd=f"{py_cmd} {compact_script} --harness cursor", dry_run=dry_run,
-            post_cmd=f"{py_cmd} {post_script} --harness cursor", pre_matcher=cursor_matcher,
-            post_matcher=cursor_post_matcher(opt_mode), extra_hooks=pack_hooks.get("cursor", ()),
-            managed_cmds=managed_cmds, managed_frags=managed_frags, managed_events=managed_events,
-            pre_entry_extra=cursor_pre_extra, journal=j_arg,
+            cursor_hooks_path,
+            _CursorHookSpecs(
+                pre_cmd=f"{py_cmd} {pre_script} --harness cursor",
+                compact_cmd=f"{py_cmd} {compact_script} --harness cursor",
+                post_cmd=cursor_post_cmd,
+                pre_matcher=cursor_matcher,
+                post_matcher=cursor_post_matcher_val,
+                post_failure_cmd=f"{cursor_post_cmd} --event PostToolUseFailure",
+                post_failure_matcher=cursor_post_matcher_val,
+                pre_entry_extra=cursor_pre_extra,
+            ),
+            dry_run=dry_run,
+            extra_hooks=pack_hooks.get("cursor", ()),
+            managed_cmds=managed_cmds,
+            managed_frags=managed_frags,
+            managed_events=managed_events,
+            journal=j_arg,
         )
         codex_status, codex_data = _update_nested_hooks_json(
             codex_hooks_path, pre_cmd=f"{py_cmd} {pre_script} --harness codex", pre_matcher=codex_matcher,
@@ -557,7 +603,7 @@ def uninstall_all(
         managed_cmds=managed_cmds, managed_frags=managed_frags, managed_events=managed_events,
     )
     cursor_status = _update_cursor_hooks_json(
-        cursor_hooks_path, None, None, dry_run=dry_run, managed_cmds=managed_cmds, managed_frags=managed_frags, managed_events=managed_events,
+        cursor_hooks_path, _CursorHookSpecs(), dry_run=dry_run, managed_cmds=managed_cmds, managed_frags=managed_frags, managed_events=managed_events,
     )
     codex_status, codex_data = _update_nested_hooks_json(
         codex_hooks_path, None, None, None, dry_run=dry_run, managed_cmds=managed_cmds, managed_frags=managed_frags, managed_events=managed_events,
@@ -600,4 +646,5 @@ def check_status(
     status["cg_budget_shim"] = shim_installed(eff_bin, shim_name=BUDGET_SHIM_NAME, marker=BUDGET_SHIM_MARKER)
     status["cg_eval_shim"] = shim_installed(eff_bin, shim_name=EVAL_SHIM_NAME, marker=EVAL_SHIM_MARKER)
     status["cursor_spool_mcp"] = is_cursor_spool_mcp_configured(_resolve_cursor_mcp_path(eff_cu, cursor_mcp_path))
+    status["cursor_post_tool_use_failure"] = is_cursor_post_failure_configured(eff_cu)
     return status

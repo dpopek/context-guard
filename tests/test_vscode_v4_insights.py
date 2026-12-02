@@ -487,7 +487,7 @@ console.log(JSON.stringify({
     assert res["compactInf"] == "0"
     assert res["idleInf"] == "$(shield) 0 tok · 0%"
     assert res["idleBool"] == "$(shield) 0 tok · 0%"
-    assert res["pulseInf"] == "$(zap) -0 (Outline) · 0%"
+    assert res["pulseInf"] == "$(zap) 0 (Outline) · 0%"
     assert res["ctxInf"] == "0.0"
     assert res["gaugeInf"] == "▱▱▱▱▱"
     assert res["costInf"] == "0.00"

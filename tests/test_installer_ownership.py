@@ -169,6 +169,8 @@ def test_workspace_session_start_and_stop_hooks_installed_idempotently_keeping_s
     first_codex = codex.read_text(encoding="utf-8")
     first_toml = toml.read_text(encoding="utf-8")
     assert "mcp__acme__.*" in first_claude
+    assert "mcp__acme__.*" in first_cursor
+    assert "MCP:.*" not in first_cursor
     assert "mcp__acme__.*" in first_codex
 
     # Re-running install_all deduplicates and produces byte-identical configs
@@ -455,6 +457,68 @@ def test_build_vscode_file_uri_location_hook_quoting_and_lazy_plugin_root(
         codex_config_path=tmp_path / "missing_config.toml",
     )
     assert str(lazy_root.resolve()).replace("\\", "/") in claude_cfg.read_text(encoding="utf-8")
+
+
+def test_cursor_matchers_gated_pre_mcp_post_failure_and_antigravity_hooks_json(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import re
+    from hooks import config as guard_config
+    from services import harness_status, installer_service
+
+    plugin_root = Path(__file__).resolve().parent.parent
+    hooks_data = json.loads((plugin_root / "hooks.json").read_text(encoding="utf-8"))
+    ag_post_matcher = hooks_data["context-guard"]["PostToolUse"][0]["matcher"]
+    assert re.search(ag_post_matcher, "call_mcp_tool")
+    assert re.search(ag_post_matcher, "mcp_github_get_issue")
+
+    for tool in ("Delete", "ApplyPatch", "apply_patch", "MultiEdit", "NotebookRead", "NotebookEdit", "delete_file"):
+        assert re.search(harness_status.CURSOR_MATCHER, tool)
+        assert re.search(harness_status.CURSOR_POST_MATCHER, tool)
+    assert not re.search(harness_status.cursor_pre_matcher("off"), "MCP:fetch")
+    assert re.search(harness_status.cursor_pre_matcher("active"), "MCP:fetch")
+    assert re.search(harness_status.cursor_pre_matcher("shadow"), "mcp__spool__get")
+
+    cfg_file = tmp_path / "cg_config.json"
+    cfg_file.write_text(json.dumps({"optimizers": {"output_spool": "off"}}), encoding="utf-8")
+    monkeypatch.setenv("CONTEXT_GUARD_CONFIG_PATH", str(cfg_file))
+    guard_config.clear_config_cache()
+
+    claude_cfg, cursor_cfg = tmp_path / "claude.json", tmp_path / "cursor.json"
+    codex_cfg, codex_toml = tmp_path / "codex.json", tmp_path / "config.toml"
+    for p, txt in ((claude_cfg, "{}\n"), (codex_cfg, "{}\n"), (codex_toml, 'model = "gpt-5"\n')):
+        p.write_text(txt, encoding="utf-8")
+    cursor_cfg.write_text(
+        json.dumps({"version": 1, "hooks": {"postToolUseFailure": [{"command": FOREIGN}]}}),
+        encoding="utf-8",
+    )
+
+    installer_service.install_all(plugin_root, claude_cfg, cursor_cfg, codex_cfg, codex_toml)
+    cu_off = json.loads(cursor_cfg.read_text(encoding="utf-8"))["hooks"]
+    assert "MCP:.*" not in cu_off["preToolUse"][0]["matcher"]
+    assert len(cu_off["postToolUseFailure"]) == 2
+    cg_fail = [e for e in cu_off["postToolUseFailure"] if "post_tool_use.py" in e["command"]][0]
+    assert "failClosed" not in cg_fail
+    assert "--event PostToolUseFailure" in cg_fail["command"]
+    assert cg_fail["matcher"] == harness_status.CURSOR_POST_MATCHER
+    st_off = installer_service.check_status(claude_cfg, cursor_cfg, codex_cfg, shim_bin_dir=tmp_path / "bin")
+    assert st_off["cursor_post_tool_use_failure"] is True
+
+    cfg_file.write_text(json.dumps({"optimizers": {"output_spool": "active"}}), encoding="utf-8")
+    guard_config.clear_config_cache()
+    installer_service.install_all(plugin_root, claude_cfg, cursor_cfg, codex_cfg, codex_toml)
+    cu_on = json.loads(cursor_cfg.read_text(encoding="utf-8"))["hooks"]
+    assert cu_on["preToolUse"][0]["matcher"] == harness_status.CURSOR_PRE_SPOOL_MATCHER
+    cg_fail_on = [e for e in cu_on["postToolUseFailure"] if "post_tool_use.py" in e["command"]][0]
+    assert cg_fail_on["matcher"] == harness_status.CURSOR_POST_SPOOL_MATCHER
+    assert "failClosed" not in cg_fail_on
+
+    installer_service.uninstall_all(claude_cfg, cursor_cfg, codex_cfg, codex_toml)
+    cu_after = json.loads(cursor_cfg.read_text(encoding="utf-8"))["hooks"]
+    assert cu_after["postToolUseFailure"] == [{"command": FOREIGN}]
+    st_after = installer_service.check_status(claude_cfg, cursor_cfg, codex_cfg, shim_bin_dir=tmp_path / "bin")
+    assert st_after["cursor_post_tool_use_failure"] is False
+
 
 
 

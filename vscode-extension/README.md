@@ -15,8 +15,8 @@ This extension reads `telemetry/stats.json`, `token_usage.json`, `outcomes.json`
 ## IDE Extension Features
 
 ### 1. Live Status Bar Pill & 4-Second Intervention Pulse
-- **Idle Pill:** Shows `$(shield) -<saved> · <pct>%` in the status bar (plus `$(cloud-download)` when an update or installer run is pending).
-- **Live Pulse:** Flashes `$(zap) -<delta> (<layer>) · <pct>%` for 4 seconds whenever a `PreToolUse` intervention saves tokens.
+- **Idle Pill:** Shows `$(shield) <saved> · <pct>%` in the status bar (plus `$(cloud-download)` when an update or installer run is pending).
+- **Live Pulse:** Flashes `$(zap) <delta> (<layer>) · <pct>%` for 4 seconds whenever a `PreToolUse` intervention saves tokens.
 - **Rich Hover Breakdown:** Displays saved/baseline tokens, **Estimated Cost Impact (non-counterfactual)**, `Cache Hit %`, `Preamble (Last)` with `Recent (10)`, `Doctor` (`--doctor` parity), and 30-day `sunset_verdict`.
 
 ### 2. Activity Bar & Explorer Side Panels (`SVG Donut Ring`)

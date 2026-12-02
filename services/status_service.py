@@ -87,12 +87,12 @@ def format_block_gauge(pct: float, width: int = 5) -> str:
 
 
 def render_short_status(stats: dict[str, Any]) -> str:
-    """Render compact single-line telemetry status, e.g. 'CG: -68.4k tok (-68.4%)'."""
+    """Render compact single-line telemetry status, e.g. 'CG: 68.4k tok (68.4%)'."""
     saved = max(0, int(stats.get("saved_tokens", 0) or 0))
     pct = max(0.0, float(stats.get("reduction_pct", 0.0) or 0.0))
     if saved == 0:
         return "CG: 0 tok (0.0%)"
-    return f"CG: -{format_compact_tokens(saved)} tok (-{pct:.1f}%)"
+    return f"CG: {format_compact_tokens(saved)} tok ({pct:.1f}%)"
 
 
 def render_claude_hud(
@@ -201,8 +201,8 @@ def render_markdown_report(stats: dict[str, Any]) -> str:
         f"- **Last updated:** `{updated_at}`",
         f"- **Baseline consumption (without Context-Guard):** `{baseline_tok:,}` tokens (`{format_compact_tokens(baseline_tok)}`)",
         f"- **Actual consumption (with Context-Guard):** `{actual_tok:,}` tokens (`{format_compact_tokens(actual_tok)}`)",
-        f"- **Cumulative tokens saved:** **`-{saved_tok:,}` tokens (`-{format_compact_tokens(saved_tok)}`)**",
-        f"- **Overall token reduction:** **`-{pct:.1f}%`**",
+        f"- **Cumulative tokens saved:** **`{saved_tok:,}` tokens (`{format_compact_tokens(saved_tok)}`)**",
+        f"- **Overall token reduction:** **`{pct:.1f}%`**",
         f"- **Context Windows Saved (200k):** **`~{ctx_windows}x`**",
         "",
         "## Protection Breakdown by Mechanism",
@@ -243,7 +243,7 @@ def render_markdown_report(stats: dict[str, Any]) -> str:
         h_base = int(h_obj.get("baseline_tokens", 0) or 0)
         h_saved = int(h_obj.get("saved_tokens", 0) or 0)
         h_pct = min(100.0, round(h_saved / h_base * 100.0, 1)) if h_base > 0 else 0.0
-        lines.append(f"| `{h_name}` | {h_hits:,} | {h_base:,} | -{h_saved:,} | -{h_pct:.1f}% |")
+        lines.append(f"| `{h_name}` | {h_hits:,} | {h_base:,} | {h_saved:,} | {h_pct:.1f}% |")
     lines.extend(_shell_output_lines(stats))
     return "\n".join(lines) + "\n"
 

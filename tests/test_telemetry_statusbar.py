@@ -125,7 +125,7 @@ def test_cg_status_formats_short_claude_hud_and_markdown() -> None:
             "claude": {"baseline_tokens": 50000, "saved_tokens": 33400, "hits": 7},
         },
     }
-    assert render_short_status(stats) == "CG: -68.4k tok (-68.4%)"
+    assert render_short_status(stats) == "CG: 68.4k tok (68.4%)"
 
     hud = render_claude_hud(
         {"model": {"display_name": "Claude Opus"}, "context_window": {"used_percentage": 22}},
@@ -133,15 +133,15 @@ def test_cg_status_formats_short_claude_hud_and_markdown() -> None:
     )
     assert "Claude Opus" in hud
     assert "22%" in hud
-    assert "CG: -68.4k tok (-68.4%)" in hud
+    assert "CG: 68.4k tok (68.4%)" in hud
 
     # Empty Claude stdin fallback
     hud_empty = render_claude_hud({}, stats)
-    assert "CG: -68.4k tok (-68.4%)" in hud_empty
+    assert "CG: 68.4k tok (68.4%)" in hud_empty
 
     md = render_markdown_report(stats)
     assert f"Context-Guard v{VERSION} " in md
-    assert "-68.4%" in md
+    assert "**`68.4%`**" in md
     assert "antigravity" in md
 
 
@@ -352,10 +352,11 @@ def test_last_event_tracking_and_compact_toolbar_formatting(tmp_path: Path) -> N
         st,
     )
     assert " · " in hud
-    assert "[Claude Opus] · Ctx 34% · 🛡️ CG: -4.2k tok (-84.0%) ▰▰▰▰▱" == hud
+    assert "[Claude Opus] · Ctx 34% · 🛡️ CG: 4.2k tok (84.0%) ▰▰▰▰▱" == hud
 
     md = render_markdown_report(st)
     assert "Context Windows Saved (200k)" in md
+    assert "| `cursor` | 0 | 0 | 0 | 0.0% |" in md
 
     ext_path = Path(__file__).resolve().parent.parent / "vscode-extension" / "extension.js"
     node_script = (
@@ -375,8 +376,8 @@ def test_last_event_tracking_and_compact_toolbar_formatting(tmp_path: Path) -> N
     )
     js_out = json.loads(proc.stdout.strip())
     assert js_out["zero"] == "$(shield) 0 tok · 0%"
-    assert js_out["idle"] == "$(shield) -142.5k · 68%"
-    assert js_out["pulse"] == "$(zap) -4.2k (Outline) · 68%"
+    assert js_out["idle"] == "$(shield) 142.5k · 68%"
+    assert js_out["pulse"] == "$(zap) 4.2k (Outline) · 68%"
     assert js_out["windows"] == "3.1"
 
 
@@ -568,7 +569,7 @@ def test_render_outcomes_report_rows_percentages_and_footer() -> None:
     }
     costs = compute_associated_model_costs(ledger, usage)
     assert costs["causal_ab"] == {"status": "not_run"}
-    assert costs["tariff_effective_date"] == "2026-11-01"
+    assert costs["tariff_effective_date"] == "2026-11-19"
     # Group claude|claude-sonnet-4-6 measured cost = $3.00 ($0.30/event). Raw = (6+8)*0.30 = $4.20 > $3.00 -> budget-capped!
     assert costs["budget_capped"] is True
     assert costs["estimated_associated_model_cost_usd"] == pytest.approx(3.0)

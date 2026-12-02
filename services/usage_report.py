@@ -271,92 +271,90 @@ def _row_int(row: Any, key: str) -> int:
     return value if isinstance(value, int) and not isinstance(value, bool) and value > 0 else 0
 
 
-def savings_share(
-    state: dict[str, Any],
-    saved_tokens_now: int,
-    stats_state: dict[str, Any] | None = None,
-) -> dict[str, Any]:
-    """Context-Guard saved tokens against the real input tokens of the same UTC days."""
-    raw_usage_days = state.get("by_day")
-    usage_by_day = (
-        {str(k): v for k, v in raw_usage_days.items() if isinstance(k, str) and _ledger_day(k) is not None and isinstance(v, dict)}
-        if isinstance(raw_usage_days, dict)
-        else {}
-    )
-    raw_stats_days = stats_state.get("by_day") if isinstance(stats_state, dict) else None
-    stats_by_day = (
-        {str(k): v for k, v in raw_stats_days.items() if isinstance(k, str) and _ledger_day(k) is not None and isinstance(v, dict)}
-        if isinstance(raw_stats_days, dict)
-        else {}
-    )
-    total_events = sum(
-        _row_int(row, "events") for harnesses in usage_by_day.values() for row in harnesses.values()
-    )
-    if stats_by_day and usage_by_day:
-        common_start_day = max(min(stats_by_day.keys()), min(usage_by_day.keys()))
-        common_end_day = min(max(stats_by_day.keys()), max(usage_by_day.keys()))
-        if common_start_day > common_end_day:
-            return {
-                "since": common_start_day,
-                "until": common_end_day,
-                "saved": 0,
-                "real_input": 0,
-                "share_pct": 0.0,
-                "window_events": 0,
-                "total_events": total_events,
-            }
-        saved_bytes_sum = sum(
-            int(stats_by_day[d].get("saved_bytes", 0) or 0)
-            for d in stats_by_day
-            if common_start_day <= d <= common_end_day
-        )
-        saved = max(0, saved_bytes_sum) // 4
-        real_input = 0
-        window_events = 0
-        for day, harnesses in usage_by_day.items():
-            if common_start_day <= day <= common_end_day:
-                for row in harnesses.values():
-                    real_input += (
-                        _row_int(row, "input") + _row_int(row, "cache_read") + _row_int(row, "cache_write")
-                    )
-                    window_events += _row_int(row, "events")
-        denominator = real_input + saved
-        share = round(saved / denominator * 100.0, 2) if denominator else 0.0
-        return {
-            "since": common_start_day,
-            "until": common_end_day,
-            "saved": saved,
-            "real_input": real_input,
-            "share_pct": share,
-            "window_events": window_events,
-            "total_events": total_events,
-        }
+def _valid_day_map(raw: Any) -> dict[str, dict[str, Any]]:
+    if not isinstance(raw, dict):
+        return {}
+    return {str(k): v for k, v in raw.items() if isinstance(k, str) and _ledger_day(k) is not None and isinstance(v, dict)}
 
-    since = str(state.get("started_at") or "")
-    since_day = _ledger_day(since[:10])
-    since_prefix = since_day.isoformat() if since_day else ""
-    saved = max(0, saved_tokens_now - _row_int(state, "saved_tokens_at_start"))
-    real_input = 0
+
+def _empty_share(since: str, until: str, total_events: int) -> dict[str, Any]:
+    return {
+        "since": since, "until": until, "saved": 0, "real_input": 0,
+        "fresh_input": 0, "weighted_real_input": 0, "share_pct": 0.0,
+        "fresh_share_pct": 0.0, "per_harness_share": {},
+        "window_events": 0, "total_events": total_events,
+    }
+
+
+def _aggregate_window_usage(
+    usage_by_day: dict[str, dict[str, Any]], start_day: str, end_day: str, *, count_events: bool
+) -> tuple[dict[str, list[int]], int]:
+    by_h: dict[str, list[int]] = {}
     window_events = 0
     for day, harnesses in usage_by_day.items():
-        if not since_prefix or day >= since_prefix:
-            for row in harnesses.values():
-                if not isinstance(row, dict):
-                    continue
-                real_input += _row_int(row, "input") + _row_int(row, "cache_read") + _row_int(row, "cache_write")
-                if since_prefix:
-                    window_events += _row_int(row, "events")
-    until = max((d for d in usage_by_day if d >= since_prefix), default="") if since_day else ""
-    denominator = real_input + saved
-    share = round(saved / denominator * 100.0, 2) if denominator else 0.0
+        if (start_day and day < start_day) or (end_day and day > end_day):
+            continue
+        for h_name, row in harnesses.items():
+            if not isinstance(row, dict):
+                continue
+            bucket = by_h.setdefault(str(h_name), [0, 0, 0])
+            bucket[0] += _row_int(row, "input")
+            bucket[1] += _row_int(row, "cache_write")
+            bucket[2] += _row_int(row, "cache_read")
+            if count_events:
+                window_events += _row_int(row, "events")
+    return by_h, window_events
+
+
+def savings_share(
+    state: dict[str, Any], saved_tokens_now: int, stats_state: dict[str, Any] | None = None
+) -> dict[str, Any]:
+    """Context-Guard saved tokens against cost-weighted and fresh input tokens on the same UTC days."""
+    usage_by_day = _valid_day_map(state.get("by_day"))
+    stats_by_day = _valid_day_map(stats_state.get("by_day") if isinstance(stats_state, dict) else None)
+    total_events = sum(_row_int(row, "events") for harnesses in usage_by_day.values() for row in harnesses.values())
+    if stats_by_day and usage_by_day:
+        since, until = max(min(stats_by_day), min(usage_by_day)), min(max(stats_by_day), max(usage_by_day))
+        if since > until:
+            return _empty_share(since, until, total_events)
+        saved_bytes_sum = sum(int(stats_by_day[d].get("saved_bytes", 0) or 0) for d in stats_by_day if since <= d <= until)
+        saved = max(0, saved_bytes_sum) // 4
+        by_h, window_events = _aggregate_window_usage(usage_by_day, since, until, count_events=True)
+    else:
+        since = str(state.get("started_at") or "")
+        since_day = _ledger_day(since[:10])
+        since_prefix = since_day.isoformat() if since_day else ""
+        until = max((d for d in usage_by_day if d >= since_prefix), default="") if since_day else ""
+        saved = max(0, saved_tokens_now - _row_int(state, "saved_tokens_at_start"))
+        by_h, window_events = _aggregate_window_usage(usage_by_day, since_prefix, "", count_events=bool(since_prefix))
+
+    total_in, total_cw, total_cr = (sum(v[i] for v in by_h.values()) for i in range(3))
+    fresh_input = total_in + total_cw
+    real_input = fresh_input + total_cr
+    weighted_real_input = fresh_input + round(total_cr * _CACHE_READ_PRICE_RATIO)
+    share_pct = round(saved / (weighted_real_input + saved) * 100.0, 2) if (weighted_real_input + saved) else 0.0
+    fresh_share_pct = round(saved / (fresh_input + saved) * 100.0, 2) if (fresh_input + saved) else 0.0
+
+    raw_by_h = stats_state.get("by_harness") if isinstance(stats_state, dict) else None
+    stats_saved = (
+        {str(h): max(0, int(r.get("saved_tokens") or 0)) for h, r in raw_by_h.items() if isinstance(r, dict)}
+        if isinstance(raw_by_h, dict) else {}
+    )
+    sum_stats_saved = sum(stats_saved.values())
+    per_harness_share: dict[str, dict[str, Any]] = {}
+    for h_key in sorted(set(by_h) | {h for h, v in stats_saved.items() if v > 0}):
+        h_in, h_cw, h_cr = by_h.get(h_key, [0, 0, 0])
+        h_fresh = h_in + h_cw
+        h_weighted = h_fresh + round(h_cr * _CACHE_READ_PRICE_RATIO)
+        raw_hs = stats_saved.get(h_key, 0)
+        h_saved = 0 if (saved <= 0 or sum_stats_saved <= 0) else (raw_hs if sum_stats_saved <= saved else (raw_hs * saved) // sum_stats_saved)
+        h_fresh_pct = round(h_saved / (h_fresh + h_saved) * 100.0, 2) if h_fresh > 0 and h_saved > 0 else 0.0
+        per_harness_share[h_key] = {"saved": h_saved, "fresh_input": h_fresh, "weighted_input": h_weighted, "fresh_share_pct": h_fresh_pct}
     return {
-        "since": since,
-        "until": until,
-        "saved": saved,
-        "real_input": real_input,
-        "share_pct": share,
-        "window_events": window_events,
-        "total_events": total_events,
+        "since": since, "until": until, "saved": saved, "real_input": real_input,
+        "fresh_input": fresh_input, "weighted_real_input": weighted_real_input,
+        "share_pct": share_pct, "fresh_share_pct": fresh_share_pct,
+        "per_harness_share": per_harness_share, "window_events": window_events, "total_events": total_events,
     }
 
 
@@ -570,18 +568,29 @@ def sunset_verdict(share: dict[str, Any], overhead: dict[str, int]) -> dict[str,
     if 0 < window_events < total_events:
         denial_tok = int(denial_tok * window_events / total_events)
     net_saved = saved - denial_tok
-    real_input = max(0, int(share.get("real_input") or 0))
-    denom = real_input + max(0, net_saved)
+    raw_w = share.get("weighted_real_input")
+    eff_input = max(0, int(raw_w)) if raw_w is not None else max(0, int(share.get("real_input") or 0))
+    denom = eff_input + max(0, net_saved)
     net_share = round(net_saved / denom * 100.0, 2) if denom else 0.0
     since_d = _ledger_day(share.get("since"))
     until_d = _ledger_day(share.get("until"))
     window_days = max(0, (until_d - since_d).days + 1) if (since_d and until_d and until_d >= since_d) else 0
+    per_h = share.get("per_harness_share")
+    has_positive_harness = net_saved > 0 and isinstance(per_h, dict) and any(
+        isinstance(r, dict)
+        and (hs := max(0, int(r.get("saved") or 0))) > 0
+        and (hf := max(0, int(r.get("fresh_input") or 0))) > 0
+        and (hs / (hf + hs) * 100.0) >= 0.5
+        for r in per_h.values()
+    )
     if window_days < 30:
         status = "collecting_30d_window"
-    elif net_share < 0.5:
-        status = "sunset_candidate"
-    else:
+    elif net_share >= 0.5:
         status = "net_positive"
+    elif has_positive_harness:
+        status = "partial_coverage_positive"
+    else:
+        status = "sunset_candidate"
     return {
         "window_days": window_days,
         "target_days": 30,
@@ -665,11 +674,17 @@ def render_usage_sections(
             "## Real Savings Share",
             "",
             f"- Context-Guard tokens saved since `{share['since'] or 'n/a'}` (estimated): `{share['saved']:,}`",
-            f"- Real input tokens on the same days (input + cache read + cache write): `{share['real_input']:,}`",
-            f"- Share of input avoided: **{share['share_pct']:.2f}%** (lower bound: an avoided read would also have "
-            "been re-sent from cache on later turns; output tokens are unaffected)",
+            f"- Fresh input tokens (input + cache write): `{share['fresh_input']:,}` (`{share['fresh_share_pct']:.2f}%` saved)",
+            f"- Weighted real input (`fresh + 0.1×cache_read`, raw `{share['real_input']:,}`): `{share['weighted_real_input']:,}`",
+            f"- Cost-weighted share avoided: **{share['share_pct']:.2f}%** (lower bound: output tokens unaffected)",
         ]
     )
+    if share["per_harness_share"]:
+        h_parts = ", ".join(
+            f"`{h}` {row['fresh_share_pct']:.2f}% ({row['saved']:,}/{row['fresh_input']:,})"
+            for h, row in share["per_harness_share"].items()
+        )
+        lines.append(f"- Per-harness share on fresh input: {h_parts}")
     if unread:
         lines.append("- Computed on partial input: the transcript backlog above is not read yet.")
     advisories = advisory_counts(outcomes_state)
