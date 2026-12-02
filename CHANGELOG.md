@@ -5,6 +5,12 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and [Sem
 
 ## [Unreleased]
 
+## [5.5.2] - 2026-12-02
+
+### Fixed
+- **Windows conformance (`evidence/conformance.py`):** Resolve expected adapter paths via `os.path.realpath(os.path.join(...))`.
+- **Windows test portability (`tests/`):** Align realpath, `os.path.normpath`, scoped TOCTOU fd mocks, and symlink guards.
+
 ## [5.5.1] - 2026-12-02
 
 ### Fixed
