@@ -20,7 +20,7 @@ from hooks.shell_output import BUCKETS, Measurement
 from hooks.telemetry_core import (
     BINARY_MEDIA_EXTENSIONS, NO_CREDIT, SHADOW_MAX_PATHS, SHADOW_MAX_READS_PER_PATH,
     SHADOW_MAX_SESSIONS, SHADOW_SCHEMA_VERSION, SHADOW_TTL_SECONDS, SHELL_COUNTER_KEYS,
-    SHELL_OUTCOMES, Credit, apply_shell_output, cap_end_line_for_harness,
+    SHELL_OUTCOMES, Credit, TelemetryDelta, apply_shell_output, cap_end_line_for_harness,
 )
 
 ANTIGRAVITY_READ_MAX_LINES = HARNESS_CAPABILITIES["antigravity"].max_lines
@@ -115,19 +115,37 @@ def record_telemetry_event(
     try:
         b_raw, s_raw = int(baseline_bytes), int(saved_bytes)
         if event_kind == "credit_reversals" and (b_raw < 0 or s_raw < 0):
-            b_bytes, s_bytes = min(0, b_raw), max(min(0, b_raw), min(0, s_raw))
+            b_bytes, s_bytes = min(0, b_raw), min(0, s_raw)
         else:
             b_bytes, s_bytes = max(0, b_raw), min(max(0, b_raw), max(0, s_raw))
-        written = _update_ledger(
-            stats_path,
-            lambda st: telemetry_core.apply_telemetry_event(
-                st, harness, event_kind, b_bytes, s_bytes, target_day=target_day, event_id=event_id,
-            ),
-        )
+        delta = TelemetryDelta(harness, event_kind, b_bytes, s_bytes, target_day=target_day, event_id=event_id)
+        written = _update_ledger(stats_path, lambda st: telemetry_core.apply_telemetry_delta(st, delta))
     except Exception as exc:  # noqa: BLE001 - telemetry is best-effort by contract
         warn(f"telemetry event {event_kind!r} skipped: {type(exc).__name__}: {exc}")
         return NO_CREDIT
     return Credit(max(0, b_bytes), max(0, s_bytes)) if written else NO_CREDIT
+
+
+def record_credit_reversal(
+    harness: str, saved_bytes: int, stats_path: Path | None = None,
+    *, is_partial: bool = False, event_id: str | None = None,
+) -> Credit:
+    """Deduct reversed `saved_bytes` (`is_partial=True` keeps `by_harness['hits']` intact)."""
+    if (s_bytes := -abs(int(saved_bytes))) >= 0:
+        return NO_CREDIT
+    delta = TelemetryDelta(harness, "credit_reversals", 0, s_bytes, event_id=event_id, is_partial=is_partial)
+    return Credit(0, 0) if _update_ledger(stats_path, lambda st: telemetry_core.apply_telemetry_delta(st, delta)) else NO_CREDIT
+
+
+def record_telemetry_byte_delta(
+    harness: str, event_kind: str, credit: Credit, stats_path: Path | None = None, *, event_id: str | None = None,
+) -> Credit:
+    """Credit PostToolUse byte deltas without double-incrementing `events[event_kind]`."""
+    b_bytes, s_bytes = max(0, int(credit.baseline_bytes)), min(max(0, int(credit.baseline_bytes)), max(0, int(credit.saved_bytes)))
+    if b_bytes == 0 and s_bytes == 0:
+        return NO_CREDIT
+    delta = TelemetryDelta(harness, event_kind, b_bytes, s_bytes, event_id=event_id, increment_event=False)
+    return Credit(b_bytes, s_bytes) if _update_ledger(stats_path, lambda st: telemetry_core.apply_telemetry_delta(st, delta)) else NO_CREDIT
 
 
 def record_telemetry_count(harness: str, event_kind: str, stats_path: Path | None = None) -> None:

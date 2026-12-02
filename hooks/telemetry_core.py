@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Sequence
+from dataclasses import dataclass
 import time
 from typing import Any, NamedTuple
 
@@ -13,7 +14,7 @@ from hooks.shell_output import BUCKETS, Measurement
 EVENT_KEYS = (
     "allowed_reads", "outlines", "wide_followup_blocks", "wide_followup_retries", "multi_file_blocks",
     "multi_file_retries", "rereads_blocked", "ranges_trimmed", "cli_rewrites", "mcp_guards",
-    "credit_reversals", "outline_pulls", "outputs_spooled", "reliability_failures",
+    "credit_reversals", "outline_pulls", "outputs_spooled", "reliability_failures", "shell_edit_bypasses",
 )
 HARNESS_KEYS = ("antigravity", "claude", "cursor", "codex")
 BINARY_MEDIA_EXTENSIONS = frozenset({
@@ -169,50 +170,71 @@ def ensure_dict(parent: dict[str, Any], key: str) -> dict[str, Any]:
     return val
 
 
-def apply_telemetry_event(
-    state: dict[str, Any], harness: str, event_kind: str, baseline_delta: int, saved_delta: int,
-    target_day: str | None = None, *, event_id: str | None = None, fallback_day_iso: str | None = None,
-) -> bool:
-    """Apply signed byte deltas to `state` in memory; returns False if duplicate `event_id`."""
-    if event_id:
+@dataclass(frozen=True)
+class TelemetryDelta:
+    """Signed telemetry byte delta and options for reversals and PostToolUse byte credits."""
+
+    harness: str
+    event_kind: str
+    baseline_delta: int
+    saved_delta: int
+    target_day: str | None = None
+    event_id: str | None = None
+    fallback_day_iso: str | None = None
+    is_partial: bool = False
+    increment_event: bool = True
+
+
+def apply_telemetry_delta(state: dict[str, Any], delta: TelemetryDelta) -> bool:
+    """Apply signed byte deltas from `delta` to `state`; returns False if duplicate `event_id`."""
+    if delta.event_id:
         rec: list[Any] = raw_rec if isinstance((raw_rec := state.get("recent_event_ids")), list) else []
-        dedupe_key = f"{event_kind}:{event_id}"
+        dedupe_key = f"{delta.event_kind}:{delta.event_id}" if delta.increment_event else f"{delta.event_kind}:delta:{delta.event_id}"
         if dedupe_key in rec:
             return False
         state["recent_event_ids"] = (rec + [dedupe_key])[-128:]
     prev_b, prev_s = coerce_int(state.get("baseline_bytes")), coerce_int(state.get("saved_bytes"))
-    new_b = max(0, prev_b + baseline_delta)
-    new_s = min(new_b, max(0, prev_s + saved_delta))
+    new_b = max(0, prev_b + delta.baseline_delta)
+    new_s = min(new_b, max(0, prev_s + delta.saved_delta))
     state["baseline_bytes"], state["saved_bytes"] = new_b, new_s
     state["baseline_tokens"], state["saved_tokens"] = new_b // 4, new_s // 4
     state["reduction_pct"] = min(100.0, round((new_s / new_b) * 100.0, 1)) if new_b > 0 else 0.0
-    by_day = ensure_dict(state, "by_day")
-    utc_day = str(state.get("updated_at") or fallback_day_iso or "")[:10]
-    if event_kind == "credit_reversals":
-        day_key = target_day if (target_day and target_day in by_day) else utc_day
-    else:
-        day_key = target_day if (isinstance(target_day, str) and len(target_day) == 10) else utc_day
+    by_day, utc_day = ensure_dict(state, "by_day"), str(state.get("updated_at") or delta.fallback_day_iso or "")[:10]
+    day_key = (
+        delta.target_day if (delta.target_day and delta.target_day in by_day) else utc_day
+    ) if delta.event_kind == "credit_reversals" else (
+        delta.target_day if (isinstance(delta.target_day, str) and len(delta.target_day) == 10) else utc_day
+    )
     day_e = by_day.setdefault(day_key, {"baseline_bytes": 0, "saved_bytes": 0})
     day_e["baseline_bytes"] = coerce_int(day_e.get("baseline_bytes")) + (new_b - prev_b)
     day_e["saved_bytes"] = coerce_int(day_e.get("saved_bytes")) + (new_s - prev_s)
     if not state.get("daily_ledger_started_at"):
         state["daily_ledger_started_at"] = day_key
-    events_map = ensure_dict(state, "events")
-    events_map[event_kind] = coerce_int(events_map.get(event_kind)) + 1
-    h_e = ensure_dict(state, "by_harness").setdefault(harness, {"baseline_tokens": 0, "saved_tokens": 0, "hits": 0})
+    if delta.increment_event:
+        events_map = ensure_dict(state, "events")
+        events_map[delta.event_kind] = coerce_int(events_map.get(delta.event_kind)) + 1
+    h_e = ensure_dict(state, "by_harness").setdefault(delta.harness, {"baseline_tokens": 0, "saved_tokens": 0, "hits": 0})
     by_hb = ensure_dict(state, "by_harness_bytes")
-    if not isinstance((hb_e := by_hb.get(harness)), dict):
-        hb_e = by_hb[harness] = {"baseline_bytes": max(0, coerce_int(h_e.get("baseline_tokens"))) * 4, "saved_bytes": max(0, coerce_int(h_e.get("saved_tokens"))) * 4}
-    hb_e["baseline_bytes"] = max(0, coerce_int(hb_e.get("baseline_bytes")) + baseline_delta)
-    hb_e["saved_bytes"] = min(hb_e["baseline_bytes"], max(0, coerce_int(hb_e.get("saved_bytes")) + saved_delta))
+    if not isinstance((hb_e := by_hb.get(delta.harness)), dict):
+        hb_e = by_hb[delta.harness] = {"baseline_bytes": max(0, coerce_int(h_e.get("baseline_tokens"))) * 4, "saved_bytes": max(0, coerce_int(h_e.get("saved_tokens"))) * 4}
+    hb_e["baseline_bytes"] = max(0, coerce_int(hb_e.get("baseline_bytes")) + delta.baseline_delta)
+    hb_e["saved_bytes"] = min(hb_e["baseline_bytes"], max(0, coerce_int(hb_e.get("saved_bytes")) + delta.saved_delta))
     h_e["baseline_tokens"], h_e["saved_tokens"] = hb_e["baseline_bytes"] // 4, hb_e["saved_bytes"] // 4
-    if saved_delta > 0:
+    if delta.saved_delta > 0:
         h_e["hits"] = coerce_int(h_e.get("hits")) + 1
-        state["last_event"] = {"kind": event_kind, "saved_tokens": saved_delta // 4, "harness": harness, "timestamp": state.get("updated_at") or fallback_day_iso or ""}
-    elif event_kind == "credit_reversals" and saved_delta < 0:
+        state["last_event"] = {"kind": delta.event_kind, "saved_tokens": delta.saved_delta // 4, "harness": delta.harness, "timestamp": state.get("updated_at") or delta.fallback_day_iso or ""}
+    elif delta.event_kind == "credit_reversals" and delta.saved_delta < 0 and not delta.is_partial:
         h_e["hits"] = max(0, coerce_int(h_e.get("hits")) - 1)
         state.pop("last_event", None)
     return True
+
+
+def apply_telemetry_event(
+    state: dict[str, Any], harness: str, event_kind: str, baseline_delta: int, saved_delta: int,
+    target_day: str | None = None, *, event_id: str | None = None, fallback_day_iso: str | None = None,
+) -> bool:
+    """Apply signed byte deltas to `state` in memory; returns False if duplicate `event_id`."""
+    return apply_telemetry_delta(state, TelemetryDelta(harness, event_kind, baseline_delta, saved_delta, target_day, event_id, fallback_day_iso))
 
 
 def apply_reliability_failure(state: dict[str, Any]) -> None:

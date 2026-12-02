@@ -265,7 +265,7 @@ def _eval_followup(
         "spool_id": sid,
         "kind": kind,
         "recovery": "full" if full else "targeted",
-        "regret": "suspected" if full else "none",
+        "regret": ("confirmed" if kind == "direct_read" and req_lines is None else "suspected") if full else "none",
         "evidence": "observed",
         "requested_lines": req_lines,
     }

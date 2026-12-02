@@ -482,9 +482,12 @@ def test_regret_downgrade_never_emits_heuristic_confirmed_regret(
     claude_read(mod, sd, offset=20, limit=40, session_id="sr2", tool_use_id="t3")
 
     ledger = read_outcomes_ledger(sd)
-    assert all(row["regret"]["confirmed"] == 0 for row in ledger["by_key"].values())
     rt_rows = [v for k, v in ledger["by_key"].items() if k.endswith("|range_trim")]
-    assert rt_rows and rt_rows[0]["recovery"]["targeted"] == 1 and rt_rows[0]["regret"]["suspected"] == 1 and rt_rows[0]["evidence"]["observed"] == 1
+    assert rt_rows and rt_rows[0]["recovery"]["targeted"] == 1 and rt_rows[0]["regret"]["suspected"] == 1 and rt_rows[0]["regret"]["confirmed"] == 0 and rt_rows[0]["evidence"]["observed"] == 1
+    assert all(
+        ledger["by_key"][k]["regret"]["confirmed"] == 1
+        for k in ledger["by_key"] if k.endswith(("|output_spool", "|cli_rewrite"))
+    )
 
     telemetry.record_reliability_failure(stats_path := tmp_path / "stats_rel.json")
     st = telemetry.load_telemetry_stats(stats_path)

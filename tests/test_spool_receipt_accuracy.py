@@ -362,7 +362,7 @@ def test_outcomes_multi_emission_and_failure_keeps_window_open_for_retry(
     assert len(led_mid["open_windows"]) == 1
     assert led_mid["by_key"]["claude|unknown|output_spool"]["recovery"]["targeted"] == 1
 
-    # Non-zero exit PostToolUse on remaining window keeps it open; subsequent repeat triggers suspected regret
+    # Non-zero exit PostToolUse on remaining window keeps it open; subsequent repeat triggers confirmed regret
     pre_tool_use.evaluate_hook({"hook_event_name": "PreToolUse", "session_id": "sm", "tool_use_id": "rec-err", "tool_name": "Bash", "tool_input": {"command": slice_cmd}, "cwd": str(tmp_path)}, state_dir=str(sd), cli_harness="claude")
     handle_post_tool_use("claude", {"hook_event_name": "PostToolUse", "session_id": "sm", "tool_use_id": "rec-err", "tool_name": "Bash", "tool_input": {"command": slice_cmd}, "tool_response": {"output": '{"ok":false,"error":"spool_corrupt"}', "exit_code": 1}, "cwd": str(tmp_path)}, state_dir=str(sd))
     assert len(read_outcomes_ledger(sd)["open_windows"]) == 1
@@ -372,10 +372,10 @@ def test_outcomes_multi_emission_and_failure_keeps_window_open_for_retry(
     (spool_dir / f"{sid}.txt").unlink()
     assert classify_post_tool_recovery_outcome("claude", {"tool_name": "Bash", "tool_input": {"command": slice_cmd}, "tool_response": {"output": "ok", "exit_code": 0}}, "PostToolUse", spool_dir)[0] is False
 
-    # Repeat original command correlates remaining open window as full/suspected
+    # Repeat original command correlates remaining open window as full/confirmed
     pre_tool_use.evaluate_hook({"hook_event_name": "PreToolUse", "session_id": "sm", "tool_use_id": "rep-1", "tool_name": "Bash", "tool_input": {"command": "pytest"}, "cwd": str(tmp_path)}, state_dir=str(sd), cli_harness="claude")
     final = read_outcomes_ledger(sd)
     assert final["open_windows"] == {}
     row = final["by_key"]["claude|unknown|output_spool"]
-    assert row["applied"] == 2 and row["recovery"]["targeted"] == 1 and row["recovery"]["full"] == 1 and row["regret"]["suspected"] == 1
+    assert row["applied"] == 2 and row["recovery"]["targeted"] == 1 and row["recovery"]["full"] == 1 and row["regret"]["confirmed"] == 1
     outcomes.load_outcomes(sd / "outcomes.json")
