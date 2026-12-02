@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import errno
 import json
 import os
 from pathlib import Path
@@ -10,6 +11,7 @@ import stat
 import sys
 from typing import Any, Mapping
 
+from core.contracts import resolve_read_confirm_policy
 from core.platform_io import (
     atomic_write_bytes, check_unsafe_link, read_plugin_version, resolve_plugin_root,
 )
@@ -22,13 +24,15 @@ from policies.governor import (
     evaluate_governor, resolve_evidence_gate_path, resolve_governor_state_path,
 )
 from services.harness_status import verify_harness_hooks
-from spool.receipts import read_spool_config, receipts_path_for
+from spool.receipts import parse_spool_config_map, read_spool_config, receipts_path_for
 from spool.store import inspect_spool_health, resolve_spool_dir
 
 if sys.platform == "win32":
     _O_FLAGS = os.O_BINARY
+    _ELOOP_ERRNO = -1
 else:
     _O_FLAGS = os.O_NOFOLLOW
+    _ELOOP_ERRNO = errno.ELOOP
 _HARNESS_CLI_BINS: dict[str, tuple[str, ...]] = {
     "claude": ("claude",),
     "cursor": ("cursor", "cursor-agent", "agent"),
@@ -120,6 +124,47 @@ def save_verified_evidence_gate(
     }
 
 
+def _read_safe_regular_json(target: Path) -> tuple[Any, str | None, str | None]:
+    if check_unsafe_link(target.parent) or check_unsafe_link(target):
+        try:
+            os.lstat(str(target))
+            return None, "unsafe", "unsafe link"
+        except FileNotFoundError:
+            return None, "unsafe_missing", "unsafe link"
+        except OSError:
+            return None, "unsafe", "unsafe link"
+    try:
+        l_st = os.lstat(str(target))
+    except FileNotFoundError:
+        return None, "missing", "missing"
+    except OSError as exc:
+        return None, "unsafe", str(exc)
+    if not stat.S_ISREG(l_st.st_mode) or l_st.st_nlink > 1:
+        return None, "unsafe", "unsafe link"
+    try:
+        fd = os.open(str(target), os.O_RDONLY | _O_FLAGS)
+    except FileNotFoundError:
+        return None, "missing", "missing"
+    except OSError as exc:
+        if exc.errno == _ELOOP_ERRNO:
+            return None, "unsafe", str(exc)
+        return None, "io_error", str(exc)
+    try:
+        fh = os.fdopen(fd, "rb")
+    except BaseException:
+        os.close(fd)
+        raise
+    try:
+        with fh:
+            st = os.fstat(fh.fileno())
+            same_file = (l_st.st_ino == 0 and st.st_ino == 0) or (st.st_dev, st.st_ino) == (l_st.st_dev, l_st.st_ino)
+            if not stat.S_ISREG(st.st_mode) or st.st_nlink > 1 or not same_file:
+                return None, "unsafe", "unsafe link"
+            return json.loads(fh.read().decode("utf-8")), None, None
+    except (OSError, UnicodeDecodeError, ValueError, TypeError) as exc:
+        return None, "parse_error", str(exc)
+
+
 def _inspect_persisted_evidence_gate(
     gate_path: Path, clean_harness: str, *, required_by_config: bool
 ) -> dict[str, Any]:
@@ -129,33 +174,20 @@ def _inspect_persisted_evidence_gate(
         "tier": None, "campaign_id": None, "harness_id": None,
         "context_guard_version": None, "gate_verdict_ok": None, "artifact_verified": False,
     }
-    if check_unsafe_link(gate_path.parent) or check_unsafe_link(gate_path):
-        try:
-            os.lstat(str(gate_path))
-            path_exists = True
-        except FileNotFoundError:
-            path_exists = False
-        except OSError:
-            path_exists = True
-        return {**base, "exists": path_exists, "status": "unsafe_path", "reason": "unsafe_link", "unsafe_link": True}
-    try:
-        fd = os.open(str(gate_path), os.O_RDONLY | _O_FLAGS)
-    except FileNotFoundError:
+    parsed, err_kind, _err_detail = _read_safe_regular_json(gate_path)
+    if err_kind == "missing":
         return base
-    except OSError:
+    if err_kind in ("unsafe", "unsafe_missing"):
+        return {**base, "exists": err_kind == "unsafe", "status": "unsafe_path", "reason": "unsafe_link", "unsafe_link": True}
+    if err_kind == "io_error":
         return {**base, "exists": True, "status": "corrupt", "reason": "io_error"}
-
-    try:
-        with os.fdopen(fd, "rb") as fh:
-            st = os.fstat(fh.fileno())
-            if not stat.S_ISREG(st.st_mode) or st.st_nlink > 1:
-                return {**base, "exists": True, "status": "unsafe_path", "reason": "unsafe_link", "unsafe_link": True}
-            parsed = json.loads(fh.read().decode("utf-8"))
-    except (OSError, UnicodeDecodeError, ValueError, TypeError):
+    if err_kind == "parse_error":
         return {**base, "exists": True, "status": "corrupt", "reason": "corrupt_json"}
-
     if not isinstance(parsed, Mapping):
         return {**base, "exists": True, "status": "corrupt", "reason": "invalid_root_type"}
+    sv = parsed.get("schema_version")
+    if not (isinstance(sv, int) and not isinstance(sv, bool) and sv == EVIDENCE_SCHEMA_VERSION):
+        return {**base, "exists": True, "status": "corrupt", "reason": "unsupported_schema_version"}
 
     tier = str(parsed.get("tier") or "").strip() or None
     verdict = _as_map(parsed.get("gate_verdict"))
@@ -168,10 +200,7 @@ def _inspect_persisted_evidence_gate(
     artifact_ok = is_verified_live_campaign_artifact(parsed)
     cur_ver = str(read_plugin_version() or "").strip()
 
-    sv = parsed.get("schema_version")
-    if "schema_version" in parsed and (isinstance(sv, bool) or sv != EVIDENCE_SCHEMA_VERSION):
-        status, reason, valid = "corrupt", "invalid_schema_version", False
-    elif tier == "offline_replay":
+    if tier == "offline_replay":
         status, reason, valid = "offline_replay_rejected", "offline_replay_rejected", False
     elif verdict.get("ok") is not True:
         status, reason, valid = "failing_verdict", "gate_verdict_not_ok", False
@@ -244,7 +273,7 @@ def check_pilot_readiness(
     opts: dict[str, str] = {str(k): str(v) for k, v in raw_opts.items()} if isinstance(raw_opts, Mapping) else {}
     gov_sec: Mapping[str, Any] = g if isinstance((g := eff_cfg.get("governor")), Mapping) else {}
     ev_gate_req = bool(gov_sec.get("evidence_gate_required", False))
-    out_spool_mode = str(opts.get("output_spool") or "off")
+    out_spool_mode = str(opts.get("output_spool") or "off").strip().lower()
     cfg_path_raw = eff_cfg.get("config_path")
     cfg_exists = bool(isinstance(cfg_path_raw, str) and cfg_path_raw.strip() and Path(cfg_path_raw).is_file())
     config_info: dict[str, Any] = {
@@ -252,7 +281,7 @@ def check_pilot_readiness(
         "config_path": str(cfg_path_raw) if isinstance(cfg_path_raw, str) else None,
         "config_file_exists": cfg_exists,
         "config_error": eff_cfg.get("config_error"),
-        "read_confirm_policy": str(eff_cfg.get("read_confirm_policy") or "strict"),
+        "read_confirm_policy": resolve_read_confirm_policy(eff_cfg.get("read_confirm_policy"), clean_harness),
         "optimizers": opts,
         "governor_configured": bool(gov_sec),
         "evidence_gate_required": ev_gate_req,
@@ -274,7 +303,10 @@ def check_pilot_readiness(
     hooks_info = _inspect_hooks_state(clean_harness, eff_cfg, out_spool_mode)
     eff_spool_dir = resolve_spool_dir(state_dir)
     spool_unsafe = bool(check_unsafe_link(eff_spool_dir))
-    spool_iso, spool_max_bytes, spool_cfg_err = read_spool_config()
+    if runtime_cfg is not None and "spool" in eff_cfg:
+        spool_iso, spool_max_bytes, spool_cfg_err = parse_spool_config_map(eff_cfg)
+    else:
+        spool_iso, spool_max_bytes, spool_cfg_err = read_spool_config()
     try:
         spool_health = inspect_spool_health(eff_spool_dir)
     except OSError as exc:
@@ -313,10 +345,17 @@ def check_pilot_readiness(
     inline_rep = gov_sec.get("evidence_report") if isinstance(gov_sec.get("evidence_report"), Mapping) else None
     ev_satisfied = (not ev_gate_req) or (bool(gov_contract["evidence_gate_passed"]) if inline_rep is not None else bool(ev_gate_info["valid"]))
 
+    hooks_ok = (
+        bool(hooks_info.get("ok"))
+        and (out_spool_mode not in ("active", "shadow") or bool(hooks_info.get("spool_hook_ok", True)))
+        and ("codex_hooks_feature_disabled" not in (hooks_info.get("drift_codes") or ()))
+    )
+    hooks_info["ok"] = hooks_ok
+
     checks = {
         "supported_harness": clean_harness in SUPPORTED_HARNESS_IDS,
         "cli_binary_present": bool(cli_info["present"]),
-        "hooks_registered": bool(hooks_info.get("ok")),
+        "hooks_registered": hooks_ok,
         "config_valid": bool(config_info["ok"]),
         "spool_healthy": spool_ok,
         "governor_healthy": gov_ok,
@@ -345,12 +384,11 @@ def check_pilot_readiness(
 
 def load_runs_file_bundle(path: Path) -> tuple[list[Mapping[str, Any]], dict[str, Any], str | None]:
     """Safely load a `--runs-file` JSON list or bundle object without following unsafe links."""
-    if check_unsafe_link(path.parent) or check_unsafe_link(path) or not path.is_file():
+    parsed, err_kind, err_detail = _read_safe_regular_json(Path(path))
+    if err_kind in ("missing", "unsafe", "unsafe_missing"):
         return [], {}, "runs file does not exist or is an unsafe link"
-    try:
-        parsed = json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, UnicodeDecodeError, ValueError) as exc:
-        return [], {}, f"failed to parse runs file JSON: {exc}"
+    if err_kind is not None:
+        return [], {}, f"failed to parse runs file JSON: {err_detail}"
     if isinstance(parsed, list):
         return ([], {}, "runs file list entries must be JSON objects") if any(not isinstance(item, Mapping) for item in parsed) else (parsed, {}, None)
     if isinstance(parsed, Mapping) and isinstance(parsed.get("runs"), list):

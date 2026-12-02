@@ -30,6 +30,7 @@ from policies.governor import (
     evaluate_governor,
     record_governor_signal,
 )
+from services.harness_status import cursor_post_matcher, cursor_pre_matcher
 
 PLUGIN_ROOT = Path(__file__).resolve().parent.parent
 
@@ -123,11 +124,10 @@ def _install_fake_hooks(home_dir: Path, harness_id: str, *, mode: str = "off") -
     elif harness_id == "cursor":
         p = home_dir / ".cursor" / "hooks.json"
         p.parent.mkdir(parents=True, exist_ok=True)
-        post_matcher = "Shell|Read|MCP:.*|mcp__.*" if mode in ("active", "shadow") else "Shell|run_terminal_cmd|Read|read_file|Edit|Write|StrReplace|MultiStrReplace|EditFile|WriteFile|Delete|DeleteFile|edit_file|write_file"
         p.write_text(json.dumps({
             "hooks": {
-                "preToolUse": [{"command": f"python3 {pre_script} --harness cursor", "matcher": "Shell|Read"}],
-                "postToolUse": [{"command": f"python3 {post_script} --harness cursor", "matcher": post_matcher}],
+                "preToolUse": [{"command": f"python3 {pre_script} --harness cursor", "matcher": cursor_pre_matcher(mode)}],
+                "postToolUse": [{"command": f"python3 {post_script} --harness cursor", "matcher": cursor_post_matcher(mode)}],
             }
         }), encoding="utf-8")
     elif harness_id == "codex":
@@ -328,6 +328,7 @@ def test_check_pilot_readiness_offline_non_mutating_and_blockers(
     monkeypatch.setattr(shutil, "which", lambda name: str(fake_claude) if name == "claude" else None)
 
     # Evidence gate required: missing -> fail, saved valid -> pass, wrong harness -> fail
+    _install_fake_hooks(isolated_user_env, "claude", mode="active")
     gated_cfg = {"optimizers": {"output_spool": "active"}, "governor": {"evidence_gate_required": True}}
     gate_dir = tmp_path / "gated_state"
     gate_dir.mkdir()

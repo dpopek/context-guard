@@ -594,28 +594,41 @@ def _load_verified_disk_evidence_gate(gate_path: Path, clean_harness: str) -> bo
     if clean_harness == "unknown" or check_unsafe_link(gate_path.parent) or check_unsafe_link(gate_path):
         return False
     try:
+        l_st = os.lstat(str(gate_path))
+    except OSError:
+        return False
+    if not stat.S_ISREG(l_st.st_mode) or l_st.st_nlink > 1:
+        return False
+    try:
         fh = _open_fd_stream(gate_path, os.O_RDONLY | _O_FLAGS, "rb")
     except OSError:
         return False
     try:
         with fh:
             st = os.fstat(fh.fileno())
-            if not stat.S_ISREG(st.st_mode) or st.st_nlink > 1:
+            same_file = (l_st.st_ino == 0 and st.st_ino == 0) or (st.st_dev, st.st_ino) == (l_st.st_dev, l_st.st_ino)
+            if not stat.S_ISREG(st.st_mode) or st.st_nlink > 1 or not same_file:
                 return False
             parsed = json.loads(fh.read().decode("utf-8"))
     except (OSError, UnicodeDecodeError, ValueError, TypeError):
         return False
     if not isinstance(parsed, Mapping):
         return False
-    if "schema_version" in parsed and (isinstance(parsed["schema_version"], bool) or parsed["schema_version"] != EVIDENCE_SCHEMA_VERSION):
+    sv = parsed.get("schema_version")
+    if isinstance(sv, bool) or not isinstance(sv, int) or sv != EVIDENCE_SCHEMA_VERSION:
         return False
-    if parsed.get("tier") not in ("small_live_pilot", "release_evaluation"):
+    tier = parsed.get("tier")
+    if tier not in ("small_live_pilot", "release_evaluation"):
+        return False
+    if tier == "release_evaluation" and parsed.get("statistical_proof") is False:
         return False
     verdict = parsed.get("gate_verdict")
     if not isinstance(verdict, Mapping) or verdict.get("ok") is not True:
         return False
     env = parsed.get("environment")
     if not isinstance(env, Mapping) or not isinstance(env.get("harness_id"), str) or _norm_harness(env.get("harness_id")) != clean_harness:
+        return False
+    if str(env.get("harness_build_id") or "").strip().lower() == "offline-replay":
         return False
     if "context_guard_version" in env and env.get("context_guard_version") is not None:
         raw_ver = env.get("context_guard_version")

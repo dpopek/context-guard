@@ -161,7 +161,7 @@ _HARNESS_SPECS: dict[str, dict[str, Any]] = {
          "Silent CLI flag rewrites stay suppressed outside AUTO_APPROVED_PERMISSION_MODES to preserve interactive approval prompts."],
     ),
     "cursor": _hspec(
-        "Cursor", ["~/.cursor/hooks.json", "~/.cursor/mcp.json", "vscode-extension"], ["preToolUse", "postToolUse", "preCompact"],
+        "Cursor", ["~/.cursor/hooks.json", "~/.cursor/mcp.json", "vscode-extension"], ["preToolUse", "postToolUse", "postToolUseFailure", "preCompact"],
         "strict (tier-2 content-verified reads)", "native_mcp_post_tool_replacement_no_shell_replacement",
         "auto_approved_permission_modes_only (bypassPermissions, dontAsk, auto)", "excluded_missing_telemetry", "transcript_derived",
         ["Native failClosed=true preToolUse hook enforces deterministic policy blocks.",

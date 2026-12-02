@@ -175,8 +175,8 @@ def _extract_hook_commands(hooks_obj: dict[str, Any]) -> list[str]:
     return cmds
 
 
-def _is_pre_tool_use_command(cmd: str) -> bool:
-    return ("/hooks/pre_tool_use.py" in cmd) or ("\\hooks\\pre_tool_use.py" in cmd)
+def _is_pre_tool_use_command(cmd: Any) -> bool:
+    return isinstance(cmd, str) and (("/hooks/pre_tool_use.py" in cmd) or ("\\hooks\\pre_tool_use.py" in cmd))
 
 
 def _extract_pre_tool_use_target(cmd: str) -> str | None:
@@ -236,7 +236,18 @@ def _spool_hook_ok(harness: str, hooks_obj: dict[str, Any], mode: str) -> bool:
         return any(m == exp and (not spool_on or not h.get("async")) for m, h in cg) and not any(m == bad for m, _ in cg)
     exp, bad = cursor_post_matcher(mode), (None if spool_on else CURSOR_POST_SPOOL_MATCHER)
     cg_cu = [g.get("matcher") for g in raw if isinstance(g, dict) and _is_post_tool_use_command(g.get("command"))]
-    return exp in cg_cu and bad not in cg_cu
+    if exp not in cg_cu or bad in cg_cu:
+        return False
+    raw_pre = hooks_obj.get("preToolUse")
+    if not isinstance(raw_pre, list):
+        return True
+    cg_pre_groups = [
+        g for g in raw_pre if isinstance(g, dict) and (
+            _is_pre_tool_use_command(g.get("command"))
+            or (isinstance((hs := g.get("hooks")), list) and any(isinstance(h, dict) and _is_pre_tool_use_command(h.get("command")) for h in hs))
+        )
+    ]
+    return not cg_pre_groups or all(("MCP:.*" in str(g.get("matcher") or "")) == spool_on for g in cg_pre_groups)
 
 
 def _inspect_harness_config(path: Path, *, harness: str = "", output_spool_mode: str = "off") -> dict[str, Any]:
@@ -305,6 +316,7 @@ def verify_harness_hooks(
     mcp_ok, mcp_stale = _inspect_cursor_mcp(eff_mcp)
     out["cursor"]["cursor_mcp_ok"] = mcp_ok
     out["cursor"]["cursor_mcp_stale"] = mcp_stale
+    out["cursor"]["cursor_post_failure_ok"] = is_cursor_post_failure_configured(cu_hooks)
     return out
 
 
