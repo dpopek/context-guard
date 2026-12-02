@@ -5,6 +5,16 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and [Sem
 
 ## [Unreleased]
 
+## [5.5.1] - 2026-12-02
+
+### Fixed
+- **Subagents & steps (`core/`, `hooks/`):** Isolate `#sub:` compact/end, track `assistant` model, sync first `spool_call_steps`.
+- **Shell bypasses (`core/`, `policies/`):** Skip `.git` files/ignored dirs, parse `ln` targets, separate `cli_mutation` bypasses.
+- **Retention & cost join (`services/`):** Strip rollback keys, persist turn-cost seed, reset Codex IDs, cap transcript groups.
+- **Gate TOCTOU & eval (`evidence/`, `policies/governor.py`):** Check `lstat`/`fstat`, `statistical_proof`, `schema_version`, `--save-gate`.
+- **Readiness & Cursor (`evidence/`, `services/`, `spool/`):** Enforce `spool_hook_ok`, `postToolUseFailure` conformance, `MCP:.*`.
+- **30d Verdict UI & JS parity (`vscode-extension/`):** Render short verdict labels with container `clamp()` CSS and JS cost parity.
+
 ## [5.5.0] - 2026-12-02
 
 ### Added
