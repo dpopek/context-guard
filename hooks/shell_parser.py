@@ -13,6 +13,7 @@ from core.shell_lexer import (
 
 _SHELL_CHAIN_OPERATORS = (";", "&&", "||", "|", "\n", "`", "$(")
 _SHELL_REDIRECTION_OPERATORS = (">", "<")
+CLI_REWRITE_HEADER_CAPS: dict[str, int] = {"pytest_quiet": 240, "git_status_sb": 140, "vitest_dot": 120}
 _SED_CLAUSE_LINE_RE = re.compile(r"^(\d+|\$)\s*p$")
 _SED_CLAUSE_RANGE_RE = re.compile(r"^(\d+)\s*,\s*(\d+)\s*p$")
 _SED_CLAUSE_PLUS_RE = re.compile(r"^(\d+)\s*,\s*\+\s*(\d+)\s*p$")
@@ -197,6 +198,14 @@ def is_bounded_shell_read(command_line: str, total_lines: int | None = None, max
         elif stage is not None:
             bound = stage if bound is None else min(bound, stage)
     return bound is not None and 0 < bound <= max_lines
+
+
+def cli_rewrite_rule_for(orig_cmd: str, rewritten_cmd: str) -> str:
+    """Identify deterministic boilerplate rule for a `rewrite_quiet_cli_flags` output."""
+    for suffix, rule in (("-q --tb=short --no-header", "pytest_quiet"), (" status -sb", "git_status_sb"), ("--reporter=dot", "vitest_dot")):
+        if rewritten_cmd.endswith(suffix) and not orig_cmd.rstrip().endswith(suffix):
+            return rule
+    return "other"
 
 
 def rewrite_quiet_cli_flags(command_line: str, *, enable_atlassian_twg: bool = False) -> str | None:

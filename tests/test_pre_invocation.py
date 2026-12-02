@@ -9,7 +9,10 @@ import pytest
 
 from hooks.pre_invocation import (
     BYTES_THRESHOLD,
-    STEP_THRESHOLD,
+    HARD_BYTES_THRESHOLD,
+    HARD_CONTEXT_TOKENS,
+    PLAN_MODE_LOSS_WARN_TOKENS,
+    SOFT_CONTEXT_TOKENS,
     WARN_COOLDOWN_STEPS,
     handle_pre_invocation,
     inspect_transcript_checkpoint,
@@ -27,13 +30,14 @@ def pre_inv_env(tmp_path: Path) -> tuple[Path, Path]:
 def test_below_thresholds_returns_empty_dict(pre_inv_env: tuple[Path, Path]) -> None:
     state_dir, transcript_file = pre_inv_env
     transcript_file.write_text(
-        json.dumps({"step_index": 10, "type": "USER_INPUT", "content": "hi"}) + "\n",
+        json.dumps({"step_index": 10, "type": "USER_INPUT", "content": "hi"}) + "\n"
+        + json.dumps({"step_index": 11, "type": "PLANNER_RESPONSE", "input_tokens": 50_000, "cache_read_tokens": 40_000}) + "\n",
         encoding="utf-8",
     )
     res = handle_pre_invocation(
         {
             "conversationId": "conv-1",
-            "initialNumSteps": 25,
+            "initialNumSteps": 95,
             "transcriptPath": str(transcript_file),
         },
         state_dir=str(state_dir),
@@ -41,42 +45,52 @@ def test_below_thresholds_returns_empty_dict(pre_inv_env: tuple[Path, Path]) -> 
     assert res == {}
 
 
-def test_step_threshold_injects_ephemeral_message_and_records_cooldown(
+def test_token_threshold_injects_ephemeral_message_and_records_cooldown(
     pre_inv_env: tuple[Path, Path],
 ) -> None:
     state_dir, transcript_file = pre_inv_env
-    res_80 = handle_pre_invocation(
+    transcript_file.write_text(
+        json.dumps({
+            "step_index": 12,
+            "type": "PLANNER_RESPONSE",
+            "input_tokens": SOFT_CONTEXT_TOKENS - 50_000,
+            "cache_read_tokens": 50_000,
+        }) + "\n",
+        encoding="utf-8",
+    )
+    res_soft = handle_pre_invocation(
         {
             "conversationId": "conv-1",
-            "initialNumSteps": STEP_THRESHOLD,
+            "initialNumSteps": 15,
             "transcriptPath": str(transcript_file),
         },
         state_dir=str(state_dir),
     )
-    assert "injectSteps" in res_80
-    msg = res_80["injectSteps"][0]["ephemeralMessage"]
+    assert "injectSteps" in res_soft
+    msg = res_soft["injectSteps"][0]["ephemeralMessage"]
     assert "CONTEXT-GUARD AUTO-COMPACT SENSOR" in msg
+    assert "200k tokens" in msg
     assert "/compact" in msg
 
-    res_85 = handle_pre_invocation(
+    res_cool = handle_pre_invocation(
         {
             "conversationId": "conv-1",
-            "initialNumSteps": STEP_THRESHOLD + 5,
+            "initialNumSteps": 20,
             "transcriptPath": str(transcript_file),
         },
         state_dir=str(state_dir),
     )
-    assert res_85 == {}
+    assert res_cool == {}
 
-    res_100 = handle_pre_invocation(
+    res_after_cool = handle_pre_invocation(
         {
             "conversationId": "conv-1",
-            "initialNumSteps": STEP_THRESHOLD + WARN_COOLDOWN_STEPS,
+            "initialNumSteps": 15 + WARN_COOLDOWN_STEPS,
             "transcriptPath": str(transcript_file),
         },
         state_dir=str(state_dir),
     )
-    assert "injectSteps" in res_100
+    assert "injectSteps" in res_after_cool
 
 
 def test_bytes_threshold_injects_ephemeral_message_below_step_limit(
@@ -190,11 +204,15 @@ def test_cli_subprocess_handles_valid_and_malformed_stdin(
     assert bad_proc.returncode == 0
     assert json.loads(bad_proc.stdout) == {}
 
+    transcript_file.write_text(
+        json.dumps({"step_index": 5, "type": "PLANNER_RESPONSE", "input_tokens": SOFT_CONTEXT_TOKENS, "cache_read_tokens": 0}) + "\n",
+        encoding="utf-8",
+    )
     valid_payload = json.dumps(
         {
             "conversationId": "conv-cli",
             "artifactDirectoryPath": str(state_dir),
-            "initialNumSteps": STEP_THRESHOLD + 2,
+            "initialNumSteps": 10,
             "transcriptPath": str(transcript_file),
         }
     )
@@ -346,10 +364,14 @@ def test_hard_compact_threshold_injects_hard_stop_directive(
     pre_inv_env: tuple[Path, Path],
 ) -> None:
     state_dir, transcript_file = pre_inv_env
+    transcript_file.write_text(
+        json.dumps({"step_index": 12, "type": "PLANNER_RESPONSE", "input_tokens": 100_000, "cache_read_tokens": HARD_CONTEXT_TOKENS - 100_000}) + "\n",
+        encoding="utf-8",
+    )
     res_hard = handle_pre_invocation(
         {
             "conversationId": "conv-hard",
-            "initialNumSteps": 210,
+            "initialNumSteps": 15,
             "transcriptPath": str(transcript_file),
         },
         state_dir=str(state_dir),
@@ -360,6 +382,13 @@ def test_hard_compact_threshold_injects_hard_stop_directive(
     assert "MANDATORY HARD STOP" in msg
     assert "DO NOT start the next plan task" in msg
     assert "Do NOT start any new multi-step" in msg
+
+    # Byte fallback also triggers hard stop when transcripts lack token telemetry.
+    fb_dir, fb_tr = pre_inv_env[0] / "fb", pre_inv_env[1].parent / "fb.jsonl"
+    fb_dir.mkdir()
+    fb_tr.write_text(json.dumps({"step_index": 1, "type": "GENERIC", "content": "z" * HARD_BYTES_THRESHOLD}) + "\n", encoding="utf-8")
+    res_fb = handle_pre_invocation({"conversationId": "conv-fb", "initialNumSteps": 5, "transcriptPath": str(fb_tr)}, state_dir=str(fb_dir))
+    assert "CONTEXT-GUARD AUTO-COMPACT HARD STOP" in res_fb["injectSteps"][0]["ephemeralMessage"]
 
 
 def test_subagent_transcript_skips_soft_compact_and_injects_ceiling_at_hard_threshold(
@@ -375,7 +404,7 @@ def test_subagent_transcript_skips_soft_compact_and_injects_ceiling_at_hard_thre
             }
         ),
         json.dumps(
-            {"step_index": 1, "type": "PLANNER_RESPONSE", "content": "Starting subagent work"}
+            {"step_index": 1, "type": "PLANNER_RESPONSE", "input_tokens": SOFT_CONTEXT_TOKENS + 10_000, "cache_read_tokens": 0}
         ),
     ]
     transcript_file.write_text("\n".join(sub_lines) + "\n", encoding="utf-8")
@@ -392,14 +421,14 @@ def test_subagent_transcript_skips_soft_compact_and_injects_ceiling_at_hard_thre
 
     with open(transcript_file, "a", encoding="utf-8") as fh:
         fh.write(
-            json.dumps({"step_index": 2, "type": "PLANNER_RESPONSE", "content": "More work"})
+            json.dumps({"step_index": 2, "type": "PLANNER_RESPONSE", "input_tokens": HARD_CONTEXT_TOKENS, "cache_read_tokens": 10_000})
             + "\n"
         )
 
     res_hard = handle_pre_invocation(
         {
             "conversationId": "sub-conv",
-            "initialNumSteps": 205,
+            "initialNumSteps": 95,
             "transcriptPath": str(transcript_file),
         },
         state_dir=str(state_dir),
@@ -444,6 +473,8 @@ def test_real_subagent_system_message_step0_and_parent_system_message_later(
                     "step_index": idx,
                     "source": "MODEL",
                     "type": "PLANNER_RESPONSE",
+                    "input_tokens": SOFT_CONTEXT_TOKENS + 15_000 if idx == 94 else 10_000,
+                    "cache_read_tokens": 0,
                     "content": "x" * 200,
                 }
             )
@@ -489,6 +520,8 @@ def test_real_subagent_system_message_step0_and_parent_system_message_later(
                     "step_index": idx,
                     "source": "MODEL",
                     "type": "PLANNER_RESPONSE",
+                    "input_tokens": SOFT_CONTEXT_TOKENS + 15_000 if idx == 84 else 10_000,
+                    "cache_read_tokens": 0,
                     "content": "y" * 200,
                 }
             )
@@ -683,3 +716,45 @@ def test_pre_compact_handles_value_and_type_errors_fail_open(
     monkeypatch.setattr(pre_compact, "apply_compaction_boundary", _bad_compaction)
     assert pre_compact.handle_pre_compact({"session_id": "s-err"}, state_dir=str(sd)) == {}
     assert "pre_compact skipped: ValueError" in capsys.readouterr().err
+
+
+def test_plan_mode_loss_dedupe_across_full_transcript_and_post_cp_token_gate(
+    tmp_path: Path,
+) -> None:
+    sd = tmp_path / "sd"
+    sd.mkdir()
+    tr = tmp_path / "transcript.jsonl"
+    full = tmp_path / "transcript_full.jsonl"
+
+    # Pre-checkpoint high token count + Plan mode toggle -> post-checkpoint must NOT false-trigger before new PLANNER_RESPONSE.
+    tr_lines = [
+        json.dumps({"step_index": 1, "type": "PLANNER_RESPONSE", "input_tokens": 120_000, "cache_read_tokens": 130_000, "model": "gemini-3-pro"}),
+        json.dumps({"step_index": 2, "type": "SYSTEM_MESSAGE", "content": "Plan mode is on"}),
+        json.dumps({"step_index": 3, "type": "PLANNER_RESPONSE", "input_tokens": PLAN_MODE_LOSS_WARN_TOKENS + 5_000, "cache_read_tokens": 0, "model": "gemini-3-pro"}),
+    ]
+    tr.write_text("\n".join(tr_lines) + "\n", encoding="utf-8")
+    # Duplicate step 3 + step 1 in transcript_full.jsonl to prove step_index dedupe.
+    full.write_text("\n".join(tr_lines) + "\n", encoding="utf-8")
+
+    r1 = handle_pre_invocation({"conversationId": "pm-1", "initialNumSteps": 4, "transcriptPath": str(tr)}, state_dir=str(sd))
+    assert "injectSteps" in r1 and len(r1["injectSteps"]) == 1
+    msgs = "\n".join(s["ephemeralMessage"] for s in r1["injectSteps"])
+    assert "PROMPT CACHE LOSS (Plan Mode)" in msgs and "plan_mode_on" in msgs
+
+    # Next invocation without a new loss event must NOT repeat the cache-loss warning.
+    r2 = handle_pre_invocation({"conversationId": "pm-1", "initialNumSteps": 5, "transcriptPath": str(tr)}, state_dir=str(sd))
+    assert r2 == {}
+
+    # Checkpoint resets both plan-mode loss and pre-checkpoint token pressure until new post-cp PLANNER_RESPONSE arrives.
+    cp_line = json.dumps({"step_index": 6, "type": "CHECKPOINT", "content": "# Compacted"}) + "\n"
+    with open(tr, "a", encoding="utf-8") as fh:
+        fh.write(cp_line)
+    r3 = handle_pre_invocation({"conversationId": "pm-1", "initialNumSteps": 7, "transcriptPath": str(tr)}, state_dir=str(sd))
+    assert r3 == {}
+
+    # Subsequent model switch cache loss post-checkpoint warns once cleanly.
+    with open(tr, "a", encoding="utf-8") as fh:
+        fh.write(json.dumps({"step_index": 8, "type": "PLANNER_RESPONSE", "input_tokens": 150_000, "cache_read_tokens": 140_000, "model": "gemini-3-pro"}) + "\n")
+        fh.write(json.dumps({"step_index": 9, "type": "PLANNER_RESPONSE", "input_tokens": 45_000, "cache_read_tokens": 0, "model": "claude-sonnet-4-6"}) + "\n")
+    r4 = handle_pre_invocation({"conversationId": "pm-1", "initialNumSteps": 10, "transcriptPath": str(tr)}, state_dir=str(sd))
+    assert any("PROMPT CACHE LOSS (Model Switch)" in s["ephemeralMessage"] for s in r4.get("injectSteps", []))

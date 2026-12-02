@@ -16,7 +16,7 @@ import tempfile
 from contextlib import contextmanager
 from pathlib import Path
 from types import SimpleNamespace
-from typing import IO, Any, Callable, Iterator
+from typing import IO, Any, Callable, Iterator, Mapping
 
 from core.platform_io import (
     LOCK_EX, LOCK_NB, LOCK_SH, LOCK_UN, atomic_write_bytes, flock, resolve_plugin_root, warn,
@@ -29,6 +29,9 @@ LOCK_FILENAME = ".context_guard_state.lock"
 MUTATED_REPOS_SCHEMA = 2
 READ_LEDGER_SCHEMA = 2
 VALID_CONFIRM_TIERS = (1, 2)
+MAX_PENDING_CLI_REWRITES = 16
+PENDING_CLI_REWRITE_TTL_STEPS = 8
+PENDING_CLI_REWRITE_MATCH_WINDOW = 4
 _OUTLINE_META_KEYS = (
     "outlined", "outlined_step", "outlined_total_lines", "unwrapped_path",
     "pending_followup_kind", "outline_pull_step", "mirror_source",
@@ -160,6 +163,55 @@ def resolve_state_dir(payload: dict[str, Any], state_dir: str | None) -> Path:
         agent_digest = hashlib.sha256(agent_clean.encode("utf-8")).hexdigest()[:12]
         return base / "subagents" / f"{safe_agent}-{agent_digest}"
     return base
+
+
+def outcomes_session_id(payload: Mapping[str, Any], session_id: str) -> str:
+    """Isolate subagent outcomes keys with `#sub:<sha256(agent_id)[:12]>` when `agent_id` is present."""
+    if isinstance((raw_agent := payload.get("agent_id")), str) and (agent_clean := raw_agent.strip()):
+        digest = hashlib.sha256(agent_clean.encode("utf-8")).hexdigest()[:12]
+        return f"{session_id}#sub:{digest}"
+    return session_id
+
+
+def _cli_rewrite_queue(raw: Any, cur_step: int) -> list[dict[str, Any]]:
+    return [
+        dict(it) for it in (raw if isinstance(raw, list) else ())
+        if isinstance(it, dict) and isinstance(it.get("key"), str) and it["key"]
+        and not (cur_step > 0 and _is_int(it.get("step")) and int(it["step"]) > 0 and (cur_step - int(it["step"])) > PENDING_CLI_REWRITE_TTL_STEPS)
+    ]
+
+
+def enqueue_pending_cli_rewrite(
+    state: dict[str, Any], *, call_id: str, cmd_sig: str, step: int, rule: str,
+) -> bool:
+    """Append one pending CLI rewrite entry into bounded FIFO `pending_cli_rewrites` (max 16)."""
+    key = f"id:{call_id}" if call_id else (f"sig:{cmd_sig}" if cmd_sig else "")
+    if not key: return False
+    cur_step = int(step) if _is_int(step) and step > 0 else 0
+    kept = [it for it in _cli_rewrite_queue(state.get("pending_cli_rewrites"), cur_step) if not (key.startswith("id:") and it["key"] == key)]
+    kept.append({"key": key, "step": cur_step, "rule": str(rule or "other")})
+    state["pending_cli_rewrites"] = kept[-MAX_PENDING_CLI_REWRITES:]
+    return True
+
+
+def pop_pending_cli_rewrite(
+    state: dict[str, Any], *, call_id: str, cmd_sig: str, step: int = 0,
+) -> dict[str, Any] | None:
+    """Pop first matching pending CLI rewrite (`id:<cid>` first, else `sig:<cmd_sig>` <=4 steps) and expire >8 steps."""
+    if not isinstance((raw := state.get("pending_cli_rewrites")), list) or not raw: return None
+    cur_step = int(step) if _is_int(step) and step > 0 else 0
+    valid = _cli_rewrite_queue(raw, cur_step)
+    match_idx = next((i for i, it in enumerate(valid) if call_id and it["key"] == f"id:{call_id}"), None)
+    if match_idx is None and cmd_sig:
+        sig_key = f"sig:{cmd_sig}"
+        match_idx = next((
+            i for i, it in enumerate(valid)
+            if it["key"] == sig_key and (cur_step <= 0 or not _is_int(it.get("step")) or int(it["step"]) <= 0 or 0 <= (cur_step - int(it["step"])) <= PENDING_CLI_REWRITE_MATCH_WINDOW)
+        ), None)
+    matched = valid.pop(match_idx) if match_idx is not None else None
+    if valid: state["pending_cli_rewrites"] = valid
+    else: state.pop("pending_cli_rewrites", None)
+    return matched
 
 
 def advance_session_step(state_dir_path: Path) -> int:

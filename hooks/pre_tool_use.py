@@ -4,27 +4,37 @@ from __future__ import annotations
 
 import argparse, copy, dataclasses, json, os, re, sys
 from pathlib import Path
-from typing import Any, Mapping
+from typing import Any, Mapping, Sequence
 
 sys.path[:0] = [r] if (r := str(Path(__file__).resolve().parent.parent)) not in sys.path else []
 
-from core.platform_io import warn  # noqa: E402
-from hooks import config, model_identity  # noqa: E402
-from hooks.file_io import compute_file_sha256, count_file_lines_streaming  # noqa: E402
-from hooks.harness_adapter import (NormalizedToolCall, can_rewrite_shell_command, detect_harness,  # noqa: E402
-                                   format_pre_tool_output, normalize_line_bounds, normalize_pre_tool_payload)
-from hooks.outcomes import (close_outcome_windows, consume_outcome_windows, dispatch_direct_outcome, ledger_path_for,  # noqa: E402
-                            open_outcome_window, reconcile_mutation_windows, record_cli_verbose_regret,
-                            record_direct_outcome, record_range_trim_regret, record_spool_command_repeat, record_spool_followup_request)
-from hooks.policy_engine import (apply_overwrite_to_call, apply_policy_packs_with_records, reconcile_post_transform,  # noqa: E402
+from core.contracts import HARNESS_CAPABILITIES, resolve_read_confirm_policy  # noqa: E402 -- sys.path setup precedes local imports
+from core.platform_io import warn  # noqa: E402 -- sys.path setup precedes local imports
+from core.shell_lexer import extract_shell_write_targets  # noqa: E402 -- sys.path setup precedes local imports
+from hooks import config, model_identity  # noqa: E402 -- sys.path setup precedes local imports
+from hooks.file_io import compute_file_sha256, count_file_lines_streaming  # noqa: E402 -- sys.path setup precedes local imports
+from hooks.harness_adapter import (AUTO_APPROVED_PERMISSION_MODES, NormalizedToolCall, can_rewrite_shell_command,  # noqa: E402 -- sys.path setup precedes local imports
+                                   detect_harness, format_pre_tool_output, normalize_line_bounds, normalize_pre_tool_payload)
+from hooks.outcomes import (close_outcome_windows, consume_outcome_windows, dispatch_direct_outcome, ledger_path_for,  # noqa: E402 -- sys.path setup precedes local imports
+                            open_outcome_window, read_session_archived_max_step, reconcile_mutation_windows,
+                            record_cli_verbose_regret, record_direct_outcome, record_range_trim_regret,
+                            record_spool_command_repeat, record_spool_followup_request)
+from hooks.outline import generate_outline  # noqa: E402 -- sys.path setup precedes local imports
+from hooks.policy_engine import (apply_overwrite_to_call, apply_policy_packs_with_records, reconcile_post_transform,  # noqa: E402 -- sys.path setup precedes local imports
                                  run_pre_decision_hooks, verify_security_policies_post_transform)
-from hooks.read_planner import FOLLOWUP_TARGETED_MAX_LINES, FileReadOutcome, PlannedFileRead, commit_planned_file_read, plan_file_read_verdict  # noqa: E402
-from hooks.session_lifecycle import invalidate_mutated_paths, prune_state_on_rewind  # noqa: E402
-from hooks.shell_parser import command_uses_rtk, extract_outline_pull_targets, extract_shell_read_targets, is_bounded_shell_read, is_outline_pull, rewrite_quiet_cli_flags  # noqa: E402
-from hooks.state_store import StatePersistenceError, advance_session_step, emit_json_and_sanitize_stdio, locked_state, resolve_state_dir, run_telemetry_safely, state_file_in  # noqa: E402
-from hooks.telemetry import DEFAULT_SHADOW_PATH, invalidate_shadow_ledger, record_file_read_outcome, record_telemetry_count, shadow_path_for  # noqa: E402
-from policies.governor import apply_runtime_governor  # noqa: E402
-from spool.store import classify_pre_tool_spool_followup, compute_command_signature, is_verbose_override_command, resolve_spool_dir  # noqa: E402
+from hooks.read_planner import FOLLOWUP_TARGETED_MAX_LINES, FileReadOutcome, PlannedFileRead, commit_planned_file_read, plan_file_read_verdict  # noqa: E402 -- sys.path setup precedes local imports
+from hooks.session_lifecycle import invalidate_mutated_paths, prune_state_on_rewind, record_recent_edit, snapshot_recent_paths  # noqa: E402 -- sys.path setup precedes local imports
+from hooks.shell_parser import (cli_rewrite_rule_for, command_uses_rtk, extract_outline_pull_targets,  # noqa: E402 -- sys.path setup precedes local imports
+                                extract_shell_read_targets, is_bounded_shell_read, is_outline_pull, rewrite_quiet_cli_flags)
+from hooks.state_store import (StatePersistenceError, advance_session_step, emit_json_and_sanitize_stdio,  # noqa: E402 -- sys.path setup precedes local imports
+                               enqueue_pending_cli_rewrite, locked_state, outcomes_session_id, resolve_state_dir,
+                               run_telemetry_safely, state_file_in)
+from hooks.telemetry import (DEFAULT_SHADOW_PATH, estimate_slice_bytes, invalidate_shadow_ledger,  # noqa: E402 -- sys.path setup precedes local imports
+                             record_credit_reversal, record_file_read_outcome, record_telemetry_count,
+                             record_telemetry_event, shadow_path_for)
+from hooks.telemetry_core import cap_end_line_for_harness  # noqa: E402 -- sys.path setup precedes local imports
+from policies.governor import apply_runtime_governor  # noqa: E402 -- sys.path setup precedes local imports
+from spool.store import classify_pre_tool_spool_followup, compute_command_signature, is_verbose_override_command, resolve_spool_dir  # noqa: E402 -- sys.path setup precedes local imports
 
 _SELF_CLI_RE = re.compile(r"(?<![A-Za-z0-9_-])(?:cg-spool(?:\.(?:exe|cmd|bat))?|cg_spool\.py)(?![A-Za-z0-9_-])", re.I)
 _SELF_MCP_LEAVES = frozenset(("cg_spool_slice", "cg_spool_grep", "cg_spool_list"))
@@ -39,7 +49,7 @@ def _has_active_security(runtime_cfg: Mapping[str, Any]) -> bool:
     packs = runtime_cfg.get("policy_packs")
     return isinstance(packs, list) and any(isinstance(e, Mapping) and e.get("enabled", True) and str(e.get("kind") or "security") == "security" for e in packs)
 
-def _snapshot_session_state(state_dir_path: Path) -> dict[str, Any]:
+def _snapshot_session_state(state_dir_path: Path, workspace_roots: Sequence[str] = ()) -> dict[str, Any]:
     """Capture a consistent snapshot of session ledger state without creating new files."""
     probe = state_dir_path
     while not probe.exists() and probe != probe.parent: probe = probe.parent
@@ -53,6 +63,8 @@ def _snapshot_session_state(state_dir_path: Path) -> dict[str, Any]:
                 if isinstance((loaded := json.loads(sf.read_text(encoding="utf-8"))), dict): state = loaded
             except (OSError, json.JSONDecodeError): pass
     snap = {k: copy.deepcopy(v) for k, v in state.items() if k != "files"}
+    snap.update(snapshot_recent_paths(state))
+    snap["workspace_roots"] = tuple(workspace_roots)
     snap["has_local_reads"], snap["state_dir_writable"] = isinstance(state.get("files"), dict) and bool(state.get("files")), writable
     return snap
 
@@ -74,17 +86,35 @@ def _memoize_session_model(state_dir_path: Path, norm: NormalizedToolCall, trans
         return model_identity.detect_model(norm.harness, norm.session_id, transcript_path, state_dir=state_dir_path)
     return model
 
-def _handle_file_mutation(state_dir_path: Path, raw_paths: str | tuple[str, ...], shadow_path: Path | None = None) -> dict[str, Any]:
-    targets = (raw_paths,) if isinstance(raw_paths, str) else raw_paths
-    if targets:
-        try:
-            with locked_state(state_dir_path) as txn:
-                if invalidate_mutated_paths(txn.state, targets): txn.dirty = True
-        except OSError as exc:
-            _safe_warn(f"mutation invalidation fallback ({type(exc).__name__}): {exc}", "mutation_invalidation")
-        if (shadow_path or DEFAULT_SHADOW_PATH).is_file():
-            run_telemetry_safely(lambda: [invalidate_shadow_ledger(raw_path=t, shadow_path=shadow_path) for t in targets], context="shadow_invalidate")
-    return {"decision": "allow"}
+def _apply_mutation_state(
+    state_dir_path: Path, raw_paths: str | tuple[str, ...], shadow_path: Path | None = None,
+    *, step_spec: tuple[int, bool] = (0, False), edit_phase: str = "",
+) -> int:
+    step_idx, auto_step = step_spec
+    targets, eff_step = ((raw_paths,) if isinstance(raw_paths, str) else raw_paths), step_idx
+    if not targets: return eff_step
+    try:
+        with locked_state(state_dir_path) as txn:
+            if auto_step and step_idx <= 0:
+                eff_step = int(txn.state.get("auto_step_seq") or 0) + 1
+                txn.state["auto_step_seq"], txn.dirty = eff_step, True
+            if invalidate_mutated_paths(txn.state, targets): txn.dirty = True
+            if edit_phase and record_recent_edit(txn.state, targets, eff_step, phase=edit_phase): txn.dirty = True
+    except OSError as exc:
+        _safe_warn(f"mutation invalidation fallback ({type(exc).__name__}): {exc}", "mutation_invalidation")
+    if (shadow_path or DEFAULT_SHADOW_PATH).is_file():
+        run_telemetry_safely(lambda: [invalidate_shadow_ledger(raw_path=t, shadow_path=shadow_path) for t in targets], context="shadow_invalidate")
+    return eff_step
+
+def _seed_archived_step_floor(state_dir_path: Path, outcomes_path: Path | None, outcomes_sess_id: str, snapshot: dict[str, Any]) -> None:
+    if int(snapshot.get("auto_step_seq") or 0) > 0: return
+    if (floor := read_session_archived_max_step(outcomes_path, outcomes_sess_id)) <= 0: return
+    def _seed() -> None:
+        with locked_state(state_dir_path) as txn:
+            cur = int(txn.state.get("auto_step_seq") or 0)
+            if cur < floor: txn.state["auto_step_seq"], txn.dirty, cur = floor, True, floor
+            snapshot["auto_step_seq"] = cur
+    run_telemetry_safely(_seed, context="step_floor")
 
 def _pop_followup(entry: dict[str, Any]) -> tuple[Any, Any]:
     return entry.pop("pending_followup_kind", None), entry.pop("outline_pull_step", None)
@@ -105,11 +135,19 @@ def _is_non_self_mcp(norm: NormalizedToolCall) -> bool:
     inner = str(ti.get("name") or ti.get("tool_name") or "") if tn == "call_mcp_tool" and isinstance(ti, Mapping) else tn
     return inner.rsplit("__", 1)[-1].rsplit(":", 1)[-1] not in _SELF_MCP_LEAVES
 
-def _apply_spool_followup(sess_id: str, norm: NormalizedToolCall, step_idx: int, sp_dir: str | None, outcomes_path: Path | None) -> bool:
+def _apply_spool_followup(outcomes_sess_id: str, norm: NormalizedToolCall, step_idx: int, sp_dir: str | None, outcomes_path: Path | None) -> bool:
     fu = classify_pre_tool_spool_followup(norm.original_tool_name, norm.original_tool_input, spool_dir=resolve_spool_dir(sp_dir),
                                           workspace_root=norm.cwd, workspace_roots=norm.workspace_roots, session_id=norm.session_id)
-    if fu is None: return False
-    return record_spool_followup_request(sess_id, str(fu["spool_id"]), {"call_id": norm.call_id, "recovery": fu["recovery"], "regret": fu["regret"], "step_idx": step_idx}, ledger_path=outcomes_path)
+    return fu is not None and record_spool_followup_request(
+        outcomes_sess_id, str(fu["spool_id"]), {"call_id": norm.call_id, "recovery": fu["recovery"], "regret": fu["regret"], "step_idx": step_idx}, ledger_path=outcomes_path
+    )
+
+
+def _emit_spool_reversals(revs: list[dict[str, Any]], fallback_harness: str, stats_path: Path | None, eff_cid: str | None) -> None:
+    for idx, rev in enumerate(revs):
+        if (sb := int(rev.get("saved_bytes") or 0)) > 0:
+            record_credit_reversal(str(rev.get("harness") or fallback_harness), sb, stats_path=stats_path, is_partial=False,
+                                   event_id=(f"{eff_cid}#{idx}" if (eff_cid and idx > 0) else eff_cid))
 
 def evaluate_hook(payload: dict[str, Any], state_dir: str | None = None, cli_harness: str | None = None) -> dict[str, Any]:
     """Evaluate PreToolUse hook payload across Antigravity, Claude Code, Cursor, and Codex."""
@@ -127,7 +165,7 @@ def evaluate_hook(payload: dict[str, Any], state_dir: str | None = None, cli_har
     try:
         state_dir_path = resolve_state_dir(payload, state_dir)
         runtime_cfg = apply_runtime_governor(runtime_cfg, orig_norm.harness, state_dir=state_dir, payload=payload)
-        snapshot = _snapshot_session_state(state_dir_path)
+        snapshot = _snapshot_session_state(state_dir_path, orig_norm.workspace_roots)
         block_dec, eval_records, norm, pack_ow = apply_policy_packs_with_records(orig_norm, runtime_cfg, state_dir_path=state_dir_path, session_state_snapshot=snapshot)
         if block_dec is not None:
             saved_ok = run_pre_decision_hooks(eval_records)
@@ -146,8 +184,11 @@ def evaluate_hook(payload: dict[str, Any], state_dir: str | None = None, cli_har
             if st_p2 == "discard": norm, pack_ow = orig_norm, None
 
         tool_name, args, step_idx = norm.canonical_tool, norm.canonical_args, norm.step_idx
+        outcomes_sess_id = outcomes_session_id(payload, norm.session_id)
         stats_path = (Path(state_dir) / "telemetry_stats.json") if state_dir else None
         outcomes_path, shadow_path = ledger_path_for(state_dir), shadow_path_for(state_dir)
+        if norm.harness != "antigravity" and step_idx <= 0:
+            _seed_archived_step_floor(state_dir_path, outcomes_path, outcomes_sess_id, snapshot)
         eff_cid = None if norm.has_synthetic_call_id else (norm.call_id or None)
         reg_win = int(runtime_cfg.get("regret_window_steps") or 2)
         tr_raw = payload.get("transcript_path") or payload.get("transcriptPath")
@@ -156,15 +197,12 @@ def evaluate_hook(payload: dict[str, Any], state_dir: str | None = None, cli_har
         allow_dec: dict[str, Any] = {"decision": "allow", "overwrite": pack_ow} if pack_ow else {"decision": "allow"}
         _allow = lambda d, n: (run_pre_decision_hooks(eval_records), format_pre_tool_output(d, n))[1]
         _deny = lambda d, n: (run_pre_decision_hooks(eval_records), _format_deny_safely(d or {}, n, STATIC_POLICY_INTERNAL_DENY_REASON))[1]
-        _close_win = lambda s: (run_telemetry_safely(lambda: close_outcome_windows(norm.session_id, s, ledger_path=outcomes_path), context="close_windows") if s > 0 else None)
+        _close_win = lambda s: (run_telemetry_safely(lambda: close_outcome_windows(outcomes_sess_id, s, ledger_path=outcomes_path), context="close_windows") if s > 0 else None)
 
         if tool_name in ("edit_file", "write_file", "delete_file"):
             targets: tuple[str, ...] = tuple(norm.mutated_paths) or ((rp.strip(),) if isinstance((rp := args.get("Path") or args.get("TargetFile") or args.get("AbsolutePath")), str) and rp.strip() else ())
-            cur_s = step_idx
-            if targets:
-                _handle_file_mutation(state_dir_path, targets, shadow_path=shadow_path)
-                if norm.harness != "antigravity" and step_idx <= 0: cur_s = advance_session_step(state_dir_path)
-            run_telemetry_safely(lambda: reconcile_mutation_windows(norm.session_id, targets, ledger_path=outcomes_path), context="reconcile_mutation")
+            cur_s = _apply_mutation_state(state_dir_path, targets, shadow_path=shadow_path, step_spec=(step_idx, norm.harness != "antigravity"), edit_phase="pre") if targets else step_idx
+            run_telemetry_safely(lambda: reconcile_mutation_windows(outcomes_sess_id, targets, ledger_path=outcomes_path, include_range_trim=False), context="reconcile_mutation")
             _close_win(cur_s)
             return _allow(allow_dec, norm)
 
@@ -177,16 +215,18 @@ def evaluate_hook(payload: dict[str, Any], state_dir: str | None = None, cli_har
             off_raw = args.get("ByteOffset") or args.get("ContentOffset")
             byte_offset = int(off_raw) if isinstance(off_raw, int) and off_raw > 0 else 0
             opt_cfg = runtime_cfg.get("optimizers", {})
-            allow_auto_outline, can_trim = (str(opt_cfg.get("auto_outline", "active")) == "active"), (str(opt_cfg.get("range_trim", "active")) == "active")
+            cursor_perm_ok = not (norm.harness == "cursor" and norm.permission_mode is not None and norm.permission_mode not in AUTO_APPROVED_PERMISSION_MODES)
+            allow_auto_outline = str(opt_cfg.get("auto_outline", "active")) == "active"
+            can_trim = (str(opt_cfg.get("range_trim", "active")) == "active") and cursor_perm_ok and not (norm.harness in ("claude", "cursor") and not norm.has_explicit_bounds)
             enable_twg = runtime_cfg.get("integrations", {}).get("atlassian_twg") == "active"
-            min_tier = 1 if runtime_cfg.get("read_confirm_policy", "strict") == "bounded" else 2
+            min_tier = 1 if resolve_read_confirm_policy(runtime_cfg, norm.harness) == "bounded" else 2
             planned: PlannedFileRead | None = None
             try:
                 planned = plan_file_read_verdict(
                     state_dir_path=state_dir_path, raw_path=raw_path.strip(), start_line=start_line, end_line=end_line, byte_offset=byte_offset,
                     step_idx=step_idx, allow_auto_outline=allow_auto_outline, path_arg_key=path_arg_key,
                     auto_increment_step=(norm.harness != "antigravity" and step_idx <= 0), harness=norm.harness, read_tool=tool_name,
-                    can_trim=can_trim, can_redirect_path=(allow_auto_outline or enable_twg), call_id=norm.call_id,
+                    can_trim=can_trim, can_redirect_path=(allow_auto_outline or enable_twg) and cursor_perm_ok, call_id=norm.call_id,
                     synthetic_id=norm.has_synthetic_call_id, model=str(snapshot.get("model") or "unknown"), min_tier=min_tier)
             except (StatePersistenceError, OSError) as exc:
                 _safe_warn(f"plan_file_read_verdict fallback ({type(exc).__name__}): {exc}", "plan_read")
@@ -220,19 +260,19 @@ def evaluate_hook(payload: dict[str, Any], state_dir: str | None = None, cli_har
                 if kind == "outline" or read_outcome.followup_resolution is not None:
                     mod = _memoize_session_model(state_dir_path, norm, transcript_path, eff_step)
                     if kind == "outline":
-                        dispatch_direct_outcome(record_direct_outcome, norm.harness, mod, "outline", "applied", outcomes_path, session_id=norm.session_id, step_idx=eff_step, call_id=eff_cid)
+                        dispatch_direct_outcome(record_direct_outcome, norm.harness, mod, "outline", "applied", outcomes_path, session_id=outcomes_sess_id, step_idx=eff_step, call_id=eff_cid)
                         if planned is not None and planned.meta is not None and planned.meta.pending_followup_kind == "outline":
-                            open_outcome_window(norm.harness, mod, "outline", norm.session_id, planned.canon, eff_step, regret_window_steps=reg_win, ledger_path=outcomes_path)
+                            open_outcome_window(norm.harness, mod, "outline", outcomes_sess_id, planned.canon, eff_step, regret_window_steps=reg_win, ledger_path=outcomes_path)
                     if read_outcome.followup_resolution is not None:
                         p_kind, p_out = read_outcome.followup_resolution
                         peers = planned.meta.peer_paths if (planned is not None and planned.meta is not None) else ()
-                        dispatch_direct_outcome(record_direct_outcome, norm.harness, mod, p_kind, p_out, outcomes_path, increment_total=False, session_id=norm.session_id, step_idx=eff_step, call_id=eff_cid)
-                        consume_outcome_windows(norm.session_id, ((planned.canon,) + peers) if planned is not None else (), kind=p_kind, ledger_path=outcomes_path)
-                _apply_spool_followup(norm.session_id, orig_norm, eff_step, sp_dir_arg, outcomes_path)
+                        dispatch_direct_outcome(record_direct_outcome, norm.harness, mod, p_kind, p_out, outcomes_path, increment_total=False, session_id=outcomes_sess_id, step_idx=eff_step, call_id=eff_cid)
+                        consume_outcome_windows(outcomes_sess_id, ((planned.canon,) + peers) if planned is not None else (), kind=p_kind, ledger_path=outcomes_path)
+                _apply_spool_followup(outcomes_sess_id, orig_norm, eff_step, sp_dir_arg, outcomes_path)
                 if kind != "outline":
                     regret_target = planned.canon if (planned is not None and planned.canon) else os.path.realpath(raw_path.strip())
-                    record_range_trim_regret(norm.session_id, regret_target, start_line, None if end_line == -1 else end_line, eff_step, ledger_path=outcomes_path)
-                if eff_step > 0: close_outcome_windows(norm.session_id, eff_step, ledger_path=outcomes_path)
+                    record_range_trim_regret(outcomes_sess_id, regret_target, start_line, None if end_line == -1 else end_line, eff_step, ledger_path=outcomes_path)
+                if eff_step > 0: close_outcome_windows(outcomes_sess_id, eff_step, ledger_path=outcomes_path)
 
             run_telemetry_safely(_record_read_telemetry, context="read_telemetry")
             return output
@@ -243,7 +283,11 @@ def evaluate_hook(payload: dict[str, Any], state_dir: str | None = None, cli_har
             auto_step = advance_session_step(state_dir_path) if (norm.harness != "antigravity" and step_idx <= 0) else 0
             cur_cmd_step = step_idx if step_idx > 0 else auto_step
             raw_cwd = args.get("Cwd")
-            cmd_cwd = norm.cwd or (raw_cwd.strip() if isinstance(raw_cwd, str) and raw_cwd.strip() else None)
+            raw_c = raw_cwd.strip() if isinstance(raw_cwd, str) and raw_cwd.strip() not in ("", "/", "\\") else None
+            cmd_cwd = norm.cwd or raw_c
+            write_targets = tuple(dict.fromkeys(p for p, _ in extract_shell_write_targets(cmd_line, cwd=cmd_cwd, workspace_roots=norm.workspace_roots)))
+            if write_targets:
+                _apply_mutation_state(state_dir_path, write_targets, shadow_path=shadow_path)
             is_pull, pull_step, shell_targets = is_outline_pull(cmd_line), [cur_cmd_step], []
             if is_pull:
                 pull_targets = [(t, sha) for t in extract_outline_pull_targets(cmd_line, cmd_cwd) for sha in (compute_file_sha256(t),) if sha is not None]
@@ -268,10 +312,25 @@ def evaluate_hook(payload: dict[str, Any], state_dir: str | None = None, cli_har
                     run_telemetry_safely(_stamp_pull, context="stamp_outline_pull")
 
                 def _record_pull() -> None:
-                    record_telemetry_count(norm.harness, "outline_pulls", stats_path)
+                    total_base, total_saved = 0, 0
+                    if pull_targets:
+                        max_b = HARNESS_CAPABILITIES.get(norm.harness, HARNESS_CAPABILITIES["claude"]).max_slice_bytes
+                        end_cap = cap_end_line_for_harness(norm.harness, 1, -1)
+                        for target, _ in pull_targets:
+                            base_t = estimate_slice_bytes(target, 1, end_cap, byte_cap=max_b)
+                            try:
+                                out_len = len(generate_outline(target).encode("utf-8", errors="ignore"))
+                            except OSError:
+                                out_len = base_t
+                            total_base += base_t
+                            total_saved += max(0, base_t - out_len)
+                    if total_base > 0:
+                        record_telemetry_event(norm.harness, "outline_pulls", total_base, total_saved, stats_path=stats_path, event_id=eff_cid)
+                    else:
+                        record_telemetry_count(norm.harness, "outline_pulls", stats_path)
                     mod = _memoize_session_model(state_dir_path, norm, transcript_path, pull_step[0])
-                    dispatch_direct_outcome(record_direct_outcome, norm.harness, mod, "outline_pull", "applied", outcomes_path, count=pull_count, session_id=norm.session_id, step_idx=pull_step[0], call_id=eff_cid)
-                    for target, _ in pull_targets: open_outcome_window(norm.harness, mod, "outline_pull", norm.session_id, target, pull_step[0], regret_window_steps=reg_win, ledger_path=outcomes_path)
+                    dispatch_direct_outcome(record_direct_outcome, norm.harness, mod, "outline_pull", "applied", outcomes_path, count=pull_count, session_id=outcomes_sess_id, step_idx=pull_step[0], call_id=eff_cid)
+                    for target, _ in pull_targets: open_outcome_window(norm.harness, mod, "outline_pull", outcomes_sess_id, target, pull_step[0], regret_window_steps=reg_win, ledger_path=outcomes_path)
                 run_telemetry_safely(_record_pull, context="outline_pull")
             elif (shell_targets := extract_shell_read_targets(cmd_line, cmd_cwd)):
                 def _record_shell_followups() -> None:
@@ -297,8 +356,8 @@ def evaluate_hook(payload: dict[str, Any], state_dir: str | None = None, cli_har
                                 if p_kind in ("outline", "outline_pull") and (not entry.get("sha256") or not sha or entry.get("sha256") == sha):
                                     resolved.append((target, p_kind, kl))
                     if rewound:
-                        if (shadow_path or DEFAULT_SHADOW_PATH).is_file(): invalidate_shadow_ledger(session_id=norm.session_id, max_step=step_idx, inclusive_rewind=True, shadow_path=shadow_path)
-                        close_outcome_windows(norm.session_id, rewind_step=step_idx, ledger_path=outcomes_path)
+                        if (shadow_path or DEFAULT_SHADOW_PATH).is_file(): invalidate_shadow_ledger(session_id=outcomes_sess_id, max_step=step_idx, inclusive_rewind=True, shadow_path=shadow_path)
+                        close_outcome_windows(outcomes_sess_id, rewind_step=step_idx, ledger_path=outcomes_path)
                     if resolved:
                         mod = _memoize_session_model(state_dir_path, norm, transcript_path, cur_cmd_step)
                         counts: dict[tuple[str, str], int] = {}
@@ -308,18 +367,23 @@ def evaluate_hook(payload: dict[str, Any], state_dir: str | None = None, cli_har
                             key = (p_kind, "targeted_followup" if bounded else "shell_bypass")
                             counts[key] = counts.get(key, 0) + 1
                             by_kind.setdefault(p_kind, []).append(target)
-                        for (p_kind, out_name), cnt in counts.items(): dispatch_direct_outcome(record_direct_outcome, norm.harness, mod, p_kind, out_name, outcomes_path, increment_total=False, session_id=norm.session_id, step_idx=cur_cmd_step, call_id=eff_cid, count=cnt)
-                        for p_kind, tgts in by_kind.items(): consume_outcome_windows(norm.session_id, tgts, kind=p_kind, ledger_path=outcomes_path)
+                        for (p_kind, out_name), cnt in counts.items(): dispatch_direct_outcome(record_direct_outcome, norm.harness, mod, p_kind, out_name, outcomes_path, increment_total=False, session_id=outcomes_sess_id, step_idx=cur_cmd_step, call_id=eff_cid, count=cnt)
+                        for p_kind, tgts in by_kind.items(): consume_outcome_windows(outcomes_sess_id, tgts, kind=p_kind, ledger_path=outcomes_path)
                 run_telemetry_safely(_record_shell_followups, context="shell_bypass")
 
             is_verb, base_sig = is_verbose_override_command(cmd_line)
             cmd_sig = "" if (is_pull or _SELF_CLI_RE.search(cmd_line)) else compute_command_signature(orig_norm.original_tool_name or "Bash", cmd_line)
 
             def _correlate_shell() -> None:
-                if is_verb and base_sig: record_cli_verbose_regret(norm.session_id, base_sig, cur_cmd_step, ledger_path=outcomes_path)
-                if not _apply_spool_followup(norm.session_id, orig_norm, cur_cmd_step, sp_dir_arg, outcomes_path) and cmd_sig: record_spool_command_repeat(norm.session_id, cmd_sig, cur_cmd_step, ledger_path=outcomes_path)
-                for t in shell_targets: record_range_trim_regret(norm.session_id, os.path.realpath(t), 1, None, cur_cmd_step, is_shell_bypass=True, ledger_path=outcomes_path)
-                if (ws := pull_step[0] if is_pull else cur_cmd_step) > 0: close_outcome_windows(norm.session_id, ws, ledger_path=outcomes_path)
+                revs: list[dict[str, Any]] = []
+                if is_verb and base_sig: record_cli_verbose_regret(outcomes_sess_id, base_sig, cur_cmd_step, ledger_path=outcomes_path)
+                if not _apply_spool_followup(outcomes_sess_id, orig_norm, cur_cmd_step, sp_dir_arg, outcomes_path) and cmd_sig:
+                    record_spool_command_repeat(outcomes_sess_id, cmd_sig, cur_cmd_step, ledger_path=outcomes_path, reversals_out=revs)
+                _emit_spool_reversals(revs, norm.harness, stats_path, eff_cid)
+                if write_targets:
+                    reconcile_mutation_windows(outcomes_sess_id, write_targets, ledger_path=outcomes_path, include_range_trim=False)
+                for t in shell_targets: record_range_trim_regret(outcomes_sess_id, os.path.realpath(t), 1, None, cur_cmd_step, is_shell_bypass=True, ledger_path=outcomes_path)
+                if (ws := pull_step[0] if is_pull else cur_cmd_step) > 0: close_outcome_windows(outcomes_sess_id, ws, ledger_path=outcomes_path)
             run_telemetry_safely(_correlate_shell, context="shell_correlation")
 
             enable_twg = runtime_cfg.get("integrations", {}).get("atlassian_twg") == "active"
@@ -337,18 +401,25 @@ def evaluate_hook(payload: dict[str, Any], state_dir: str | None = None, cli_har
                             record_telemetry_count(norm.harness, "cli_rewrites", stats_path)
                             mod = _memoize_session_model(state_dir_path, norm, transcript_path, cur_cmd_step)
                             cli_step = cur_cmd_step or (1 if norm.harness != "antigravity" else 0)
-                            dispatch_direct_outcome(record_direct_outcome, norm.harness, mod, "cli_rewrite", "applied", outcomes_path, session_id=norm.session_id, step_idx=cli_step, call_id=eff_cid)
-                            if cli_sig := compute_command_signature(orig_norm.original_tool_name or "Bash", cmd_line):
-                                open_outcome_window(norm.harness, mod, "cli_rewrite", norm.session_id, f"cli:{cli_sig}", cli_step, regret_window_steps=reg_win, ledger_path=outcomes_path, meta={"base_sig": cli_sig})
+                            cli_sig_val = compute_command_signature(orig_norm.original_tool_name or "Bash", cmd_line)
+                            def _queue_cli() -> None:
+                                with locked_state(state_dir_path) as txn:
+                                    if enqueue_pending_cli_rewrite(txn.state, call_id=eff_cid or "", cmd_sig=cli_sig_val, step=cli_step, rule=cli_rewrite_rule_for(cmd_line, rewritten)):
+                                        txn.dirty = True
+                            run_telemetry_safely(_queue_cli, context="cli_rewrite_queue")
+                            dispatch_direct_outcome(record_direct_outcome, norm.harness, mod, "cli_rewrite", "applied", outcomes_path, session_id=outcomes_sess_id, step_idx=cli_step, call_id=eff_cid)
+                            if cli_sig_val: open_outcome_window(norm.harness, mod, "cli_rewrite", outcomes_sess_id, f"cli:{cli_sig_val}", cli_step, regret_window_steps=reg_win, ledger_path=outcomes_path, meta={"base_sig": cli_sig_val})
                         run_telemetry_safely(_rec_cli, context="cli_rewrites")
                         return output
             return _allow(allow_dec, norm)
 
         def _correlate_other() -> None:
             cur_s = step_idx if step_idx > 0 else (advance_session_step(state_dir_path) if norm.harness != "antigravity" else 0)
-            if not _apply_spool_followup(norm.session_id, orig_norm, cur_s, sp_dir_arg, outcomes_path) and _is_non_self_mcp(orig_norm):
-                record_spool_command_repeat(norm.session_id, compute_command_signature(orig_norm.original_tool_name, orig_norm.original_tool_input), cur_s, ledger_path=outcomes_path)
-            if cur_s > 0: close_outcome_windows(norm.session_id, cur_s, ledger_path=outcomes_path)
+            revs_o: list[dict[str, Any]] = []
+            if not _apply_spool_followup(outcomes_sess_id, orig_norm, cur_s, sp_dir_arg, outcomes_path) and _is_non_self_mcp(orig_norm):
+                record_spool_command_repeat(outcomes_sess_id, compute_command_signature(orig_norm.original_tool_name, orig_norm.original_tool_input), cur_s, ledger_path=outcomes_path, reversals_out=revs_o)
+            _emit_spool_reversals(revs_o, norm.harness, stats_path, eff_cid)
+            if cur_s > 0: close_outcome_windows(outcomes_sess_id, cur_s, ledger_path=outcomes_path)
         run_telemetry_safely(_correlate_other, context="mcp_correlation")
         return _allow(allow_dec, norm)
     except Exception as exc:

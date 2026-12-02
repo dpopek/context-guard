@@ -764,3 +764,19 @@ def test_installer_rollback_restores_cg_spool_and_cursor_mcp(
     assert cursor_mcp.read_text(encoding="utf-8") == orig_mcp
     assert not (bin_dir / "cg-spool").exists()
     assert not (bin_dir / "cg-outline").exists()
+
+
+def test_cursor_workspace_roots_apply_patch_and_permission_gate(tmp_path: Path) -> None:
+    src_f = tmp_path / "pkg" / "mod.py"
+    src_f.parent.mkdir(parents=True)
+    src_f.write_text("x = 1\n", encoding="utf-8")
+    p_unbounded = {"session_id": "cu", "cwd": "/", "workspace_roots": [str(tmp_path)], "tool_name": "Read", "tool_input": {"relative_workspace_path": "pkg/mod.py"}}
+    n_unb = normalize_pre_tool_payload(p_unbounded, cli_harness="cursor")
+    assert n_unb.canonical_args["Path"] == os.path.realpath(str(src_f)) and not n_unb.has_explicit_bounds
+    n_bnd = normalize_pre_tool_payload({**p_unbounded, "permission_mode": "default", "tool_input": {"target_file": "pkg/mod.py", "offset": 2, "limit": 5}}, cli_harness="cursor")
+    assert n_bnd.has_explicit_bounds and format_pre_tool_output({"decision": "allow", "overwrite": {"StartLine": 3, "EndLine": 5}}, n_bnd) == {}
+    n_auto = normalize_pre_tool_payload({**p_unbounded, "permission_mode": "bypassPermissions", "tool_input": {"filePath": str(src_f), "offset": 2, "limit": 5}}, cli_harness="cursor")
+    out_auto = format_pre_tool_output({"decision": "allow", "overwrite": {"StartLine": 3, "EndLine": 5}}, n_auto)
+    assert out_auto["hookSpecificOutput"]["updatedInput"]["offset"] == 3
+    ap = normalize_pre_tool_payload({"session_id": "cu", "cwd": str(tmp_path), "tool_name": "ApplyPatch", "tool_input": {"patch": "*** Begin Patch\n*** Update File: pkg/mod.py\n*** End Patch"}}, cli_harness="cursor")
+    assert ap.canonical_tool == "edit_file" and ap.mutated_paths == (os.path.realpath(str(src_f)),)

@@ -4,10 +4,10 @@ from __future__ import annotations
 import os, re
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Literal, Mapping
+from typing import Any, Literal, Mapping, Sequence
 
 from core.contracts import SpoolDecision
-from core.platform_io import safe_finite_int, warn
+from core.platform_io import resolve_path_with_roots, safe_finite_int, warn
 from hooks.file_io import count_file_lines_streaming
 from policies.api import HARNESS_OUTPUT_CAPABILITIES, RuntimeCapabilities
 
@@ -65,6 +65,7 @@ class NormalizedToolCall:
     call_id: str = ""
     has_synthetic_call_id: bool = False
     workspace_roots: tuple[str, ...] = ()
+    has_explicit_bounds: bool = False
 
 
 _AG_MUTATION_TOOLS = frozenset(("edit_file", "write_file", "delete_file", "replace_file_content", "multi_replace_file_content", "write_to_file"))
@@ -74,9 +75,10 @@ _STD_EDIT_WRITE_TOOLS = frozenset((
     "multi_replace_file_content", "write_to_file",
 ))
 _DELETE_TOOLS = frozenset(("Delete", "DeleteFile", "delete_file"))
-_READ_PATH_KEYS = ("file_path", "notebook_path", "path", "Path", "AbsolutePath")
-_EDIT_PATH_KEYS = (*_READ_PATH_KEYS[:3], "relative_workspace_path", "Path", "TargetFile", "AbsolutePath", "filePath")
+_READ_PATH_KEYS = ("file_path", "notebook_path", "path", "relative_workspace_path", "target_file", "filePath", "Path", "AbsolutePath")
+_EDIT_PATH_KEYS = (*_READ_PATH_KEYS, "TargetFile")
 _READ_OW_PATH_KEYS = ("Path", "AbsolutePath", "TargetFile", "file_path", "notebook_path", "path")
+_READ_OW_KEY_PREF = ("file_path", "path", "Path", "target_file", "filePath", "relative_workspace_path")
 _READ_OW_SPECIAL_KEYS = frozenset((*_READ_OW_PATH_KEYS, "StartLine", "EndLine"))
 
 
@@ -84,11 +86,32 @@ def _clean_str(raw: Any) -> str | None:
     return raw.strip() if isinstance(raw, str) and raw.strip() else None
 
 
+def _clean_cwd(raw: Any) -> str | None:
+    return None if not (cl := _clean_str(raw)) or cl in ("/", "\\") else cl
+
+
 def _first_str(src: dict[str, Any], *keys: str) -> str:
     for k in keys:
         if (v := src.get(k)) is not None and not isinstance(v, bool) and (s := str(v).strip()):
             return s
     return ""
+
+
+def _resolve_input_path(src: dict[str, Any], keys: tuple[str, ...], cwd: str | None, ws_roots: tuple[str, ...]) -> str:
+    for k in keys:
+        if (v := src.get(k)) is not None and not isinstance(v, bool) and (s := str(v).strip()):
+            if os.path.isabs(s) or s.startswith("/") or (len(s) >= 3 and s[0].isalpha() and s[1] == ":" and s[2] in ("/", "\\")):
+                return s
+            if k == "relative_workspace_path" and ws_roots:
+                return resolve_path_with_roots(s, ws_roots[0], (*ws_roots[1:], *((cwd,) if cwd else ())))
+            return resolve_path_with_roots(s, cwd, ws_roots)
+    return ""
+
+
+def _has_explicit_bounds(src: Mapping[str, Any]) -> bool:
+    if any(src.get(k) is not None and not isinstance(src.get(k), bool) and safe_finite_int(src.get(k), 0) >= 1 for k in ("offset", "limit", "EndLine")):
+        return True
+    return src.get("StartLine") is not None and not isinstance(src.get("StartLine"), bool) and safe_finite_int(src.get("StartLine"), 0) > 1
 
 
 def detect_harness(payload: dict[str, Any], cli_harness: str | None = None, env: dict[str, str] | None = None) -> HarnessName:
@@ -112,14 +135,10 @@ def detect_harness(payload: dict[str, Any], cli_harness: str | None = None, env:
     return "claude"
 
 
-def _resolve_with_cwd(raw_path: str, cwd: str | None) -> str:
-    if not (cl := raw_path.strip()):
-        return ""
-    return cl if (os.path.isabs(cl) or cl.startswith("/") or not cwd) else str(Path(cwd) / cl)
-
-
-def extract_apply_patch_paths(tool_input: dict[str, Any] | str, cwd: str | None = None) -> list[str]:
-    """Extract target file paths from Codex `apply_patch` input."""
+def extract_apply_patch_paths(
+    tool_input: dict[str, Any] | str, cwd: str | None = None, workspace_roots: Sequence[str] = (),
+) -> list[str]:
+    """Extract target file paths from Codex/Cursor `apply_patch` / `ApplyPatch` input."""
     if isinstance(tool_input, str):
         patch_text = tool_input
     elif isinstance(tool_input, dict):
@@ -129,7 +148,7 @@ def extract_apply_patch_paths(tool_input: dict[str, Any] | str, cwd: str | None 
     paths: list[str] = []
     seen: set[str] = set()
     for match in _APPLY_PATCH_HEADER_RE.finditer(patch_text):
-        if (raw_p := match.group(1).strip()) and (res := _resolve_with_cwd(raw_p, cwd)) not in seen:
+        if (raw_p := match.group(1).strip()) and (res := resolve_path_with_roots(raw_p, cwd, workspace_roots)) not in seen:
             seen.add(res)
             paths.append(res)
     return paths
@@ -165,11 +184,12 @@ def normalize_pre_tool_payload(
         tc = raw if isinstance((raw := payload.get("toolCall")), dict) else {}
         raw_tool = str(tc.get("name") or "")
         orig_args = dict(raw_a) if isinstance((raw_a := tc.get("args")), dict) else {}
-        cwd, art_dir = _clean_str(payload.get("cwd")), _clean_str(payload.get("artifactDirectoryPath"))
+        cwd = _clean_cwd(payload.get("cwd")) or (ws_roots[0] if ws_roots else None)
+        art_dir = _clean_str(payload.get("artifactDirectoryPath"))
         ag_args = dict(orig_args)
         for pf in ("Path", "TargetFile", "AbsolutePath"):
             if (cl := _clean_str(ag_args.get(pf))):
-                ag_args[pf] = _resolve_with_cwd(cl, cwd)
+                ag_args[pf] = resolve_path_with_roots(cl, cwd, ws_roots)
         mutated: tuple[str, ...] = ()
         ag_canon = raw_tool
         if raw_tool in _AG_MUTATION_TOOLS:
@@ -182,37 +202,42 @@ def normalize_pre_tool_payload(
             original_tool_name=raw_tool, original_tool_input=orig_args, session_id=str(payload.get("conversationId") or "default"),
             step_idx=safe_finite_int(payload.get("stepIdx"), default=0), cwd=cwd, artifact_dir=art_dir,
             mutated_paths=mutated, call_id=cid, has_synthetic_call_id=synth, workspace_roots=ws_roots,
+            has_explicit_bounds=_has_explicit_bounds(orig_args) if raw_tool in ("read_file", "view_file") else False,
         )
     raw_tool, raw_in = str(payload.get("tool_name") or ""), payload.get("tool_input")
     orig_in: dict[str, Any] = dict(raw_in) if isinstance(raw_in, dict) else ({"patch": raw_in} if isinstance(raw_in, str) else {})
     sess_id = _first_str(payload, "session_id", "conversation_id", "conversationId") or "default"
-    cwd, step_idx = _clean_str(payload.get("cwd")), safe_finite_int(payload.get("stepIdx"), default=0)
+    cwd = _clean_cwd(payload.get("cwd")) or _clean_cwd(orig_in.get("working_directory")) or (ws_roots[0] if ws_roots else None)
+    step_idx = safe_finite_int(payload.get("stepIdx"), default=0)
     raw_pm = payload.get("permission_mode")
     perm_mode = _clean_str(raw_pm if raw_pm not in (None, "") else payload.get("permissionMode"))
     cid, is_synth = _extract_call_id(payload.get("tool_use_id"), payload.get("call_id"), payload.get("tool_call_id"), payload.get("callId"))
 
-    def _build(c_tool: str, c_args: dict[str, Any], mut: tuple[str, ...] = ()) -> NormalizedToolCall:
+    def _build(c_tool: str, c_args: dict[str, Any], mut: tuple[str, ...] = (), *, exp_bounds: bool = False) -> NormalizedToolCall:
         return NormalizedToolCall(
             harness=harness, canonical_tool=c_tool, canonical_args=c_args, original_tool_name=raw_tool,
             original_tool_input=orig_in, session_id=sess_id, step_idx=step_idx, cwd=cwd, artifact_dir=None,
-            mutated_paths=mut, permission_mode=perm_mode, call_id=cid, has_synthetic_call_id=is_synth, workspace_roots=ws_roots,
+            mutated_paths=mut, permission_mode=perm_mode, call_id=cid, has_synthetic_call_id=is_synth,
+            workspace_roots=ws_roots, has_explicit_bounds=exp_bounds,
         )
 
     if raw_tool in ("Read", "NotebookRead", "read_file", "view_file"):
-        res_p = _resolve_with_cwd(_first_str(orig_in, *_READ_PATH_KEYS), cwd)
+        res_p = _resolve_input_path(orig_in, _READ_PATH_KEYS, cwd, ws_roots)
         if raw_tool == "NotebookRead" and (cid_nb := _clean_str(orig_in.get("cell_id"))):
-            return _build("NotebookRead", {"Path": res_p, "cell_id": cid_nb})
+            return _build("NotebookRead", {"Path": res_p, "cell_id": cid_nb}, exp_bounds=True)
         s_line, e_line, _ = normalize_line_bounds(
             orig_in.get("StartLine"), orig_in.get("EndLine"), offset_raw=orig_in.get("offset"),
             limit_raw=orig_in.get("limit"), has_start_key="StartLine" in orig_in, has_end_key="EndLine" in orig_in,
         )
-        return _build("view_file" if raw_tool == "view_file" else "read_file", {"Path": res_p, "StartLine": s_line, "EndLine": e_line})
+        return _build("view_file" if raw_tool == "view_file" else "read_file", {"Path": res_p, "StartLine": s_line, "EndLine": e_line}, exp_bounds=_has_explicit_bounds(orig_in))
     if raw_tool in _STD_EDIT_WRITE_TOOLS:
-        res_p = _resolve_with_cwd(_first_str(orig_in, *_EDIT_PATH_KEYS), cwd)
+        res_p = _resolve_input_path(orig_in, _EDIT_PATH_KEYS, cwd, ws_roots)
         mut_tool = "delete_file" if raw_tool in _DELETE_TOOLS else ("edit_file" if ("edit" in raw_tool.lower() or "replace" in raw_tool.lower()) else "write_file")
         return _build(mut_tool, {"Path": res_p}, (res_p,) if res_p else ())
-    if raw_tool == "apply_patch":
-        patch_paths = tuple(extract_apply_patch_paths(orig_in, cwd=cwd))
+    if raw_tool in ("apply_patch", "ApplyPatch"):
+        patch_paths = tuple(extract_apply_patch_paths(orig_in, cwd=cwd, workspace_roots=ws_roots))
+        if not patch_paths and isinstance(orig_in, dict) and (fb := _resolve_input_path(orig_in, _EDIT_PATH_KEYS, cwd, ws_roots)):
+            patch_paths = (fb,)
         return _build("edit_file", {"Path": patch_paths[0] if patch_paths else ""}, patch_paths)
     if raw_tool in ("Bash", "shell", "Shell", "exec", "exec_command", "run_command", "run_terminal_cmd"):
         return _build("run_command", {"CommandLine": _first_str(orig_in, "command", "cmd", "CommandLine")})
@@ -239,10 +264,12 @@ def format_pre_tool_output(decision: dict[str, Any], norm: NormalizedToolCall) -
         return {}
     updated = dict(norm.original_tool_input)
     if norm.canonical_tool in ("read_file", "view_file", "NotebookRead"):
+        if norm.harness == "cursor" and norm.permission_mode is not None and norm.permission_mode not in AUTO_APPROVED_PERMISSION_MODES:
+            return {}
         if norm.original_tool_name == "NotebookRead":
-            p_key = next((k for k in ("notebook_path", "file_path", "path", "Path") if k in updated), "notebook_path")
+            p_key = next((k for k in ("notebook_path", *_READ_OW_KEY_PREF) if k in updated), "notebook_path")
         else:
-            p_key = next((k for k in ("file_path", "path", "Path") if k in updated), "file_path")
+            p_key = next((k for k in _READ_OW_KEY_PREF if k in updated), "file_path")
         for pk in _READ_OW_PATH_KEYS:
             if isinstance(ow.get(pk), str) and ow[pk].strip():
                 updated[p_key] = ow[pk]

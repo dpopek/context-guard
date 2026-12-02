@@ -313,3 +313,57 @@ def test_end_to_end_handle_post_tool_use_cursor_mcp_json_spool_and_slice(
         state_dir=str(state_dir),
     )
     assert err_res == {}
+
+
+def test_antigravity_cursor_shell_formats_step_advance_subagent_and_tmp_floor(
+    isolated_user_env: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import io
+    import sys
+    from hooks import outcomes, post_tool_use as post_mod, state_store
+
+    # 1. Antigravity run_command & Cursor string/dict tool_output parsing + main() detect_harness fallback.
+    ag = post_mod.normalise_payload("antigravity", {"toolCall": {"name": "run_command", "args": {"CommandLine": "pytest"}}, "tool_response": {"output": "3 passed", "exit_code": 0}})
+    assert ag is not None and (ag.command, ag.output, ag.outcome) == ("pytest", "3 passed", "ok")
+    cu_txt = post_mod.normalise_payload("cursor", {"tool_name": "Shell", "tool_input": {"command": "pwd"}, "tool_output": {"text": "/repo\n", "exitCode": 0}})
+    assert cu_txt is not None and (cu_txt.output, cu_txt.outcome) == ("/repo\n", "ok")
+    cu_plain = post_mod.normalise_payload("cursor", {"tool_name": "Shell", "tool_input": {"command": "ls"}, "tool_output": "file_a\n"})
+    assert cu_plain is not None and (cu_plain.output, cu_plain.outcome) == ("file_a\n", "unknown")
+
+    ag_sd = tmp_path / "ag_main"
+    monkeypatch.setattr(sys, "stdin", io.StringIO(json.dumps({"conversationId": "ag1", "artifactDirectoryPath": str(ag_sd), "toolCall": {"name": "run_command", "args": {"CommandLine": "echo hi"}}, "tool_response": {"output": "hi", "exitCode": 0}})))
+    assert post_mod.main([]) == 0
+
+    # 2. Spool advances auto_step_seq across calls, isolates subagent outcomes via #sub:, and seeds floor from archived outcomes.
+    cfg_p = isolated_user_env / ".config" / "context-guard" / "config.json"
+    cfg_p.parent.mkdir(parents=True, exist_ok=True)
+    cfg_p.write_text(json.dumps({"optimizers": {"output_spool": "active", "cli_rewrites": "off"}, "integrations": {"cursor_spool_mcp": "active"}}), encoding="utf-8")
+    config.clear_config_cache()
+    repo = _repo(tmp_path, "step_repo")
+    spool_dir = tmp_path / "sp"
+    monkeypatch.setenv("CONTEXT_GUARD_SPOOL_DIR", str(spool_dir))
+    sd = tmp_path / "cur_st"
+    sd.mkdir()
+    big = _make_lines(220, prefix="line")
+    for idx in range(3):
+        handle_post_tool_use(
+            "cursor",
+            {"hook_event_name": "PostToolUse", "session_id": "sess-main", "agent_id": "sub-worker-a", "call_id": f"cid-{idx}", "tool_name": "MCP:analytics:query", "tool_input": {"sql": f"q{idx}"}, "tool_output": json.dumps({"content": [{"type": "text", "text": big}], "isError": False}), "cwd": str(repo)},
+            state_dir=str(sd),
+        )
+    sub_sdir = state_store.resolve_state_dir({"agent_id": "sub-worker-a"}, str(sd))
+    st_json = json.loads((sub_sdir / ".context_guard_state.json").read_text(encoding="utf-8"))
+    assert st_json["auto_step_seq"] == 3
+    led = outcomes.load_outcomes(outcomes.ledger_path_for(str(sd)))
+    assert any("#sub:" in k for k in led["open_windows"])
+
+    # Empty fresh /tmp state_dir seeds step floor above archived_max_step_by_session.
+    arch_p = outcomes.ledger_path_for(str(tmp_path / "cur_fresh"))
+    assert arch_p is not None
+    fresh_sd = tmp_path / "cur_fresh"
+    fresh_sd.mkdir()
+    arch_p.parent.mkdir(parents=True, exist_ok=True)
+    arch_p.write_text(json.dumps({"schema_version": 4, "archived_max_step_by_session": {"sess-floor": 14}, "archived_step_keys": [], "by_key": {}, "open_windows": {}, "step_ledger": {}, "totals": {}}), encoding="utf-8")
+    handle_post_tool_use("cursor", {"hook_event_name": "PostToolUse", "session_id": "sess-floor", "call_id": "cf-1", "tool_name": "MCP:analytics:query", "tool_input": {"sql": "qf"}, "tool_output": json.dumps({"content": [{"type": "text", "text": big}], "isError": False}), "cwd": str(repo)}, state_dir=str(fresh_sd))
+    fresh_st = json.loads((fresh_sd / ".context_guard_state.json").read_text(encoding="utf-8"))
+    assert fresh_st["auto_step_seq"] >= 15

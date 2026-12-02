@@ -266,3 +266,61 @@ def test_telemetry_and_outcomes_resolve_default_paths_lazily(
 
     tele_path.write_text(json.dumps({"saved_bytes": 777}), encoding="utf-8")
     assert tele.load_telemetry_stats().get("saved_bytes") == 777
+
+
+def test_unbounded_claude_cursor_skip_range_trim_but_bounded_and_recent_paths_work(
+    isolated_user_env: Path, tmp_path: Path
+) -> None:
+    cfg_p = isolated_user_env / ".config" / "context-guard" / "config.json"
+    cfg_p.parent.mkdir(parents=True, exist_ok=True)
+    cfg_p.write_text(json.dumps({"optimizers": {"range_trim": "active", "auto_outline": "off"}, "read_confirm_policy": "bounded"}), encoding="utf-8")
+    clear_config_cache()
+    mod = write_python_module(tmp_path / "m_unb.py", funcs=60, body_lines=6)
+    sd_cl, sd_cu = tmp_path / "sd_cl", tmp_path / "sd_cu"
+
+    # Populate prior covered read [1..250] on Claude and verify unbounded Read passes through without range_trim.
+    r_bnd = ptu.evaluate_hook({"session_id": "s1", "tool_use_id": "u1", "tool_name": "Read", "tool_input": {"file_path": str(mod), "offset": 1, "limit": 250}}, state_dir=str(sd_cl), cli_harness="claude")
+    assert r_bnd == {}
+    handle_post_tool_use("claude", {"hook_event_name": "PostToolBatch", "session_id": "s1", "tool_calls": [{"tool_use_id": "u1", "tool_name": "Read", "tool_input": {"file_path": str(mod)}, "tool_response": "\n".join(mod.read_text(encoding="utf-8").splitlines()[:250])}]}, state_dir=str(sd_cl), event_name="PostToolBatch")
+    r_unb = ptu.evaluate_hook({"session_id": "s1", "tool_use_id": "u2", "tool_name": "Read", "tool_input": {"file_path": str(mod)}}, state_dir=str(sd_cl), cli_harness="claude")
+    assert r_unb == {}
+    st_cl = read_session_state(sd_cl)
+    assert os.path.realpath(str(mod)) in st_cl.get("recent_paths", {})
+
+    # Bounded overlapping Claude Read DOES trim.
+    r_trim = ptu.evaluate_hook({"session_id": "s1", "tool_use_id": "u3", "tool_name": "Read", "tool_input": {"file_path": str(mod), "offset": 1, "limit": 300}}, state_dir=str(sd_cl), cli_harness="claude")
+    assert r_trim["hookSpecificOutput"]["updatedInput"]["offset"] == 251
+
+    # Unbounded Cursor Read also skips range_trim even when [1..200] was previously read.
+    ptu.evaluate_hook({"session_id": "s2", "call_id": "cu1", "tool_name": "Read", "tool_input": {"file_path": str(mod), "offset": 1, "limit": 200}}, state_dir=str(sd_cu), cli_harness="cursor")
+    handle_post_tool_use("cursor", {"hook_event_name": "PostToolUse", "session_id": "s2", "call_id": "cu1", "tool_name": "Read", "tool_input": {"file_path": str(mod)}, "tool_output": {"lines": 200, "startLine": 1}}, state_dir=str(sd_cu))
+    assert ptu.evaluate_hook({"session_id": "s2", "call_id": "cu2", "tool_name": "Read", "tool_input": {"file_path": str(mod)}}, state_dir=str(sd_cu), cli_harness="cursor") == {}
+
+
+def test_per_harness_read_confirm_policy_cursor_ignored_bounds_and_perm_gate(
+    isolated_user_env: Path, tmp_path: Path
+) -> None:
+    cfg_p = isolated_user_env / ".config" / "context-guard" / "config.json"
+    cfg_p.parent.mkdir(parents=True, exist_ok=True)
+    cfg_p.write_text(json.dumps({"optimizers": {"range_trim": "active", "auto_outline": "off"}, "read_confirm_policy": {"cursor": "bounded", "claude": "strict"}}), encoding="utf-8")
+    clear_config_cache()
+    mod = write_python_module(tmp_path / "m_cur.py", funcs=80, body_lines=6)
+    sd = tmp_path / "sd_cur"
+
+    # permission_mode="default" skips range_trim rewrite; None / bypassPermissions allows trim.
+    ptu.evaluate_hook({"session_id": "c1", "call_id": "c-r1", "tool_name": "Read", "tool_input": {"file_path": str(mod), "offset": 1, "limit": 100}}, state_dir=str(sd), cli_harness="cursor")
+    handle_post_tool_use("cursor", {"hook_event_name": "PostToolUse", "session_id": "c1", "call_id": "c-r1", "tool_name": "Read", "tool_input": {"file_path": str(mod)}, "tool_output": {"lines": 100, "startLine": 1}}, state_dir=str(sd))
+    assert ptu.evaluate_hook({"session_id": "c1", "call_id": "c-def", "permission_mode": "default", "tool_name": "Read", "tool_input": {"file_path": str(mod), "offset": 1, "limit": 150}}, state_dir=str(sd), cli_harness="cursor") == {}
+
+    # Cursor bounded trim confirms at tier=1 under dict policy {"cursor": "bounded"}.
+    r_ok = ptu.evaluate_hook({"session_id": "c1", "call_id": "c-r2", "permission_mode": "bypassPermissions", "tool_name": "Read", "tool_input": {"file_path": str(mod), "offset": 1, "limit": 150}}, state_dir=str(sd), cli_harness="cursor")
+    assert r_ok["hookSpecificOutput"]["updatedInput"]["offset"] == 101
+    handle_post_tool_use("cursor", {"hook_event_name": "PostToolUse", "session_id": "c1", "call_id": "c-r2", "tool_name": "Read", "tool_input": {"file_path": str(mod)}, "tool_output": {"lines": 50, "startLine": 101}}, state_dir=str(sd))
+    assert load_telemetry_stats(sd / "telemetry_stats.json")["events"].get("ranges_trimmed", 0) == 1
+
+    # When Cursor tool_output shows Cursor ignored offset/limit (400 lines instead of 50), drop to tier=0 and flag session.
+    ptu.evaluate_hook({"session_id": "c1", "call_id": "c-r3", "tool_name": "Read", "tool_input": {"file_path": str(mod), "offset": 1, "limit": 200}}, state_dir=str(sd), cli_harness="cursor")
+    handle_post_tool_use("cursor", {"hook_event_name": "PostToolUse", "session_id": "c1", "call_id": "c-r3", "tool_name": "Read", "tool_input": {"file_path": str(mod)}, "tool_output": {"lines": 400, "startLine": 1}}, state_dir=str(sd))
+    assert read_session_state(sd).get("cursor_read_trim_ignored") is True
+    assert load_telemetry_stats(sd / "telemetry_stats.json")["events"].get("ranges_trimmed", 0) == 1
+    assert ptu.evaluate_hook({"session_id": "c1", "call_id": "c-r4", "tool_name": "Read", "tool_input": {"file_path": str(mod), "offset": 1, "limit": 220}}, state_dir=str(sd), cli_harness="cursor") == {}

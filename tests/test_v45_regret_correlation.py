@@ -489,11 +489,11 @@ def test_spool_hook_lock_ordering_never_nests_inside_locked_state(
     for target_mod, names in (
         (outcomes, (
             "open_outcome_window", "close_outcome_windows", "record_spool_followup",
-            "record_spool_followup_request", "resolve_spool_followup_result",
+            "record_spool_followup_request", "resolve_spool_followup_with_reversal",
             "record_spool_command_repeat", "record_cli_verbose_regret",
             "record_range_trim_regret", "reconcile_mutation_windows",
         )),
-        (post_mod, ("open_outcome_window", "reconcile_mutation_windows", "resolve_spool_followup_result", "record_telemetry_event")),
+        (post_mod, ("open_outcome_window", "reconcile_mutation_windows", "resolve_spool_followup_with_reversal", "record_telemetry_event", "record_credit_reversal", "record_telemetry_byte_delta")),
         (pre_tool_use, (
             "open_outcome_window", "close_outcome_windows", "reconcile_mutation_windows",
             "record_cli_verbose_regret", "record_range_trim_regret",
@@ -515,3 +515,82 @@ def test_spool_hook_lock_ordering_never_nests_inside_locked_state(
     assert len(observed_calls) >= 10
     nested = [(name, depth) for name, depth in observed_calls if depth != 0]
     assert nested == [], f"Detected outcomes/telemetry/spool calls inside locked_state: {nested}"
+
+
+def test_outline_pulls_cli_rewrites_byte_credits_and_spool_reversals(
+    isolated_user_env: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("CONTEXT_GUARD_SPOOL_DIR", str(tmp_path / "spool"))
+    _write_cfg(isolated_user_env, regret_window_steps=6, output_spool="active", cli_rewrites="auto", range_trim="active")
+    sd = tmp_path / "sd"
+    sd.mkdir()
+    mod = write_python_module(tmp_path / "big_mod.py", funcs=50, body_lines=8)
+
+    # 1. cg-outline credits real saved_bytes on outline_pulls.
+    _bash_pre(sd, "s1", f"cg-outline {mod}", "c-out", cwd=tmp_path)
+    stats = telemetry.load_telemetry_stats(sd / "telemetry_stats.json")
+    assert stats["events"]["outline_pulls"] == 1 and stats["saved_bytes"] > 0
+
+    # 2. cli_rewrites queues pending_cli_rewrites on PreToolUse & credits deterministic header bytes on PostToolUse.
+    for cid, cmd, out in (("c-py", "pytest tests/", "3 passed\n"), ("c-gs", "git status", "## main\n"), ("c-vi", "vitest", "ok\n")):
+        _bash_pre(sd, "s1", cmd, cid, cwd=tmp_path)
+        handle_post_tool_use("claude", {"hook_event_name": "PostToolUse", "session_id": "s1", "tool_use_id": cid, "tool_name": "Bash", "tool_input": {"command": cmd}, "tool_response": {"stdout": out, "stderr": ""}, "cwd": str(tmp_path)}, state_dir=str(sd))
+    stats_after = telemetry.load_telemetry_stats(sd / "telemetry_stats.json")
+    assert stats_after["events"]["cli_rewrites"] == 3
+    # Saved delta adds min(cap, len(out)) for pytest(9) + git status(8) + vitest(3) = 20 B on top of outline_pulls.
+    assert stats_after["saved_bytes"] == stats["saved_bytes"] + 20
+
+    # Failed rewrite call does not credit extra cli_rewrites bytes.
+    _bash_pre(sd, "s1", "pytest tests/", "c-py-fail", cwd=tmp_path)
+    handle_post_tool_use("claude", {"hook_event_name": "PostToolUseFailure", "session_id": "s1", "tool_use_id": "c-py-fail", "tool_name": "Bash", "tool_input": {"command": "pytest tests/"}, "error": "Exit code 1\nfailed", "cwd": str(tmp_path)}, state_dir=str(sd), event_name="PostToolUseFailure")
+    assert telemetry.load_telemetry_stats(sd / "telemetry_stats.json")["saved_bytes"] == stats_after["saved_bytes"]
+
+    # 3. Spool partial reversal (cg-spool slice) vs full reversal (command repeat).
+    out_sp = _bash_post(sd, "s1", "pytest tests/", _big_lines(260, "rev"), "c-sp1", cwd=tmp_path)
+    sid = _extract_spool_id(out_sp)
+    _bash_pre(sd, "s1", f"cg-spool slice {sid} --start 1 --limit 20", "c-sl1", cwd=tmp_path)
+    _bash_post(sd, "s1", f"cg-spool slice {sid} --start 1 --limit 20", "small slice output", "c-sl1", cwd=tmp_path)
+    _bash_post(sd, "s1", "pytest tests/", _big_lines(260, "rev"), "c-sp2", cwd=tmp_path)
+    _bash_pre(sd, "s1", "pytest tests/", "c-rep", cwd=tmp_path)
+    stats_rev = telemetry.load_telemetry_stats(sd / "telemetry_stats.json")
+    assert stats_rev["events"].get("credit_reversals", 0) >= 2
+
+
+def test_shell_edit_bypass_edit_loop_guard_and_failure_tracking(
+    isolated_user_env: Path, tmp_path: Path
+) -> None:
+    cfg_p = isolated_user_env / ".config" / "context-guard" / "config.json"
+    cfg_p.parent.mkdir(parents=True, exist_ok=True)
+    cfg_p.write_text(json.dumps({"optimizers": {"range_trim": "active", "auto_outline": "off", "shell_edit_guard": "warn"}, "read_confirm_policy": "bounded", "regret_window_steps": 6}), encoding="utf-8")
+    config.clear_config_cache()
+    sd = tmp_path / "sd"
+    sd.mkdir()
+    target = write_python_module(tmp_path / "edit_target.py", funcs=60, body_lines=6)
+    routine = write_python_module(tmp_path / "routine_target.py", funcs=60, body_lines=6)
+
+    # Read -> range_trim -> Edit PreToolUse -> Edit failure -> Shell redirect bypass.
+    for path, cid1, cid2 in ((target, "t-r1", "t-r2"), (routine, "r-r1", "r-r2")):
+        claude_read(path, sd, offset=1, limit=120, session_id="s-eb", tool_use_id=cid1)
+        claude_read(path, sd, offset=1, limit=160, session_id="s-eb", tool_use_id=cid2)
+    pre_tool_use.evaluate_hook({"session_id": "s-eb", "tool_use_id": "e-1", "tool_name": "Edit", "tool_input": {"file_path": str(target), "old_string": "a", "new_string": "b"}}, state_dir=str(sd), cli_harness="claude")
+    assert read_outcomes_ledger(sd)["open_windows"]  # Edit PreToolUse leaves range_trim windows open until PostToolUse success.
+    handle_post_tool_use("claude", {"hook_event_name": "PostToolUseFailure", "session_id": "s-eb", "tool_use_id": "e-1", "tool_name": "Edit", "tool_input": {"file_path": str(target)}, "error": "String not found"}, state_dir=str(sd), event_name="PostToolUseFailure")
+
+    # Under shell_edit_guard="active", rewriting the failed Edit target via shell redirect is denied; under "warn" allowed.
+    cfg_p.write_text(json.dumps({"optimizers": {"range_trim": "active", "auto_outline": "off", "shell_edit_guard": "active"}, "read_confirm_policy": "bounded"}), encoding="utf-8")
+    config.clear_config_cache()
+    blk = _bash_pre(sd, "s-eb", f"cat <<'EOF' > {target}\nprint(1)\nEOF", "sh-blk", cwd=tmp_path)
+    assert blk["hookSpecificOutput"]["permissionDecision"] == "deny"
+
+    cfg_p.write_text(json.dumps({"optimizers": {"range_trim": "active", "auto_outline": "off", "shell_edit_guard": "off"}, "read_confirm_policy": "bounded"}), encoding="utf-8")
+    config.clear_config_cache()
+    _bash_post(sd, "s-eb", f"cat <<'EOF' > {target}\nprint(1)\nEOF", "ok", "sh-byp", cwd=tmp_path)
+    # Routine shell write without prior Edit failure/pending edit closes range_trim window as none (no edit_bypass regret).
+    _bash_post(sd, "s-eb", f"echo x > {routine}", "ok", "sh-rout", cwd=tmp_path)
+    stats_eb = telemetry.load_telemetry_stats(sd / "telemetry_stats.json")
+    assert stats_eb["events"].get("shell_edit_bypasses", 0) == 2
+    rt_row = read_outcomes_ledger(sd)["by_key"]["claude|unknown|range_trim"]
+    assert rt_row["regret"]["confirmed"] == 1 and rt_row["recovery"]["none"] >= 1
+    # ApplyPatch PreToolUse + PostToolUse clears target cleanly.
+    pre_tool_use.evaluate_hook({"session_id": "s-eb", "call_id": "ap-1", "tool_name": "ApplyPatch", "tool_input": {"patch": f"*** Begin Patch\n*** Update File: {target.name}\n*** End Patch"}, "cwd": str(tmp_path)}, state_dir=str(sd), cli_harness="cursor")
+    handle_post_tool_use("cursor", {"hook_event_name": "PostToolUse", "session_id": "s-eb", "call_id": "ap-1", "tool_name": "ApplyPatch", "tool_input": {"patch": f"*** Begin Patch\n*** Update File: {target.name}\n*** End Patch"}, "cwd": str(tmp_path), "tool_output": {"stdout": "ok", "exitCode": 0}}, state_dir=str(sd))

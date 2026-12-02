@@ -7,7 +7,7 @@ from pathlib import Path
 from typing import Any, Callable, Mapping, NamedTuple
 
 from core.contracts import (HARNESS_CAPABILITIES, PendingRead, PendingUnwrapWrite, PlannerMeta, PreparedOutline,
-                            finalize_outline_text, materialize_unwrap_write)
+                            finalize_outline_text, materialize_unwrap_write, resolve_read_confirm_policy)
 from core.platform_io import warn
 from hooks import config, file_io, json_outliners, outcomes, session_lifecycle, state_store, telemetry
 from hooks.state_store import StatePersistenceError, merge_intervals
@@ -205,7 +205,10 @@ def decide_file_read(
     cap_0 = caps.max_lines if caps is not None else t_lines
     max_cov = caps.max_coverage_bytes if caps is not None else HARNESS_CAPABILITIES["claude"].max_coverage_bytes
     probe_e = min(t_lines, cap_0) if (start_line == 1 and end_line == -1 and t_lines > 0) else end_line
-    trimmed = trim_partially_covered_range(reads, start_line, probe_e, target_lines=t_lines, min_tier=min_tier) if can_trim and byte_offset == 0 else None
+    eff_bounds = (start_line != 1 or end_line != -1)
+    cursor_ignored = harness == "cursor" and bool(state.get("cursor_read_trim_ignored"))
+    allow_trim = can_trim and byte_offset == 0 and not cursor_ignored and not (harness in ("claude", "cursor") and not eff_bounds)
+    trimmed = trim_partially_covered_range(reads, start_line, probe_e, target_lines=t_lines, min_tier=min_tier) if allow_trim else None
     if trimmed is not None and t_lines > 0 and trimmed[0] > t_lines: trimmed = None
     es, ee = trimmed or (start_line, end_line)
     eff_e = t_lines if (t_lines > 0 and probe_e == -1) else (min(probe_e, t_lines) if (t_lines > 0 and probe_e > 0) else probe_e)
@@ -253,7 +256,7 @@ def plan_file_read_verdict(
     special = json_outliners.classify_special_read_target(canon)
     cfg = config.load_runtime_config() if (can_trim is None or min_tier is None or special.is_twg_stdout) else {}
     eff_trim = can_trim if can_trim is not None else (cfg.get("optimizers") or {}).get("range_trim") != "off"
-    eff_tier = min_tier if min_tier is not None else (1 if cfg.get("read_confirm_policy", "strict") == "bounded" else 2)
+    eff_tier = min_tier if min_tier is not None else (1 if resolve_read_confirm_policy(cfg, harness) == "bounded" else 2)
     twg_act = special.is_twg_stdout and (cfg.get("integrations") or {}).get("atlassian_twg") == "active"
     is_special = special.is_mcp_step_output or twg_act or special.is_transcript_log
     prepared = _prepare_special(canon, special, twg_act, start_line, end_line, state_dir_path) if is_special and byte_offset == 0 else None
@@ -369,6 +372,7 @@ def commit_planned_file_read(planned: PlannedFileRead) -> FileReadOutcome:
                 if meta.pending_write is not None and not actual and isinstance(dec.get("reason"), str):
                     dec["reason"] = dec["reason"].replace(f", unwrapped at {os.path.realpath(str(meta.pending_write.target_path))}", "")
                 files_map[planned.canon] = entry
+                session_lifecycle.mark_recent_read(txn.state, planned.canon, eff_step)
                 txn.dirty = True
                 if not txn.save():
                     warn(f"allowing unguarded read of {planned.canon}: outline marker not persisted")
@@ -390,6 +394,7 @@ def commit_planned_file_read(planned: PlannedFileRead) -> FileReadOutcome:
             rec["step"] = eff_step
             eff_id = str(meta.call_id or f"__synth__:{eff_step}:{rec['exec_start']}:{rec['exec_end']}")
             session_lifecycle.store_pending_read(entry, eff_id, rec, float(rec.get("ts") or time.time()))
+            session_lifecycle.mark_recent_read(txn.state, planned.canon, eff_step)
             files_map[planned.canon] = entry
             txn.dirty = True
             if not txn.save():

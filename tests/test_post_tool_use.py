@@ -71,7 +71,7 @@ def test_codex_list_command_keeps_the_script_argument_whole() -> None:
     [
         (json.dumps({"stdout": "o", "exitCode": 0}), ("o", "ok")),
         (json.dumps({"stdout": "o", "exitCode": 3}), ("o", "fail")),
-        ("not json", (None, "unknown")),
+        ("not json", ("not json", "unknown")),
         (json.dumps([1]), (None, "unknown")),
     ],
 )

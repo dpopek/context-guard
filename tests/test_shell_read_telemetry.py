@@ -191,21 +191,27 @@ def test_e2e_codex_bounded_shell_followups_and_non_codex_behavior(tmp_path: Path
         row = read_outcomes_ledger(sd)["by_key"]["codex|unknown|outline_pull"]
         assert row["recovery"]["targeted"] == 0 and row["recovery"]["full"] == 1 and row["regret"]["suspected"] == 1, bad_cmd
 
-    # Non-codex harness still treats bounded shell sed as full bypass, while sed -i does not trigger bypass.
+    # Non-codex harness treats bounded shell sed as full bypass; sed -i invalidates cache without triggering bypass.
+    cl_mut = tmp_path / "cl_sed_mut"
+    ptu.evaluate_hook(
+        {"session_id": "clm", "tool_name": "Bash", "tool_input": {"command": f"cg-outline {target}"}},
+        state_dir=str(cl_mut),
+        cli_harness="claude",
+    )
+    ptu.evaluate_hook(
+        {"session_id": "clm", "tool_name": "Bash", "tool_input": {"command": f"sed -i.bak 's/v_0/v_x/' {target}"}},
+        state_dir=str(cl_mut),
+        cli_harness="claude",
+    )
+    assert read_outcomes_ledger(cl_mut)["by_key"]["claude|unknown|outline_pull"]["recovery"]["full"] == 0
+    assert os.path.realpath(target) not in read_session_state(cl_mut).get("files", {})
+
     cl_sd = tmp_path / "cl_sed"
     ptu.evaluate_hook(
         {"session_id": "cls", "tool_name": "Bash", "tool_input": {"command": f"cg-outline {target}"}},
         state_dir=str(cl_sd),
         cli_harness="claude",
     )
-    ptu.evaluate_hook(
-        {"session_id": "cls", "tool_name": "Bash", "tool_input": {"command": f"sed -i.bak 's/v_0/v_x/' {target}"}},
-        state_dir=str(cl_sd),
-        cli_harness="claude",
-    )
-    assert read_outcomes_ledger(cl_sd)["by_key"]["claude|unknown|outline_pull"]["recovery"]["full"] == 0
-    assert "pending_followup_kind" in read_session_state(cl_sd)["files"][os.path.realpath(target)]
-
     ptu.evaluate_hook(
         {"session_id": "cls", "tool_name": "Bash", "tool_input": {"command": f"sed -n '1,30p' {target}"}},
         state_dir=str(cl_sd),

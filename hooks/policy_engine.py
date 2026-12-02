@@ -5,7 +5,7 @@ import dataclasses, os, re
 from pathlib import Path
 from typing import Any, Callable, Iterator, Mapping
 
-from core.platform_io import warn
+from core.platform_io import resolve_path_with_roots, warn
 from hooks.config import LEGACY_SECURITY_DOMAIN_MAP, resolve_user_config_path
 from hooks.harness_adapter import NormalizedToolCall
 from policies.api import ALL_SECURITY_SCOPES, PolicyContext, PolicyDecision, PolicyPackManifest, PolicyPostContext
@@ -13,7 +13,7 @@ from policies.loader import (
     SAFE_PACK_ID_RE, PolicyPackLoadError, clear_pack_cache, compile_verified_manifest,
     get_cached_manifest, normalize_pack_ns, verify_pack_tree_bytes,
 )
-from policies.repeat_deny import escalate_repeat_deny
+from policies.repeat_deny import escalate_repeat_deny, evaluate_shell_edit_guard
 
 __all__ = [
     "PolicyPackLoadError", "SAFE_PACK_ID_RE", "apply_overwrite_to_call", "apply_policy_packs",
@@ -26,7 +26,7 @@ _READ_ONLY_TOOLS = frozenset({"read_file", "view_file", "notebookread"})
 _MUTATING_TOOLS = frozenset({
     "edit_file", "write_file", "edit", "multiedit", "multi_edit", "write", "notebookedit", "strreplace", "multistrreplace",
     "editfile", "writefile", "deletefile", "delete", "delete_file", "create_file", "replace_file_content",
-    "multi_replace_file_content", "write_to_file", "apply_patch",
+    "multi_replace_file_content", "write_to_file", "apply_patch", "applypatch",
 })
 _SHELL_TOOLS = frozenset({"run_command", "bash", "shell", "exec", "exec_command", "shell_command", "run_terminal_cmd"})
 _PATH_ARG_KEYS = ("Path", "AbsolutePath", "TargetFile", "file_path", "path", "notebook_path", "filePath")
@@ -183,13 +183,27 @@ def _with_overwrite(norm: NormalizedToolCall, overwrite: Mapping[str, Any]) -> N
         new_canon["CommandLine"] = str(ow.get("command") or ow.get("cmd"))
     for k in _PATH_ARG_KEYS:
         if isinstance((v := ow.get(k)), str) and v.strip():
-            raw = v.strip()
-            resolved = raw if (os.path.isabs(raw) or raw.startswith("/") or not norm.cwd) else str(Path(norm.cwd) / raw)
+            resolved = resolve_path_with_roots(v.strip(), norm.cwd, norm.workspace_roots)
             new_canon["Path"] = resolved
             if norm.canonical_tool.lower() not in _READ_ONLY_TOOLS and (norm.mutated_paths or norm.canonical_tool.lower() in _MUTATING_TOOLS):
                 mutated = (resolved,)
             break
     return dataclasses.replace(norm, canonical_args=new_canon, original_tool_input=new_orig, mutated_paths=mutated)
+
+
+def _build_policy_ctx(
+    norm: NormalizedToolCall, state_dir_path: Path | None,
+    settings: Mapping[str, Any], session_state_snapshot: Mapping[str, Any] | None,
+) -> PolicyContext:
+    return PolicyContext(
+        harness=norm.harness, call_id=norm.call_id, canonical_tool=norm.canonical_tool,
+        canonical_args=dict(norm.canonical_args), mutated_paths=norm.mutated_paths,
+        original_tool_name=norm.original_tool_name, tool_input=dict(norm.original_tool_input),
+        cwd=norm.cwd, session_id=norm.session_id, step_idx=norm.step_idx,
+        state_dir=str(state_dir_path) if state_dir_path else None, settings=dict(settings),
+        permission_mode=norm.permission_mode, session_state_snapshot=dict(session_state_snapshot or {}),
+        raw_command=str(norm.canonical_args.get("CommandLine") or "") or None,
+    )
 
 
 def apply_overwrite_to_call(norm: NormalizedToolCall, overwrite: Mapping[str, Any]) -> NormalizedToolCall:
@@ -244,15 +258,7 @@ def _run_policy_pass(
             continue
         if kind == "security":
             covered_security_domains.update(str(d) for d in manifest.covered_domains)
-        ctx = PolicyContext(
-            harness=cur_norm.harness, call_id=cur_norm.call_id, canonical_tool=cur_norm.canonical_tool,
-            canonical_args=dict(cur_norm.canonical_args), mutated_paths=cur_norm.mutated_paths,
-            original_tool_name=cur_norm.original_tool_name, tool_input=dict(cur_norm.original_tool_input),
-            cwd=cur_norm.cwd, session_id=cur_norm.session_id, step_idx=cur_norm.step_idx,
-            state_dir=str(state_dir_path) if state_dir_path else None, settings=dict(entry.get("settings") or {}),
-            permission_mode=cur_norm.permission_mode, session_state_snapshot=dict(session_state_snapshot or {}),
-            raw_command=str(cur_norm.canonical_args.get("CommandLine") or "") or None,
-        )
+        ctx = _build_policy_ctx(cur_norm, state_dir_path, dict(entry.get("settings") or {}), session_state_snapshot)
         try:
             p_dec = manifest.evaluate(ctx)
         except Exception as exc:
@@ -280,6 +286,16 @@ def _run_policy_pass(
             if not req or not (covered_security_domains & req):
                 reason = f"CONTEXT-GUARD UNMIGRATED SECURITY CONFIG (fail-closed): Legacy key {lkey!r} lacks verified pack domain coverage ({sorted(req)}). Run install_pack.py --stage."
                 return {"decision": "deny", "reason": reason}, eval_records, cur_norm, (cur_overwrite or None), True
+    if not security_only and cur_norm.canonical_tool == "run_command":
+        opt_cfg = runtime_cfg.get("optimizers")
+        guard_mode = str(opt_cfg.get("shell_edit_guard") or "off") if isinstance(opt_cfg, Mapping) else "off"
+        if guard_mode.strip().lower() not in ("", "off"):
+            g_dec = evaluate_shell_edit_guard(_build_policy_ctx(cur_norm, state_dir_path, {}, session_state_snapshot), guard_mode)
+            if g_dec is not None:
+                if g_dec.decision == "deny":
+                    return {"decision": "deny", "reason": g_dec.reason or "Blocked by shell_edit_guard"}, eval_records, cur_norm, (cur_overwrite or None), False
+                if g_dec.reason and g_dec.metadata.get("mode") == "warn":
+                    warn(f"shell_edit_guard: {g_dec.reason}")
     return None, eval_records, cur_norm, (cur_overwrite or None), False
 
 

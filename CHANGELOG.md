@@ -5,6 +5,20 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and [Sem
 
 ## [Unreleased]
 
+### Added
+- **Token & Plan-Mode compact sensor (`hooks/pre_invocation.py`):** Track 200k/350k tokens (512/1024 KB fallback) and >= 30k cache loss.
+- **Shell-edit guard (`policies/repeat_deny.py`):** Add `optimizers.shell_edit_guard`, `shell_edit_bypasses`, and `credit_reversals`.
+- **Cross-root & `ApplyPatch` handling (`core/`, `hooks/`):** Support `workspace_roots`, `ApplyPatch`, and Antigravity `run_command`.
+
+### Changed
+- **Per-harness read policy (`core/contracts.py`, `hooks/`):** Allow dict `read_confirm_policy`; skip trim on unbounded Claude/Cursor reads.
+- **Cursor hooks & status (`services/`, `hooks.json`):** Add `cursor_pre_matcher`, `postToolUseFailure`, `permission_mode`, bounds check.
+- **CLI & outline byte credits (`hooks/`):** Credit real `outline_pulls` bytes and bounded `cli_rewrites` header savings.
+
+### Fixed
+- **Cursor spool & subagents (`hooks/post_tool_use.py`, `hooks/state_store.py`):** Advance `auto_step_seq`, seed floor, isolate `#sub:`.
+- **Shell-write invalidation (`hooks/pre_tool_use.py`, `hooks/post_tool_use.py`):** Clear state and shadow caches on shell-write targets.
+
 ## [5.3.0] - 2026-11-28
 
 ### Added

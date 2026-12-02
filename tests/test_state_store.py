@@ -521,5 +521,42 @@ def test_read_ledger_schema_v2_cold_upgrade_purge_and_4tuple_downgrade_defense(t
     assert mixed["files"]["/tmp/b.py"]["pending_reads"] == {"keep": {"step": 2}}
 
 
+def test_pending_cli_rewrites_fifo_matching_and_ttl(tmp_path: Path) -> None:
+    st: dict[str, Any] = {}
+    for i in range(18):
+        assert state_store.enqueue_pending_cli_rewrite(st, call_id=f"c-{i}", cmd_sig=f"Bash:cmd{i}", step=1, rule="pytest_quiet") is True
+    assert len(st["pending_cli_rewrites"]) == state_store.MAX_PENDING_CLI_REWRITES == 16
+    assert st["pending_cli_rewrites"][0]["key"] == "id:c-2"
+
+    assert state_store.enqueue_pending_cli_rewrite(st, call_id="", cmd_sig="Bash:git status", step=2, rule="git_status_sb") is True
+    # Exact id:<call_id> wins over sig:<cmd_sig>.
+    popped_id = state_store.pop_pending_cli_rewrite(st, call_id="c-17", cmd_sig="Bash:git status", step=3)
+    assert popped_id is not None and popped_id["key"] == "id:c-17"
+    # sig match works within <= 4 steps and ignores non-matching > 4 steps.
+    assert state_store.pop_pending_cli_rewrite(st, call_id="", cmd_sig="Bash:git status", step=7) is None
+    st2: dict[str, Any] = {}
+    state_store.enqueue_pending_cli_rewrite(st2, call_id="", cmd_sig="Bash:vitest", step=5, rule="vitest_dot")
+    popped_sig = state_store.pop_pending_cli_rewrite(st2, call_id="", cmd_sig="Bash:vitest", step=9)
+    assert popped_sig is not None and popped_sig["rule"] == "vitest_dot"
+    assert "pending_cli_rewrites" not in st2
+    # Entries > 8 steps expire cleanly.
+    state_store.enqueue_pending_cli_rewrite(st2, call_id="old", cmd_sig="Bash:pytest", step=1, rule="pytest_quiet")
+    assert state_store.pop_pending_cli_rewrite(st2, call_id="old", cmd_sig="Bash:pytest", step=12) is None
+    assert "pending_cli_rewrites" not in st2
+
+
+def test_outcomes_session_id_and_advance_session_step(tmp_path: Path) -> None:
+    assert state_store.outcomes_session_id({}, "s1") == "s1"
+    sub = state_store.outcomes_session_id({"agent_id": "worker-9"}, "s1")
+    assert sub.startswith("s1#sub:") and len(sub) == len("s1#sub:") + 12
+
+    missing = tmp_path / "missing"
+    assert state_store.advance_session_step(missing) == 0
+    existing = tmp_path / "existing"
+    existing.mkdir()
+    assert state_store.advance_session_step(existing) == 1
+    assert state_store.advance_session_step(existing) == 2
+
+
 
 

@@ -766,3 +766,20 @@ def test_readonly_telemetry_dir_fails_open_without_raising_or_truncating(
         for ro_file in (usage_path, update_path, install_path):
             if ro_file.exists():
                 ro_file.chmod(0o666)
+
+
+def test_corrupt_pending_cli_rewrites_and_missing_snapshot_fail_open(isolated_user_env: Path, tmp_path: Path) -> None:
+    from hooks import config as cg_config, pre_tool_use as ptu
+    from hooks.post_tool_use import handle_post_tool_use
+    from policies.api import PolicyContext
+    from policies.repeat_deny import evaluate_shell_edit_guard
+
+    _ = isolated_user_env
+    cg_config.clear_config_cache()
+    sd = tmp_path / "sd"
+    sd.mkdir()
+    (sd / ".context_guard_state.json").write_text(json.dumps({"read_ledger_schema": 2, "files": {}, "pending_cli_rewrites": "corrupt"}), encoding="utf-8")
+    assert ptu.evaluate_hook({"session_id": "r1", "permission_mode": "bypassPermissions", "tool_name": "Bash", "tool_input": {"command": "pytest"}, "cwd": str(tmp_path)}, state_dir=str(sd), cli_harness="claude") != {}
+    assert handle_post_tool_use("claude", {"hook_event_name": "PostToolUse", "session_id": "r1", "tool_name": "Bash", "tool_input": {"command": "pytest"}, "tool_response": {"stdout": "ok"}, "cwd": str(tmp_path)}, state_dir=str(sd)) == {}
+    ctx = PolicyContext("claude", "c1", "run_command", {"CommandLine": f"echo hi > {tmp_path / 'a.py'}"}, (), "Bash", {}, str(tmp_path), "r1", 1, str(sd), raw_command=f"echo hi > {tmp_path / 'a.py'}")
+    assert evaluate_shell_edit_guard(ctx, "active") is None

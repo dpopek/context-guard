@@ -8,9 +8,9 @@ Pure Python 3.9+ stdlib 8-layer DAG: `cg-outline` (21 extensions, optional `tree
 
 | Harness | Config | Hooks | Read Caps | Compaction | Status UI |
 | :--- | :--- | :--- | :--- | :--- | :--- |
-| **Google Antigravity** | `hooks.json` | `PreInvocation`, `PreToolUse`, `PostToolUse` | `800` L (`45 KB`) | `O(delta)` `PreInvocation` (`80`/`200`) | IDE Bar & Panel |
+| **Google Antigravity** | `hooks.json` | `PreInvocation`, `PreToolUse`, `PostToolUse` | `800` L (`45 KB`) | `O(delta)` `PreInvocation` (`200k`/`350k` tok) | IDE Bar & Panel |
 | **Claude Code** | `~/.claude/settings.json` | `PreToolUse`, `PostToolUse`, `PostToolUseFailure`, `PostToolBatch`, `PreCompact`, `SessionEnd`, `statusLine` | `2,000` L (`80 KB`) | `autoCompactWindow` + `PreCompact` | `statusLine` HUD |
-| **Cursor IDE** | `~/.cursor/hooks.json` | `preToolUse`, `postToolUse`, `preCompact` | `2,000` L (`80 KB`) | Native + `preCompact` | IDE Bar & Panel |
+| **Cursor IDE** | `~/.cursor/hooks.json` | `preToolUse` (`cursor_pre_matcher`), `postToolUse`, `postToolUseFailure`, `preCompact` | `2,000` L (`80 KB`) | Native + `preCompact` | IDE Bar & Panel |
 | **OpenAI Codex** | `~/.codex/hooks.json`, `config.toml` | `PreToolUse`, `PostToolUse`, `PreCompact` | `Bash` / `exec_command` | `model_auto_compact_token_limit` + `PreCompact` | `cg_status.py` |
 
 ## Machine-Artifact `AUTO-OUTLINE` & Unwrap (`PreToolUse`)
@@ -29,13 +29,13 @@ Code/Markdown reads never block; `cg-outline <path>` covers 21 extensions, and `
 
 ### 1. Read Ledger v2 & Silent `range_trim`
 - Tracks 64 KB `SHA-256` hashes (`10 MB` cap), `[StartLine, EndLine]`, and `confirm_tier` (`0`/`1`/`2`) in `.context_guard_state.json` (`READ_LEDGER_SCHEMA = 2`) with TOCTOU verification.
-- **Strict Default:** `"read_confirm_policy": "strict"` trusts `confirm_tier == 2` only (Claude `PostToolBatch`, Cursor `tool_output`); Antigravity/Codex require `"bounded"`.
+- **Read Policy:** `"read_confirm_policy"` accepts `"strict"`, `"bounded"`, or a harness dict; unbounded Claude/Cursor reads skip `range_trim` so native `Edit` keeps state.
 - **Shadow Mode:** `"shadow"` logs counterfactual savings to `0o600` `telemetry/shadow.json`, invalidated on edit, compaction, or rewind.
 
 ### 2. Verified Policy API v1 & Security (`policies/api.py`, `policies/loader.py`)
 - Normalizes MCP calls across Antigravity (`mcp_<server>_<tool>`), Claude/Codex (`mcp__<server>__<tool>`), Cursor (`MCP:<tool>`), and `call_mcp_tool`.
 - Loads verified packs from memory (`file_hashes` + `tree_sha256`) with Stage-2 scoped canonicalized fallbacks and `verify_security_policies_post_transform`.
-- **Repeat-Block Escalation (`policies/repeat_deny.py`):** A second same-rule pack deny within 600 s tells the agent to stop and report to the operator (skips retry-to-proceed denies; fail-open).
+- **Repeat-Block & Edit-Loop Guard (`policies/repeat_deny.py`):** 2nd same-rule deny in 600 s warns to stop; optional `shell_edit_guard` checks failed/pending `Edit` or `ApplyPatch`.
 - **Fail-Closed:** Claude `>= 2.1.295` `"onFailure": "block"`; Cursor `"failClosed": true` (`NATIVE_FAIL_CLOSED_DRIFT`); Antigravity `exit 2`; Codex `[features].hooks = true`.
 
 ### 3. Guardrailed Quiet CLI Rewrites (`PreToolUse`)
@@ -52,7 +52,7 @@ Trims noisy test/grep boilerplate unless verbosity flags (`-v`/`--verbose`/`--tb
 | Integrations | Opt-in rewriters via `integrations.*` | Off by default (`"atlassian_twg": "off"`, `"cursor_spool_mcp": "off"`). |
 
 ### 4. Auto-Compact Sensor & Preamble Attribution
-- Scans `transcript*.jsonl` (`O(delta)`), emitting `AUTO-COMPACT SENSOR` (`>= 80` steps / `512 KB`) and `HARD STOP` (`>= 200` / `1024 KB`).
+- Scans `transcript*.jsonl` (`O(delta)`): `AUTO-COMPACT SENSOR` (`>= 200k` tok), `HARD STOP` (`>= 350k` tok; `512`/`1024 KB` fallback), Plan-Mode cache loss (`>= 30k`).
 - Splits `claude (cli)`/`(desktop)` (`mcp:ccd_*`) and `codex (cli)`/`(desktop)`, scores `Recent (10)` hygiene, and computes 30-day `sunset_verdict` in `--usage`.
 - **Budget Advisor (`cg budget`):** Audits preambles and MCPs read-only (`measured`/`estimated`/`unavailable`); `--probe` runs opt-in stdio `tools/list`.
 
@@ -164,15 +164,14 @@ python3 "$CG_DIR/bin/install_harnesses.py" --status   # also: --dry-run, --pack-
 
 ```bash
 cg doctor --contracts --json                  # env, security & Policy API v1 contracts
-cg eval --conformance                         # 10-gate suite (--platform-matrix, --offline-replay)
+cg eval --conformance                         # 10 gates (--platform-matrix, --offline-replay)
 cg eval --hardening-check                     # 8 gates (--governor-check, --cursor-conformance, --ledger-verify, --pilot/--release --plan)
 cg explain <event-id>                         # scrubbed spool lifecycle & tier (--json)
 cg export --otel --output /tmp/otel.json      # off-hot-path OTLP/JSON (--ndjson, --endpoint)
 cg budget --preamble --mcp --recommendations  # passive audit (--probe --probe-timeout 3)
-cg status --short                             # or: cg help [cmd], cg spool list --json, cg outline <file>
-python3 "$CG_DIR/bin/cg_status.py" --short    # --claude-hud, --markdown, --json, --outcomes, --usage
-python3 "$CG_DIR/bin/cg_status.py" --doctor   # --replay, --benchmark, --public-json
-python3 "$CG_DIR/bin/cg_status.py" --json --stats-path /tmp/stats.json --outcomes-path /tmp/outcomes.json --usage-path /tmp/token_usage.json --update-path /tmp/update.json
+cg status --short                             # cg help [cmd], cg spool list --json, cg outline <file>
+python3 "$CG_DIR/bin/cg_status.py" --short    # --claude-hud/--markdown/--json/--outcomes/--usage/--doctor/--replay/--benchmark/--public-json
+python3 "$CG_DIR/bin/cg_status.py" --json --stats-path P --outcomes-path P --usage-path P --update-path P
 cg-outline path/to/file.py                    # or python3 "$CG_DIR/bin/outline.py"
 cg-spool list --workspace . --json            # slice/grep (--workspace/--workspace-root, --session), gc
 ```
@@ -183,8 +182,8 @@ Optional (`CONTEXT_GUARD_CONFIG_PATH`). Absent = universal optimizers only; malf
 
 | Key | Default | Description |
 | :--- | :--- | :--- |
-| `"read_confirm_policy"` | `"strict"` | Read confirmation mode (`"strict"` or `"bounded"`). |
-| `"optimizers"` | `{"range_trim": "active", "auto_outline": "active", "cli_rewrites": "auto", "output_spool": "off"}` | Modes (`active`/`shadow`/`off`; `cli_rewrites`: `auto`/`force`/`shadow`/`off`). |
+| `"read_confirm_policy"` | `"strict"` | `"strict"`/`"bounded"` or per-harness dict. |
+| `"optimizers"` | `{"range_trim": "active", "auto_outline": "active", "cli_rewrites": "auto", "output_spool": "off"}` | `active`/`shadow`/`off` (+ `cli_rewrites` `auto`/`force`, opt `shell_edit_guard`). |
 | `"integrations"` | `{"atlassian_twg": "off", "cursor_spool_mcp": "off"}` | Opt-in adapters (`"atlassian_twg"`, `"cursor_spool_mcp"`: `"active"`/`"off"`). |
 | `"spool"` | `{"isolation": "workspace", "max_spool_entry_bytes": 4194304}` | Spool isolation (`"workspace"`/`"session"`/`"global"`) and byte cap. |
 | `"regret_window_steps"` | `2` | Positive integer regret attribution horizon across steps. |
