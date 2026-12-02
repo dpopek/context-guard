@@ -171,16 +171,60 @@ def record_turn_cost_entry(
     _prune_per_harness(raw_index, max_entries)
 
 
+def _parse_msg_seed(seed: Any) -> tuple[tuple[str, str], dict[str, Any]] | None:
+    if not isinstance(seed, Mapping):
+        return None
+    raw_h = seed["harness"] if "harness" in seed else seed.get("session_id")
+    raw_mid = seed.get("msg_id")
+    if not isinstance(raw_h, str) or not raw_h.strip() or not isinstance(raw_mid, str) or not raw_mid.strip():
+        return None
+    raw_usd = seed["usd"] if "usd" in seed else seed.get("cost_usd")
+    if isinstance(raw_usd, bool) or not isinstance(raw_usd, (int, float)):
+        return None
+    usd_val = float(raw_usd)
+    if not math.isfinite(usd_val) or usd_val < 0.0:
+        return None
+    raw_cids = seed["cids"] if "cids" in seed else seed.get("call_ids")
+    if not isinstance(raw_cids, (list, tuple)):
+        return None
+    cids = list(dict.fromkeys(c.strip() for c in raw_cids if isinstance(c, str) and c.strip()))
+    raw_model = seed.get("model")
+    model = raw_model.strip() if isinstance(raw_model, str) and raw_model.strip() else "unknown"
+    return (raw_h.strip(), raw_mid.strip()), {"usd": usd_val, "model": model, "cids": cids}
+
+
 class TurnCostAccumulator:
     """Per-file turn cost tracker merging multi-line streaming message call_ids without double-counting."""
 
-    def __init__(self, *, max_entries: int = CALL_COST_INDEX_MAX, msg_cache_limit: int = 256) -> None:
+    def __init__(
+        self,
+        *,
+        max_entries: int = CALL_COST_INDEX_MAX,
+        msg_cache_limit: int = 256,
+        seed: Any = None,
+    ) -> None:
         self.max_entries = max(0, int(max_entries))
         self._msg_cache_limit = max(1, int(msg_cache_limit))
         self._by_msg: dict[tuple[str, str], dict[str, Any]] = {}
         self._keys_by_harness: dict[str, dict[str, None]] = {}
         self._indexed_ref: dict[str, Any] | None = None
         self._indexed_len: int = -1
+        if (seeded := _parse_msg_seed(seed)) is not None:
+            self._by_msg[seeded[0]] = seeded[1]
+
+    def export_seed(self) -> dict[str, Any] | None:
+        """Return the latest message-level cost/call_id state for persistence across polls."""
+        if not self._by_msg:
+            return None
+        harness, msg_id = next(reversed(self._by_msg))
+        ent = self._by_msg[(harness, msg_id)]
+        return {
+            "harness": harness,
+            "msg_id": msg_id,
+            "usd": round(float(ent["usd"]), 8),
+            "model": str(ent["model"]),
+            "cids": list(ent["cids"]),
+        }
 
     def _write_entries(self, state: dict[str, Any], entries: list[tuple[str, dict[str, Any]]]) -> None:
         if not entries:
@@ -207,8 +251,15 @@ class TurnCostAccumulator:
 
     def record(self, state: dict[str, Any], event: UsageEvent, *, session_id: str = "") -> None:
         """Record or merge `event`'s call_ids and turn cost into `state['recent_turn_costs']`."""
+        msg_key = (event.harness, event.message_id) if event.message_id else None
+        prev_peek = self._by_msg.get(msg_key) if msg_key is not None else None
+        eff_model = (
+            event.model
+            if event.model and event.model != "unknown"
+            else (str(prev_peek["model"]) if prev_peek is not None else event.model)
+        )
         usd = compute_turn_tariff_cost_usd(
-            event.model,
+            eff_model,
             input_tokens=event.input,
             cache_write_tokens=event.cache_write,
             cache_read_tokens=event.cache_read,
@@ -217,21 +268,15 @@ class TurnCostAccumulator:
         )
         if usd is None:
             return
-        if not event.message_id:
+        if msg_key is None:
             self._write_entries(state, _build_turn_cost_entries(event, usd, session_id=session_id))
             return
-        msg_key = (event.harness, event.message_id)
         prev = self._by_msg.pop(msg_key, None)
         merged_cids: list[str] = list(prev["cids"]) if prev is not None else []
         for raw_cid in event.call_ids:
             if isinstance(raw_cid, str) and (cid := raw_cid.strip()) and cid not in merged_cids:
                 merged_cids.append(cid)
         eff_usd = max(float(prev["usd"]), usd) if prev is not None else usd
-        eff_model = (
-            event.model
-            if event.model and event.model != "unknown"
-            else (str(prev["model"]) if prev is not None else event.model)
-        )
         self._by_msg[msg_key] = {"usd": eff_usd, "model": eff_model, "cids": merged_cids}
         while len(self._by_msg) > self._msg_cache_limit:
             self._by_msg.pop(next(iter(self._by_msg)))
@@ -255,6 +300,8 @@ def _resolve_lookup_key(
 def attribute_outcomes_with_call_join(
     outcomes_state: Mapping[str, Any] | None,
     usage_state: Mapping[str, Any] | None,
+    *,
+    include_transcript_groups: bool = False,
 ) -> dict[str, Any]:
     """Match `step_ledger` entries against `recent_turn_costs` without double-counting `(lookup_key, kind)`."""
     step_ledger = outcomes_state.get("step_ledger") if isinstance(outcomes_state, Mapping) else None
@@ -300,6 +347,7 @@ def attribute_outcomes_with_call_join(
             pair_map[(out_key, kind)] = pair_map.get((out_key, kind), 0.0) + share
 
     per_key_cost: dict[str, float] = {}
+    per_key_tgroups: dict[str, dict[str, float]] = {}
     for lookup_key, pair_map in lookup_pair_weights.items():
         entry = costs[lookup_key]
         slice_usd = float(entry["usd"]) / max(1, int(entry["k"]))
@@ -307,13 +355,25 @@ def attribute_outcomes_with_call_join(
         if total_w <= 0.0:
             continue
         for (out_key, _kind), pair_w in pair_map.items():
-            per_key_cost[out_key] = per_key_cost.get(out_key, 0.0) + slice_usd * (pair_w / total_w)
+            part_usd = slice_usd * (pair_w / total_w)
+            per_key_cost[out_key] = per_key_cost.get(out_key, 0.0) + part_usd
+            if include_transcript_groups:
+                harness, _, _ = out_key.partition("|")
+                raw_m = entry.get("model")
+                t_model = raw_m.strip() if isinstance(raw_m, str) and raw_m.strip() else "unknown"
+                tg = f"{harness}|{t_model}"
+                tmap = per_key_tgroups.setdefault(out_key, {})
+                tmap[tg] = tmap.get(tg, 0.0) + part_usd
 
-    return {
-        out_key: {
+    out: dict[str, Any] = {}
+    for out_key in sorted(per_key_calls):
+        row_out: dict[str, Any] = {
             "matched_calls": per_key_calls[out_key],
             "matched_cost_usd": round(per_key_cost.get(out_key, 0.0), 8),
             "matched_weighted_steps": round(per_key_weight[out_key], 6),
         }
-        for out_key in sorted(per_key_calls)
-    }
+        if include_transcript_groups:
+            raw_tg = per_key_tgroups.get(out_key, {})
+            row_out["by_transcript_group"] = {tg: round(val, 8) for tg, val in sorted(raw_tg.items())}
+        out[out_key] = row_out
+    return out

@@ -272,6 +272,12 @@ def _event_from(
             codex_pending = accumulate_codex_preamble(cursor.get("codex_pending_parts"), record)
             if codex_pending is not None:
                 cursor["codex_pending_parts"] = codex_pending
+        if (
+            record.get("type") == "event_msg"
+            and isinstance((ev_p := record.get("payload")), dict)
+            and ev_p.get("type") in ("user_message", "task_started")
+        ):
+            cursor.pop("codex_pending_call_ids", None)
         if (cid := extract_codex_pending_call_id(record)):
             raw_cids = cursor.get("codex_pending_call_ids")
             cids = raw_cids if isinstance(raw_cids, list) else []
@@ -480,7 +486,7 @@ def fold_jsonl_file(
     )
     session_id = path.parents[2].name if ag_log else ""
     seen = set(_id_list(state["seen_ids"].get(key)))
-    turn_costs = TurnCostAccumulator()
+    turn_costs = TurnCostAccumulator(seed=cursor.get("last_msg_cost"))
     for raw in body.splitlines():
         if not raw.strip():
             continue
@@ -534,6 +540,10 @@ def fold_jsonl_file(
                 pre_meta["codex_parts"] = {"measured": measured, "cohort": cohort, "components": capped}
             cursor["folded_preamble"] = pre_meta
     cursor.pop("sealed", None)
+    if (seed_out := turn_costs.export_seed()) is not None:
+        cursor["last_msg_cost"] = seed_out
+    else:
+        cursor.pop("last_msg_cost", None)
     cursor["offset"] = offset + len(body)
     state["cursors"][key] = cursor
     if seen:
