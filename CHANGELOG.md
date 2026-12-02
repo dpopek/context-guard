@@ -5,6 +5,8 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and [Sem
 
 ## [Unreleased]
 
+## [5.4.0] - 2026-12-02
+
 ### Added
 - **Token & Plan-Mode compact sensor (`hooks/pre_invocation.py`):** Track 200k/350k tokens (512/1024 KB fallback) and >= 30k cache loss.
 - **Shell-edit guard (`policies/repeat_deny.py`):** Add `optimizers.shell_edit_guard`, `shell_edit_bypasses`, and `credit_reversals`.
