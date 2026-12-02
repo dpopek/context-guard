@@ -151,14 +151,14 @@ function formatStatusBarIdleText(stats) {
   if (!(saved > 0)) return "$(shield) 0 tok · 0%";
   const savedStr = formatCompactTokens(saved);
   const pctInt = Math.round(Math.min(100, finiteNonNeg(stats.reduction_pct)));
-  return `$(shield) -${savedStr} · ${pctInt}%`;
+  return `$(shield) ${savedStr} · ${pctInt}%`;
 }
 
 function formatStatusBarPulseText(stats, deltaTokens, eventKind) {
   const deltaStr = formatCompactTokens(deltaTokens);
   const label = EVENT_SHORT_LABELS[eventKind] || "Saved";
   const pctInt = Math.round(Math.min(100, finiteNonNeg(stats && stats.reduction_pct)));
-  return `$(zap) -${deltaStr} (${label}) · ${pctInt}%`;
+  return `$(zap) ${deltaStr} (${label}) · ${pctInt}%`;
 }
 
 function formatBlockGauge(pct, width = 5) {

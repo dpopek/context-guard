@@ -762,3 +762,11 @@ def test_migrate_usage_state_v2_to_v3_resets_only_antigravity(tmp_path: Path) ->
     for bad in ("   ", "Auto", "UNKNOWN", "<synthetic>"):
         ledger.write_text(json.dumps({"schema_version": 3, "antigravity_last_model": bad}), encoding="utf-8")
         assert token_usage.restore_usage_state(ledger)["antigravity_last_model"] == "unknown"
+
+    ag_cur = tmp_path / "ag_cursor" / "s" / ".system_generated" / "logs" / "transcript.jsonl"
+    ag_cur.parent.mkdir(parents=True)
+    ag_cur.write_text(json.dumps({"type": "PLANNER_RESPONSE", "created_at": "2026-11-12T10:00:00Z", "input_tokens": 50}) + "\n", encoding="utf-8")
+    cur_st = fresh_state()
+    cur_st["cursors"][str(ag_cur)] = {"inode": ag_cur.stat().st_ino, "offset": 0, "model": " Gemini 4 Carbon ", "preamble_done": False}
+    token_usage.fold_jsonl_file(cur_st, "antigravity", ag_cur, 10000)
+    assert cur_st["totals"]["antigravity|gemini4carbon"]["input"] == 50

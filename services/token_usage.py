@@ -302,7 +302,9 @@ def _event_from(
             if cursor.get("last_total") == total:
                 return None
             cursor["last_total"] = total
-        ev = parse_codex_record(record, cursor.get("model") or default_model)
+        cur_model = cursor.get("model")
+        norm_cur = normalize_model_label(cur_model) if isinstance(cur_model, str) and cur_model else ""
+        ev = parse_codex_record(record, (norm_cur if norm_cur != UNKNOWN_MODEL else "") or default_model)
         if ev is not None and cursor.get("is_sidechain"):
             return replace(ev, is_sidechain=True)
         return ev
@@ -329,7 +331,9 @@ def _event_from(
             state["antigravity_coverage"]["planner"] += 1
             fag = cursor.setdefault("folded_ag_coverage", {})
             fag["planner"] = nonneg_int(fag.get("planner")) + 1
-        event = parse_antigravity_record(record, cursor.get("model") or default_model)
+        cur_model = cursor.get("model")
+        norm_cur = normalize_model_label(cur_model) if isinstance(cur_model, str) and cur_model else ""
+        event = parse_antigravity_record(record, (norm_cur if norm_cur != UNKNOWN_MODEL else "") or default_model)
         if event is not None:
             state["antigravity_coverage"]["with_usage"] += 1
             fag = cursor.setdefault("folded_ag_coverage", {})

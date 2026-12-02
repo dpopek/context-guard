@@ -120,7 +120,8 @@ def parse_claude_record(record: dict[str, Any]) -> UsageEvent | None:
     if not (inp or out or read or write):
         return None
     raw_model = message.get("model")
-    model = normalize_model_label(raw_model) if isinstance(raw_model, str) and not raw_model.startswith("<") else UNKNOWN_MODEL
+    stripped_model = raw_model.strip() if isinstance(raw_model, str) else ""
+    model = normalize_model_label(stripped_model) if stripped_model and not stripped_model.startswith("<") else UNKNOWN_MODEL
     return UsageEvent(
         harness="claude",
         model=model,

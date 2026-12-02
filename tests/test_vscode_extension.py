@@ -137,9 +137,9 @@ console.log(JSON.stringify({
   webviewHasCsp: webviewHtml.includes("http-equiv=\"Content-Security-Policy\""),
   sidebarHasZeroActual: sidebarHtml.includes(">0 tok<"),
   webviewHasZeroActual: webviewHtml.includes("&rarr; 0<"),
-  webviewClampedPct: webviewHtml.includes("-100.0%"),
+  webviewClampedPct: webviewHtml.includes("100.0%") && !webviewHtml.includes("-100.0%"),
   sidebarNoDoubleMinus: !/--\d/.test(sidebarHtml) && !sidebarHtml.includes("width:-"),
-  webviewNoDoubleMinus: !/--\d/.test(webviewHtml),
+  webviewNoDoubleMinus: !/--\d/.test(webviewHtml) && !webviewHtml.includes(">-"),
   sidebarHasWide: sidebarHtml.includes("Wide Follow-Up") && sidebarHtml.includes("Multi-File Batch") && sidebarHtml.includes("Credit"),
   webviewHasWide: webviewHtml.includes("wide_followup_blocks") && webviewHtml.includes("multi_file_blocks") && webviewHtml.includes("credit_reversals"),
   tooltipHasOutlinePulls: tooltipHtml.includes("Voluntary Outlines (cg-outline)"),
@@ -433,7 +433,7 @@ const updater = require(path.resolve(extDir, "updater.js"));
     latchedAfterSuccess,
     panelCount,
     panelRevealed,
-    panelRefreshed: panelRefreshedHtml.includes("-9,000") && panelRefreshedHtml.includes("-90.0%"),
+    panelRefreshed: panelRefreshedHtml.includes("9,000") && panelRefreshedHtml.includes("90.0%") && !panelRefreshedHtml.includes("-9,000"),
   }));
 })();
 """

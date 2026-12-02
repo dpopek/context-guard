@@ -67,7 +67,13 @@ def test_cross_day_daily_sum_invariant_and_common_window(
         "until": "2026-11-09",
         "saved": 12000,
         "real_input": 48000,
-        "share_pct": 20.0,
+        "fresh_input": 40000,
+        "weighted_real_input": 40800,
+        "share_pct": 22.73,
+        "fresh_share_pct": 23.08,
+        "per_harness_share": {
+            "claude": {"saved": 12000, "fresh_input": 40000, "weighted_input": 40800, "fresh_share_pct": 23.08}
+        },
         "window_events": 0,
         "total_events": 0,
     }

@@ -20,12 +20,15 @@ CLAUDE_POST_ASYNC_MATCHER = "Bash"
 CLAUDE_POST_SPOOL_MATCHER = "Bash|mcp__.*"
 CLAUDE_POST_MATCHER = CLAUDE_POST_ASYNC_MATCHER
 CURSOR_MATCHER = (
-    "Shell|Read|Edit|Write|StrReplace|MultiStrReplace|EditFile|WriteFile|DeleteFile|"
+    "Shell|Read|Edit|Write|StrReplace|MultiStrReplace|EditFile|WriteFile|Delete|DeleteFile|"
+    "ApplyPatch|apply_patch|MultiEdit|NotebookRead|NotebookEdit|delete_file|"
     "read_file|edit_file|write_file|run_terminal_cmd"
 )
+CURSOR_PRE_SPOOL_MATCHER = f"{CURSOR_MATCHER}|MCP:.*|mcp__.*"
 CURSOR_POST_MATCHER = (
     "Shell|run_terminal_cmd|Read|read_file|Edit|Write|StrReplace|MultiStrReplace|"
-    "EditFile|WriteFile|Delete|DeleteFile|edit_file|write_file"
+    "EditFile|WriteFile|Delete|DeleteFile|ApplyPatch|apply_patch|MultiEdit|"
+    "NotebookRead|NotebookEdit|delete_file|edit_file|write_file"
 )
 CURSOR_POST_SPOOL_MATCHER = f"{CURSOR_POST_MATCHER}|MCP:.*|mcp__.*"
 CODEX_MATCHER = "^(Bash|shell|exec_command|exec|apply_patch|Edit|Write|mcp__.*)$"
@@ -54,6 +57,11 @@ def claude_post_hook_groups(
     else:
         tail = {"matcher": CLAUDE_POST_ASYNC_MATCHER, "hooks": [{"type": "command", "command": post_cmd, "async": True}]}
     return [{"matcher": CLAUDE_POST_SYNC_MATCHER, "hooks": [{"type": "command", "command": post_cmd}]}, tail]
+
+
+def cursor_pre_matcher(output_spool_mode: str = "off") -> str:
+    """Return Cursor preToolUse matcher for the configured `output_spool` mode."""
+    return CURSOR_PRE_SPOOL_MATCHER if output_spool_mode in ("active", "shadow") else CURSOR_MATCHER
 
 
 def cursor_post_matcher(output_spool_mode: str = "off") -> str:
@@ -182,6 +190,34 @@ def _extract_pre_tool_use_target(cmd: str) -> str | None:
 
 def _is_post_tool_use_command(cmd: Any) -> bool:
     return isinstance(cmd, str) and (("/hooks/post_tool_use.py" in cmd) or ("\\hooks\\post_tool_use.py" in cmd))
+
+
+def is_cursor_post_failure_configured(cursor_hooks_path: Path) -> bool:
+    """True when Cursor `postToolUseFailure` registers a Context-Guard `post_tool_use.py` command."""
+    if not cursor_hooks_path.exists():
+        return False
+    try:
+        data = json.loads(cursor_hooks_path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return False
+    if not isinstance(data, dict) or not isinstance(data.get("hooks"), dict):
+        return False
+    raw = data["hooks"].get("postToolUseFailure")
+    if not isinstance(raw, list):
+        return False
+    for group in raw:
+        if not isinstance(group, dict):
+            continue
+        cmd = group.get("command")
+        if is_cg_command(cmd) and _is_post_tool_use_command(cmd):
+            return True
+        nested = group.get("hooks")
+        if isinstance(nested, list) and any(
+            isinstance(item, dict) and is_cg_command(item.get("command")) and _is_post_tool_use_command(item.get("command"))
+            for item in nested
+        ):
+            return True
+    return False
 
 
 def _spool_hook_ok(harness: str, hooks_obj: dict[str, Any], mode: str) -> bool:

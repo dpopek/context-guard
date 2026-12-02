@@ -81,7 +81,7 @@ console.log(JSON.stringify({ impact, insights, html, unpricedOnly, htmlUnpriced 
     res = _run_node(script)
     impact = res["impact"]
     assert impact["costImpactLabel"] == "Estimated Cost Impact (non-counterfactual)"
-    assert impact["tariff_effective_date"] == "2026-11-01"
+    assert impact["tariff_effective_date"] == "2026-11-19"
     assert impact["causal_ab"] == {"status": "not_run"}
     assert impact["budget_capped"] is True
     assert impact["estimated_associated_model_cost_usd"] == pytest.approx(3.0)
@@ -117,3 +117,67 @@ console.log(JSON.stringify({ bad, legacy }));
     assert res["bad"]["estimated_associated_model_cost_usd"] is None
     assert res["legacy"]["weighted_intervention_steps"] == 0
     assert res["legacy"]["by_key"] == {}
+
+
+def test_cost_insights_2026_tariffs_aliases_and_partial_coverage_verdict() -> None:
+    from services.tariffs import MODEL_TARIFFS_PER_M, TARIFF_EFFECTIVE_DATE, resolve_model_tariff_info
+    from services.usage_report import denial_overhead, savings_share, sunset_verdict
+
+    probes = [
+        "gemini4neonhigh", "models/gemini4hydrogenxhigh", "GOOGLE/GEMINI4CARBONHIGH",
+        "gemini4argonhigh", "gemini-pro-orchestrator-high", "orchestrator-carbon",
+        "orchestratorargonhigh", "google/gemini-flash-worker-agy-v1",
+        "anthropic/claude-opus-5-5-20261001", "openai/gpt-6.2-sol:latest",
+        "codex-auto-review", "claudesonnet4.6thinking", "claudesonnet5.5", "unknown", "custom-model",
+    ]
+    partial_stats = {
+        "saved_tokens": 4_200_000,
+        "by_day": {"2026-10-01": {"saved_bytes": 8_800_000}, "2026-11-01": {"saved_bytes": 8_000_000}},
+        "by_harness": {"claude": {"saved_tokens": 3_500_000}, "antigravity": {"saved_tokens": 700_000}},
+    }
+    partial_usage = {
+        "totals": {"claude|claude-sonnet-4-6": {"events": 100, "cache_read": 50_000_000}},
+        "by_day": {
+            "2026-10-01": {
+                "claude": {"input": 100_000_000, "cache_write": 100_000_000, "cache_read": 10_000_000_000, "events": 50},
+                "antigravity": {"input": 500_000_000, "cache_write": 0, "cache_read": 5_000_000_000, "events": 50},
+            },
+            "2026-11-01": {
+                "claude": {"input": 100_000_000, "cache_write": 100_000_000, "cache_read": 10_000_000_000, "events": 50},
+                "antigravity": {"input": 100_000_000, "cache_write": 0, "cache_read": 1_000_000_000, "events": 50},
+            },
+        },
+    }
+    partial_out = {"schema_version": 4, "by_key": {"claude|claude-sonnet-4-6|outline": {"total": 20, "repeats": 0}}}
+    script = (
+        "const path = require('path');\n"
+        "const ci = require(path.resolve(process.argv[1], 'cost_insights.js'));\n"
+        "const vm = require(path.resolve(process.argv[1], 'view_model.js'));\n"
+        f"const models = {json.dumps(sorted(MODEL_TARIFFS_PER_M))};\n"
+        f"const probes = {json.dumps(probes)};\n"
+        "const tariffs = {};\n"
+        "for (const m of models) tariffs[m] = ci.resolveModelTariff(m);\n"
+        "const probeInfos = {};\n"
+        "for (const p of probes) probeInfos[p] = ci.resolveModelTariffInfo(p);\n"
+        f"const verdict = vm.summarizeV4Insights({json.dumps(partial_stats)}, {json.dumps(partial_usage)}, {json.dumps(partial_out)}, null).sunsetVerdict;\n"
+        "console.log(JSON.stringify({ effectiveDate: ci.TARIFF_EFFECTIVE_DATE, tariffs, probeInfos, verdict }));\n"
+    )
+    res = _run_node(script)
+    assert res["effectiveDate"] == TARIFF_EFFECTIVE_DATE
+    for model, rates in MODEL_TARIFFS_PER_M.items():
+        assert res["tariffs"][model] == list(rates)
+    for slug in probes:
+        py_info = resolve_model_tariff_info(slug)
+        expected_rates = list(py_info["rates"]) if py_info["rates"] is not None else None
+        assert res["probeInfos"][slug] == {
+            "rates": expected_rates,
+            "canonical_model": py_info["canonical_model"],
+            "precision": py_info["precision"],
+        }
+    py_verdict = sunset_verdict(
+        savings_share(partial_usage, 4_200_000, stats_state=partial_stats),
+        denial_overhead(partial_usage, partial_out),
+    )
+    assert res["verdict"]["status"] == py_verdict["status"] == "partial_coverage_positive"
+    assert res["verdict"]["netSaved"] == py_verdict["net_saved"]
+    assert res["verdict"]["netSharePct"] == py_verdict["net_share_pct"]

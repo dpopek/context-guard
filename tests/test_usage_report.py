@@ -142,7 +142,13 @@ def test_savings_share_counts_only_days_since_start() -> None:
         "until": "2026-11-01",
         "saved": 1000,
         "real_input": 1000,
-        "share_pct": 50.0,
+        "fresh_input": 200,
+        "weighted_real_input": 280,
+        "share_pct": 78.12,
+        "fresh_share_pct": 83.33,
+        "per_harness_share": {
+            "claude": {"saved": 0, "fresh_input": 200, "weighted_input": 280, "fresh_share_pct": 0.0}
+        },
         "window_events": 3,
         "total_events": 4,
     }
@@ -154,7 +160,7 @@ def test_rendered_sections() -> None:
     assert "| `codex` | gpt-6.1-sol | 2 | 500 | 0 | 0 | 0 | n/a (total only) |" in text
     assert "| `cursor` | estimate | 1 files | ~250 | n/a | n/a | n/a | n/a |" in text
     assert "usage on 3 of 18 planner steps" in text
-    assert "**50.00%**" in text
+    assert "**78.12%**" in text
     assert "| `claude` | 3 | 35,000 | 35,000 | 40,000 | 35,000 |" in text
     assert "| `codex` | no data | | | | |" in text
     assert "| system prompt + tools + MCP (unattributed) | 30,000 |" in text
@@ -171,7 +177,7 @@ def test_usage_summary_for_json() -> None:
     summary = usage_summary(ledger(), 2000, BREAKDOWN)
     assert summary["preamble"]["claude"]["median"] == 35000
     assert summary["cursor_estimate"] == {"files": 1, "tokens": 250}
-    assert summary["savings_share"]["share_pct"] == 50.0
+    assert summary["savings_share"]["share_pct"] == 78.12
     assert summary["breakdown"][0] == {"component": "user CLAUDE.md + imports", "tokens": 1000}
     assert len(summary["warnings"]) == 2
     assert "cursors" not in summary and "seen_ids" not in summary
@@ -422,6 +428,47 @@ def test_sunset_verdict_computes_net_gain_and_30_day_status() -> None:
     assert good_roi["status"] == "net_positive"
     assert good_roi["net_share_pct"] > 0.5
 
+    partial_share = savings_share(
+        {
+            "by_day": {
+                "2026-10-01": {
+                    "claude": {"input": 100_000_000, "cache_write": 100_000_000, "cache_read": 10_000_000_000, "events": 50},
+                    "antigravity": {"input": 500_000_000, "cache_write": 0, "cache_read": 5_000_000_000, "events": 50},
+                },
+                "2026-11-01": {
+                    "claude": {"input": 100_000_000, "cache_write": 100_000_000, "cache_read": 10_000_000_000, "events": 50},
+                    "antigravity": {"input": 100_000_000, "cache_write": 0, "cache_read": 1_000_000_000, "events": 50},
+                },
+            }
+        },
+        saved_tokens_now=4_200_000,
+        stats_state={
+            "by_day": {"2026-10-01": {"saved_bytes": 8_800_000}, "2026-11-01": {"saved_bytes": 8_000_000}},
+            "by_harness": {"claude": {"saved_tokens": 3_500_000}, "antigravity": {"saved_tokens": 700_000}},
+        },
+    )
+    assert partial_share["fresh_input"] == 1_000_000_000
+    assert partial_share["weighted_real_input"] == 3_600_000_000
+    assert partial_share["per_harness_share"]["claude"]["fresh_share_pct"] == pytest.approx(0.87)
+    partial_verdict = sunset_verdict(partial_share, {"denials": 2, "tokens": 1_000_000})
+    assert partial_verdict["status"] == "partial_coverage_positive"
+    assert partial_verdict["net_saved"] == 3_200_000
+
+    all_low_share = savings_share(
+        {
+            "by_day": {
+                "2026-10-01": {"claude": {"input": 400_000_000, "cache_write": 0, "cache_read": 2_000_000_000, "events": 50}},
+                "2026-11-01": {"antigravity": {"input": 400_000_000, "cache_write": 0, "cache_read": 2_000_000_000, "events": 50}},
+            }
+        },
+        saved_tokens_now=800_000,
+        stats_state={
+            "by_day": {"2026-10-01": {"saved_bytes": 1_600_000}, "2026-11-01": {"saved_bytes": 1_600_000}},
+            "by_harness": {"claude": {"saved_tokens": 400_000}, "antigravity": {"saved_tokens": 400_000}},
+        },
+    )
+    assert sunset_verdict(all_low_share, {})["status"] == "sunset_candidate"
+
 
 def test_denial_overhead_and_sunset_verdict_ignore_legacy_v1_outcomes_schema() -> None:
     state = dict(ledger())
@@ -516,7 +563,7 @@ def test_sunset_verdict_empty_stats_without_started_at_and_denial_proration() ->
 def test_tariffs_compute_and_attribute_turn_cost_per_million_and_unpriced() -> None:
     from services.tariffs import TARIFF_EFFECTIVE_DATE, attribute_turn_cost, compute_turn_tariff_cost_usd
 
-    assert TARIFF_EFFECTIVE_DATE == "2026-11-01"
+    assert TARIFF_EFFECTIVE_DATE == "2026-11-19"
     cost = compute_turn_tariff_cost_usd(
         "claude-sonnet-4-6",
         input_tokens=1_000_000,
@@ -577,7 +624,78 @@ def test_usage_summary_accepts_outcomes_v4_and_attaches_tariff_costs() -> None:
     summary = usage_summary(state, 50_000, BREAKDOWN, outcomes_state=v4_out)
     assert summary["advisories"] == {"outline": 0, "reread": 0, "shell": 3, "inline_python": 0}
     assert summary["denial_overhead"] == {"denials": 2, "tokens": 20_000}
-    assert summary["tariff_effective_date"] == "2026-11-01"
+    assert summary["tariff_effective_date"] == "2026-11-19"
     assert summary["tariff_costs"]["claude|claude-sonnet-4-6"]["measured_cost_usd"] == pytest.approx(3.3)
+
+
+def test_tariffs_2026_models_and_legacy_entries_intact() -> None:
+    from services.tariffs import MODEL_TARIFFS_PER_M, resolve_model_tariff, resolve_model_tariff_info
+
+    for model in ("claude-opus-4-6", "claude-sonnet-4-6", "claude-haiku-4-5", "gpt-5.4", "gpt-4o", "o3", "gemini-3.1-pro"):
+        assert model in MODEL_TARIFFS_PER_M
+        assert resolve_model_tariff_info(model) == {"rates": MODEL_TARIFFS_PER_M[model], "canonical_model": model, "precision": "list_price"}
+
+    expected_2026 = {
+        "claude-opus-5-5": (4.0, 5.0, 0.40, 20.0),
+        "claude-opus-5": (5.0, 6.25, 0.50, 25.0),
+        "claude-opus-4-8": (4.0, 5.0, 0.40, 20.0),
+        "claude-sonnet-5-5": (2.0, 2.50, 0.10, 10.0),
+        "claude-sonnet-5": (2.0, 2.50, 0.10, 10.0),
+        "claude-haiku-5-5": (0.10, 0.125, 0.01, 0.50),
+        "claude-fable-5-2": (8.0, 10.0, 0.80, 40.0),
+        "claude-fable-5-1": (8.0, 10.0, 0.80, 40.0),
+        "claude-fable-5": (8.0, 10.0, 0.80, 40.0),
+        "gpt-6.2-astra": (8.0, 8.0, 0.80, 40.0),
+        "gpt-6-astra": (8.0, 8.0, 0.80, 40.0),
+        "gpt-6.2-sol": (2.0, 2.0, 0.10, 10.0),
+        "gpt-6.1-sol": (2.0, 2.0, 0.10, 10.0),
+        "gpt-6-sol": (2.0, 2.0, 0.10, 10.0),
+        "gpt-6-luna": (0.10, 0.10, 0.01, 0.50),
+        "gemini-4-neon": (3.0, 3.0, 0.15, 15.0),
+        "gemini-4-hydrogen": (1.50, 1.50, 0.075, 7.50),
+        "gemini-4-carbon": (2.0, 2.0, 0.10, 10.0),
+        "gemini-4-argon": (2.0, 2.0, 0.10, 10.0),
+        "gemini-3.8-flash": (0.75, 0.75, 0.075, 3.75),
+        "gemini-3.5-flash": (1.50, 1.50, 0.15, 9.0),
+    }
+    for model, rates in expected_2026.items():
+        assert resolve_model_tariff(model) == rates
+        assert resolve_model_tariff_info(model) == {"rates": rates, "canonical_model": model, "precision": "list_price"}
+
+    assert resolve_model_tariff_info("anthropic/claude-opus-5-5-20261001")["canonical_model"] == "claude-opus-5-5"
+    assert resolve_model_tariff_info("openai/gpt-6.2-sol:latest")["canonical_model"] == "gpt-6.2-sol"
+
+
+def test_tariffs_alias_resolution_precision_and_unpriced() -> None:
+    from services.tariffs import attribute_turn_cost, compute_turn_tariff_cost_usd, resolve_model_tariff, resolve_model_tariff_info
+
+    alias_cases = [
+        ("gemini4neonhigh", "gemini-4-neon", "list_price", (3.0, 3.0, 0.15, 15.0)),
+        ("models/gemini4hydrogenxhigh", "gemini-4-hydrogen", "list_price", (1.50, 1.50, 0.075, 7.50)),
+        ("GOOGLE/GEMINI4CARBONHIGH", "gemini-4-carbon", "list_price", (2.0, 2.0, 0.10, 10.0)),
+        ("gemini4argonhigh", "gemini-4-argon", "list_price", (2.0, 2.0, 0.10, 10.0)),
+        ("gemini-pro-orchestrator-high", "gemini-4-carbon", "tier_alias", (2.0, 2.0, 0.10, 10.0)),
+        ("orchestrator-carbon", "gemini-4-carbon", "tier_alias", (2.0, 2.0, 0.10, 10.0)),
+        ("orchestratorargonhigh", "gemini-4-carbon", "tier_alias", (2.0, 2.0, 0.10, 10.0)),
+        ("google/gemini-flash-worker-agy-v1", "gemini-3.5-flash", "tier_alias", (1.50, 1.50, 0.15, 9.0)),
+        ("codex-auto-review", "gpt-6.1-sol", "tier_alias", (2.0, 2.0, 0.10, 10.0)),
+        ("claudesonnet4.6thinking", "claude-sonnet-4-6", "list_price", (3.0, 3.75, 0.30, 15.0)),
+        ("claudesonnet5.5", "claude-sonnet-5-5", "list_price", (2.0, 2.50, 0.10, 10.0)),
+    ]
+    for raw, canonical, precision, rates in alias_cases:
+        assert resolve_model_tariff(raw) == rates
+        assert resolve_model_tariff_info(raw) == {"rates": rates, "canonical_model": canonical, "precision": precision}
+
+    for unpriced in (None, "", "   ", "unknown", "custom-model", "custom-gemini4neon"):
+        assert resolve_model_tariff(unpriced) is None
+        assert resolve_model_tariff_info(unpriced) == {"rates": None, "canonical_model": None, "precision": "unpriced"}
+
+    assert compute_turn_tariff_cost_usd("codex-auto-review", input_tokens=1_000_000) == pytest.approx(2.0)
+    attributed = attribute_turn_cost({
+        "codex|codex-auto-review": {"events": 1, "input": 100_000, "total_only": 0},
+        "codex|custom-unpriced": {"events": 1, "input": 100_000, "total_only": 0},
+    })
+    assert attributed["codex|codex-auto-review"]["measured_cost_usd"] == pytest.approx(0.20)
+    assert attributed["codex|custom-unpriced"]["measured_cost_usd"] is None
 
 

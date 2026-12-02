@@ -329,3 +329,5 @@ def test_parsers_handle_malformed_nested_types_and_model_fallbacks() -> None:
     )
     ag_synth = parse_antigravity_record({"type": "PLANNER_RESPONSE", "model": " <synthetic>", "input_tokens": 5}, "fallback")
     assert ag_synth is not None and ag_synth.model == "fallback"
+    cl_synth = parse_claude_record({"type": "assistant", "message": {"id": "m_s", "model": " <synthetic>", "usage": {"input_tokens": 5}}})
+    assert cl_synth is not None and cl_synth.model == "unknown"
