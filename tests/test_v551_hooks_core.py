@@ -190,10 +190,10 @@ def test_shell_edit_bypasses_repo_ignored_segments_and_ln_targets(tmp_path: Path
     sub = ws / "out"
     sub.mkdir()
     assert dict(extract_shell_write_targets("ln -s a.py link.py && ln -sf x.py out/y.py && ln -t out p.py q.py", cwd=str(ws))) == {
-        str(ws / "link.py"): "cli_mutation",
-        str(sub / "y.py"): "cli_mutation",
-        str(sub / "p.py"): "cli_mutation",
-        str(sub / "q.py"): "cli_mutation",
+        os.path.realpath(str(ws / "link.py")): "cli_mutation",
+        os.path.realpath(str(sub / "y.py")): "cli_mutation",
+        os.path.realpath(str(sub / "p.py")): "cli_mutation",
+        os.path.realpath(str(sub / "q.py")): "cli_mutation",
     }
 
     # Ignored segments inside .git repo do not trigger shell_edit_guard; parent dirs above .git are ignored.
@@ -224,9 +224,9 @@ def test_shell_edit_bypasses_repo_ignored_segments_and_ln_targets(tmp_path: Path
     fb.write_text("b = 1\n", encoding="utf-8")
     claude_read(fa, sd, session_id="sb", tool_use_id="r-a")
     claude_read(fb, sd, session_id="sb", tool_use_id="r-b")
-    post_tool_use.handle_post_tool_use("claude", {"hook_event_name": "PostToolUse", "session_id": "sb", "tool_use_id": "sh-ln", "tool_name": "Bash", "tool_input": {"command": f"ln -sf x.py {fa}"}, "tool_response": {"stdout": "", "stderr": ""}, "cwd": str(repo)}, state_dir=str(sd))
+    post_tool_use.handle_post_tool_use("claude", {"hook_event_name": "PostToolUse", "session_id": "sb", "tool_use_id": "sh-ln", "tool_name": "Bash", "tool_input": {"command": "ln -sf x.py a.py"}, "tool_response": {"stdout": "", "stderr": ""}, "cwd": str(repo)}, state_dir=str(sd))
     assert os.path.realpath(str(fa)) not in read_session_state(sd).get("files", {})
     assert telemetry.load_telemetry_stats(sd / "telemetry_stats.json")["events"].get("shell_edit_bypasses", 0) == 0
 
-    post_tool_use.handle_post_tool_use("claude", {"hook_event_name": "PostToolUse", "session_id": "sb", "tool_use_id": "sh-red", "tool_name": "Bash", "tool_input": {"command": f"echo z > {fb}"}, "tool_response": {"stdout": "", "stderr": ""}, "cwd": str(repo)}, state_dir=str(sd))
+    post_tool_use.handle_post_tool_use("claude", {"hook_event_name": "PostToolUse", "session_id": "sb", "tool_use_id": "sh-red", "tool_name": "Bash", "tool_input": {"command": "echo z > b.py"}, "tool_response": {"stdout": "", "stderr": ""}, "cwd": str(repo)}, state_dir=str(sd))
     assert telemetry.load_telemetry_stats(sd / "telemetry_stats.json")["events"]["shell_edit_bypasses"] == 1

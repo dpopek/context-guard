@@ -250,7 +250,7 @@ def build_capability_limitation_matrix(
 def run_adapter_conformance_suite() -> dict[str, dict[str, Any]]:
     """Run deterministic 4-harness adapter normalization, verdict, permission, and capability conformance."""
     ws = "/workspace/project"
-    exp_a, exp_b, exp_c = str(Path(ws) / "src/a.py"), str(Path(ws) / "src/b.py"), str(Path(ws) / "src/c.py")
+    exp_a, exp_b, exp_c = (os.path.realpath(os.path.join(ws, p)) for p in ("src/a.py", "src/b.py", "src/c.py"))
     bounds_ok = (
         normalize_line_bounds(5, 20) == (5, 20, False) and normalize_line_bounds(20, 5) == (20, -1, True)
         and normalize_line_bounds(None, None, offset_raw=10, limit_raw=5, has_start_key=False, has_end_key=False) == (10, 14, False)

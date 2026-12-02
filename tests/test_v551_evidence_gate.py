@@ -58,21 +58,34 @@ def _valid_gate_doc(harness_id: str = "claude") -> dict[str, Any]:
 
 
 def _patch_fstat_ino(monkeypatch: pytest.MonkeyPatch, target_path: Path, ino_override: int, lstat_ino: int | None = None) -> None:
-    real_lstat, real_fstat = os.lstat, os.fstat
-    target_lstat = real_lstat(str(target_path))
+    real_lstat, real_fstat, real_open = os.lstat, os.fstat, os.open
+    targets = {os.path.abspath(str(target_path)), os.path.realpath(str(target_path))}
+    tracked_fds: set[int] = set()
+
+    def _is_target(path_arg: Any) -> bool:
+        try:
+            return os.path.abspath(os.fspath(path_arg)) in targets
+        except (TypeError, ValueError):
+            return False
+
+    def _fake_open(path_arg: Any, flags: int, *args: Any, **kwargs: Any) -> int:
+        fd = real_open(path_arg, flags, *args, **kwargs)
+        tracked_fds.add(fd) if _is_target(path_arg) else tracked_fds.discard(fd)
+        return fd
 
     def _fake_lstat(path_arg: Any, *args: Any, **kwargs: Any) -> Any:
         res = real_lstat(path_arg, *args, **kwargs)
-        if lstat_ino is not None and Path(os.fspath(path_arg)) == target_path:
+        if lstat_ino is not None and _is_target(path_arg):
             return SimpleNamespace(st_mode=res.st_mode, st_nlink=res.st_nlink, st_dev=res.st_dev, st_ino=lstat_ino)
         return res
 
     def _fake_fstat(fd: int) -> Any:
         res = real_fstat(fd)
-        if (res.st_dev, res.st_ino) == (target_lstat.st_dev, target_lstat.st_ino):
+        if fd in tracked_fds:
             return SimpleNamespace(st_mode=res.st_mode, st_nlink=res.st_nlink, st_dev=res.st_dev, st_ino=ino_override)
         return res
 
+    monkeypatch.setattr(os, "open", _fake_open)
     if lstat_ino is not None:
         monkeypatch.setattr(os, "lstat", _fake_lstat)
     monkeypatch.setattr(os, "fstat", _fake_fstat)
@@ -148,10 +161,10 @@ def test_pilot_readiness_schema_version_config_hooks_and_load_runs_toctou(
     cx_p = isolated_user_env / ".codex" / "hooks.json"
     cx_p.parent.mkdir(parents=True, exist_ok=True)
     cx_p.write_text(json.dumps({"hooks": {"PreToolUse": [{"matcher": "^(Bash)$", "hooks": [{"type": "command", "command": f"python3 {pre_script} --harness codex"}]}]}}), encoding="utf-8")
-    monkeypatch.setattr(pilot_runner, "inspect_native_security_drift", lambda **_kw: {"ok": False, "drift_codes": ["codex_hooks_feature_disabled"], "codex": {"features_hooks_enabled": False, "has_trust_level": True}})
-    r_codex = check_pilot_readiness("codex", runtime_cfg={}, state_dir=sdir)
+    with monkeypatch.context() as mp:
+        mp.setattr(pilot_runner, "inspect_native_security_drift", lambda **_kw: {"ok": False, "drift_codes": ["codex_hooks_feature_disabled"], "codex": {"features_hooks_enabled": False, "has_trust_level": True}})
+        r_codex = check_pilot_readiness("codex", runtime_cfg={}, state_dir=sdir)
     assert r_codex["checks"]["hooks_registered"] is False and r_codex["ok"] is False
-    monkeypatch.undo()
     monkeypatch.setattr(shutil, "which", lambda name: "/usr/bin/claude" if name == "claude" else None)
 
     # Unsupported/missing/bool schema_version on gate
@@ -178,8 +191,12 @@ def test_pilot_readiness_schema_version_config_hooks_and_load_runs_toctou(
     assert load_runs_file_bundle(tmp_path)[2] == "runs file does not exist or is an unsafe link"
     if hasattr(os, "symlink"):
         sym_runs = tmp_path / "sym_runs.json"
-        sym_runs.symlink_to(runs_bundle)
-        assert load_runs_file_bundle(sym_runs)[2] == "runs file does not exist or is an unsafe link"
+        try:
+            sym_runs.symlink_to(runs_bundle)
+        except OSError:
+            pass
+        else:
+            assert load_runs_file_bundle(sym_runs)[2] == "runs file does not exist or is an unsafe link"
 
 
 def test_governor_disk_gate_hardening_and_toctou(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:

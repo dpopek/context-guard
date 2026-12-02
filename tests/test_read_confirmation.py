@@ -446,7 +446,7 @@ def test_cursor_tiers_antigravity_bounded_policy_and_codex_patch_paths(
 
     # Codex Move to extraction + runtime capabilities probe.
     patch_text = "*** Begin Patch\n*** Update File: a.py\n*** Move to: b/c.py\n@@\n+x\n*** End Patch"
-    assert extract_apply_patch_paths(patch_text) == ["a.py", "b/c.py"]
+    assert extract_apply_patch_paths(patch_text) == [os.path.normpath("a.py"), os.path.normpath("b/c.py")]
     caps = probe_runtime_capabilities("claude", version="2.1.295")
     assert caps.native_fail_closed_supported is True
     assert caps.content_verified_reads_supported is True

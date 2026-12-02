@@ -88,7 +88,7 @@ def test_normalize_and_format_claude_read_offset_limit() -> None:
 def test_extract_apply_patch_paths(tmp_path: Path) -> None:
     patch_text = "*** Begin Patch\n*** Update File: src/a.py\n@@\n*** Add File: src/b.py\n*** End Patch"
     paths = extract_apply_patch_paths({"patch": patch_text}, cwd=str(tmp_path))
-    assert paths == [str(tmp_path / "src/a.py"), str(tmp_path / "src/b.py")]
+    assert paths == [os.path.realpath(str(tmp_path / "src/a.py")), os.path.realpath(str(tmp_path / "src/b.py"))]
 
 
 from hooks.pre_compact import handle_pre_compact
@@ -559,7 +559,7 @@ def test_antigravity_normalize_extracts_cwd_and_resolves_relative_paths_only_in_
         },
     }
     norm_edit = normalize_pre_tool_payload(payload_edit)
-    expected_edit = str(tmp_path / "pkg/mod.py")
+    expected_edit = os.path.realpath(str(tmp_path / "pkg/mod.py"))
     assert norm_edit.cwd == str(tmp_path)
     assert norm_edit.canonical_args["TargetFile"] == expected_edit
     assert norm_edit.mutated_paths == (expected_edit,)
@@ -572,8 +572,8 @@ def test_antigravity_normalize_extracts_cwd_and_resolves_relative_paths_only_in_
         "toolCall": {"name": "write_to_file", "args": {"AbsolutePath": "sub/out.py"}},
     }
     norm_write = normalize_pre_tool_payload(payload_write)
-    assert norm_write.canonical_args["AbsolutePath"] == str(tmp_path / "sub/out.py")
-    assert norm_write.mutated_paths == (str(tmp_path / "sub/out.py"),)
+    assert norm_write.canonical_args["AbsolutePath"] == os.path.realpath(str(tmp_path / "sub/out.py"))
+    assert norm_write.mutated_paths == (os.path.realpath(str(tmp_path / "sub/out.py")),)
     assert norm_write.original_tool_input["AbsolutePath"] == "sub/out.py"
 
     payload_read = {
@@ -583,7 +583,7 @@ def test_antigravity_normalize_extracts_cwd_and_resolves_relative_paths_only_in_
         "toolCall": {"name": "read_file", "args": {"Path": "rel.py"}},
     }
     norm_read = normalize_pre_tool_payload(payload_read)
-    assert norm_read.canonical_args["Path"] == str(tmp_path / "rel.py")
+    assert norm_read.canonical_args["Path"] == os.path.realpath(str(tmp_path / "rel.py"))
     assert norm_read.original_tool_input["Path"] == "rel.py"
 
     norm_blank = normalize_pre_tool_payload(
