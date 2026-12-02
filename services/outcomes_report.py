@@ -60,11 +60,11 @@ def compute_associated_model_costs(
         by_key = {}
     totals = usage_state.get("totals") if isinstance(usage_state, Mapping) else {}
     attributed = attribute_turn_cost(totals if isinstance(totals, Mapping) else {})
-    call_joined = attribute_outcomes_with_call_join(outcomes_state, usage_state)
+    call_joined = attribute_outcomes_with_call_join(outcomes_state, usage_state, include_transcript_groups=True)
 
     raw_rows: dict[str, dict[str, Any]] = {}
-    group_matched_sums: dict[str, float] = {}
-    group_fallback_sums: dict[str, float] = {}
+    matched_by_tgroup: dict[str, float] = {}
+    fallback_by_group: dict[str, float] = {}
     active_groups: set[str] = set()
     total_weighted = 0.0
     total_matched_calls = 0
@@ -75,7 +75,7 @@ def compute_associated_model_costs(
             continue
         harness, _, rest = key.partition("|")
         model, _, _kind = rest.partition("|")
-        group_key = f"{harness}|{model}"
+        group_key = f"{harness or 'unknown'}|{model or 'unknown'}"
         w_steps = round(_safe_nonneg_float(row.get("weighted_turns")), 6)
         total_weighted += w_steps
 
@@ -97,11 +97,19 @@ def compute_associated_model_costs(
         fallback_usd = (remaining_w * mean_ev) if (remaining_w > 0.0 and mean_ev is not None and not unpriced_model) else 0.0
         is_priced_row = (matched_calls > 0) or can_fallback
         raw_usd: float | None = (matched_cost + fallback_usd) if is_priced_row else None
+        raw_tg = join_info.get("by_transcript_group") if join_info else None
+        by_tg: dict[str, float] = (
+            {str(tg): float(val) for tg, val in raw_tg.items()}
+            if isinstance(raw_tg, Mapping) and raw_tg
+            else ({group_key: matched_cost} if matched_cost > 0.0 else {})
+        )
 
         if is_priced_row:
             active_groups.add(group_key)
-            group_matched_sums[group_key] = group_matched_sums.get(group_key, 0.0) + matched_cost
-            group_fallback_sums[group_key] = group_fallback_sums.get(group_key, 0.0) + fallback_usd
+            for tg, tg_usd in by_tg.items():
+                active_groups.add(tg)
+                matched_by_tgroup[tg] = matched_by_tgroup.get(tg, 0.0) + tg_usd
+            fallback_by_group[group_key] = fallback_by_group.get(group_key, 0.0) + fallback_usd
 
         method = _row_attribution_method(matched_calls, remaining_w, can_fallback, unpriced_model)
         raw_rows[key] = {
@@ -109,41 +117,45 @@ def compute_associated_model_costs(
             "weighted_intervention_steps": w_steps,
             "matched_calls": matched_calls,
             "matched_cost_usd": matched_cost,
+            "by_tg": by_tg,
             "fallback_usd": fallback_usd,
+            "is_priced": is_priced_row,
             "raw_cost_usd": raw_usd,
             "unpriced": unpriced_model and matched_calls == 0,
             "attribution_method": method,
         }
 
     groups: dict[str, dict[str, Any]] = {}
-    group_alphas: dict[str, tuple[float, float, bool]] = {}
+    t_m_alpha: dict[str, float] = {}
+    f_alpha_map: dict[str, float] = {}
     any_capped = False
     for group_key in sorted(active_groups):
-        matched_sum = group_matched_sums.get(group_key, 0.0)
-        fallback_sum = group_fallback_sums.get(group_key, 0.0)
-        raw_sum = matched_sum + fallback_sum
+        t_sum = matched_by_tgroup.get(group_key, 0.0)
+        f_sum = fallback_by_group.get(group_key, 0.0)
+        raw_sum = t_sum + f_sum
         measured = (attributed.get(group_key) or {}).get("measured_cost_usd")
         if measured is not None:
             meas_f = float(measured)
-            if matched_sum > meas_f and matched_sum > 0.0:
-                m_alpha = meas_f / matched_sum
-                f_alpha = 0.0
+            if t_sum > meas_f and t_sum > 0.0:
+                m_alpha = meas_f / t_sum
+                f_alpha = 0.0 if f_sum > 0.0 else 1.0
             else:
                 m_alpha = 1.0
-                rem_budget = max(0.0, meas_f - matched_sum)
-                f_alpha = min(1.0, rem_budget / fallback_sum) if fallback_sum > 0.0 else 1.0
+                rem_budget = max(0.0, meas_f - t_sum)
+                f_alpha = min(1.0, rem_budget / f_sum) if f_sum > 0.0 else 1.0
         else:
             m_alpha, f_alpha = 1.0, 1.0
-        capped = (m_alpha < 1.0) or (f_alpha < 1.0)
-        if capped:
+        capped_g = (m_alpha < 1.0) or (f_sum > 0.0 and f_alpha < 1.0)
+        if capped_g:
             any_capped = True
-        eff_alpha = ((matched_sum * m_alpha + fallback_sum * f_alpha) / raw_sum) if raw_sum > 0.0 else 1.0
-        group_alphas[group_key] = (m_alpha, f_alpha, capped)
+        t_m_alpha[group_key] = m_alpha
+        f_alpha_map[group_key] = f_alpha
+        eff_alpha = ((t_sum * m_alpha + f_sum * f_alpha) / raw_sum) if raw_sum > 0.0 else 1.0
         groups[group_key] = {
             "measured_cost_usd": round(float(measured), 6) if measured is not None else None,
             "raw_sum_usd": round(raw_sum, 6),
             "alpha": eff_alpha,
-            "budget_capped": capped,
+            "budget_capped": capped_g,
         }
 
     per_key_out: dict[str, dict[str, Any]] = {}
@@ -151,10 +163,19 @@ def compute_associated_model_costs(
     has_priced = False
     for key, entry in raw_rows.items():
         g_key = entry["group_key"]
-        m_alpha, f_alpha, capped = group_alphas.get(g_key, (1.0, 1.0, False))
         raw_usd = entry["raw_cost_usd"]
-        if raw_usd is not None:
-            est_val = round(entry["matched_cost_usd"] * m_alpha + entry["fallback_usd"] * f_alpha, 6)
+        row_capped = False
+        if entry["is_priced"]:
+            matched_est = 0.0
+            for tg, tg_usd in entry["by_tg"].items():
+                ma = t_m_alpha.get(tg, 1.0)
+                matched_est += tg_usd * ma
+                if ma < 1.0:
+                    row_capped = True
+            fa = f_alpha_map.get(g_key, 1.0)
+            if entry["fallback_usd"] > 0.0 and fa < 1.0:
+                row_capped = True
+            est_val = round(matched_est + entry["fallback_usd"] * fa, 6)
             priced_total += est_val
             has_priced = True
             est_usd: float | None = est_val
@@ -164,7 +185,7 @@ def compute_associated_model_costs(
             "weighted_intervention_steps": entry["weighted_intervention_steps"],
             "raw_cost_usd": round(raw_usd, 6) if raw_usd is not None else None,
             "estimated_associated_model_cost_usd": est_usd,
-            "budget_capped": capped,
+            "budget_capped": row_capped,
             "unpriced": entry["unpriced"],
             "attribution_method": entry["attribution_method"],
             "matched_calls": entry["matched_calls"],

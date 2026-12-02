@@ -66,6 +66,7 @@ def _make_cursor(
         }
         cursor["folded_comp_use"] = {"2026-11-10": {"tool:read": 4, "mcp:docs": 2}}
         cursor["folded_ag_coverage"] = {"planner": 3, "with_usage": 2}
+        cursor["folded_ag_cache"] = {"2026-11-10": {"steps": 1}}
         cursor["folded_preamble"] = {"harness": "claude", "measured": 5400}
         cursor["last_total"] = [1000, 5000, 250, 0, 6250]
         cursor["pending_parts"] = {"claudemd": {"user": 1200}}
@@ -83,6 +84,7 @@ def test_retention_constants_and_rollback_keys() -> None:
         "folded_days",
         "folded_comp_use",
         "folded_ag_coverage",
+        "folded_ag_cache",
         "folded_preamble",
         "last_total",
         "pending_parts",
@@ -473,10 +475,18 @@ def test_sealing_mid_turn_codex_cursor_strips_pending_call_ids() -> None:
     state = token_usage.empty_usage_state()
     state["cursors"][old_cx] = _make_cursor(_NOW - 8 * 86400, offset=512, inode=9, model="gpt-5")
     state["cursors"][old_cx]["codex_pending_call_ids"] = ["call_stale_1"]
+    state["cursors"][old_cx]["last_msg_cost"] = {
+        "harness": "claude",
+        "msg_id": "m1",
+        "usd": 0.1,
+        "model": "claude-sonnet-4-6",
+        "cids": ["t1"],
+    }
     state["seen_ids"][old_cx] = ["m1"]
     summary = compact_usage_state(state, now_ts=_NOW)
     assert summary["compacted_cursors"] == 1
     assert "codex_pending_call_ids" not in state["cursors"][old_cx]
+    assert "last_msg_cost" not in state["cursors"][old_cx]
     assert state["cursors"][old_cx]["sealed"] is True
 
 
