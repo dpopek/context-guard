@@ -230,3 +230,14 @@ def test_shell_edit_bypasses_repo_ignored_segments_and_ln_targets(tmp_path: Path
 
     post_tool_use.handle_post_tool_use("claude", {"hook_event_name": "PostToolUse", "session_id": "sb", "tool_use_id": "sh-red", "tool_name": "Bash", "tool_input": {"command": "echo z > b.py"}, "tool_response": {"stdout": "", "stderr": ""}, "cwd": str(repo)}, state_dir=str(sd))
     assert telemetry.load_telemetry_stats(sd / "telemetry_stats.json")["events"]["shell_edit_bypasses"] == 1
+
+
+def test_shell_lexer_preserves_windows_backslashes_and_posix_escapes(monkeypatch: pytest.MonkeyPatch) -> None:
+    win_target = r"C:\Users\dev\AppData\Local\Temp\edit_target.py"
+    win_cwd = r"C:\Users\dev\AppData\Local\Temp"
+    assert (win_target, "inline_or_redir") in extract_shell_write_targets(f"cat <<'EOF' > {win_target}\nprint(1)\nEOF", cwd=win_cwd)
+    with monkeypatch.context() as mp:
+        mp.setattr(os, "name", "nt")
+        assert extract_shell_write_targets("echo x > sub\\edit_target.py") == (("sub\\edit_target.py", "inline_or_redir"),)
+        mp.setattr(os, "name", "posix")
+        assert extract_shell_write_targets("echo x > foo\\ bar.py") == (("foo bar.py", "inline_or_redir"),)

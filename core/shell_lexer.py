@@ -424,7 +424,8 @@ def _read_shell_word(text: str, i: int, stop: str = "") -> tuple[int, str]:
         elif ch in ("'", '"'):
             quote = ch
         else:
-            i += 1 if ch == "\\" and i + 1 < n else 0
+            win_sep = (os.name == "nt" or (len(buf) >= 2 and buf[0].isalpha() and buf[1] == ":")) and i + 1 < n and not text[i + 1].isspace() and text[i + 1] not in "\"'|&;<>()$`\\"
+            i += 1 if ch == "\\" and i + 1 < n and not win_sep else 0
             buf.append(text[i])
         i += 1
     return i, "".join(buf)
