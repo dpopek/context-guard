@@ -263,7 +263,7 @@ def main(argv: list[str] | None = None) -> int:
     tier = "small_live_pilot" if ns.pilot else ("release_evaluation" if ns.release else "offline_replay")
     if ns.plan and (ns.runs_file is not None or ns.save_gate):
         return _emit_error("invalid_arguments", "--plan cannot be combined with --runs-file or --save-gate", as_json)
-    if ns.save_gate and (ns.offline_replay or ns.runs_file is None):
+    if ns.save_gate and (tier == "offline_replay" or ns.runs_file is None):
         return _emit_error("invalid_arguments", "--save-gate requires --pilot or --release with --runs-file", as_json)
     if ns.plan:
         try:

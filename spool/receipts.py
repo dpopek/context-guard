@@ -52,6 +52,24 @@ def _home_norm() -> str:
     except (RuntimeError, OSError):
         return ""
 
+def parse_spool_config_map(raw: Any) -> tuple[str, int, str | None]:
+    """Validate `raw['spool']` mapping and return `(isolation, max_spool_entry_bytes, error_or_None)`."""
+    if not isinstance(raw, Mapping) or "spool" not in raw:
+        return "workspace", DEFAULT_MAX_SPOOL_ENTRY_BYTES, None
+    if not isinstance((sc := raw["spool"]), Mapping):
+        return "", DEFAULT_MAX_SPOOL_ENTRY_BYTES, "invalid_spool_config"
+    iso = sc.get("isolation", "workspace")
+    if not isinstance(iso, str) or iso not in VALID_SPOOL_ISOLATIONS:
+        return "", DEFAULT_MAX_SPOOL_ENTRY_BYTES, "invalid_spool_config"
+    max_bytes = DEFAULT_MAX_SPOOL_ENTRY_BYTES
+    if "max_spool_entry_bytes" in sc:
+        raw_max = sc["max_spool_entry_bytes"]
+        if isinstance(raw_max, bool) or not isinstance(raw_max, int) or raw_max < 1:
+            return "", DEFAULT_MAX_SPOOL_ENTRY_BYTES, "invalid_spool_config"
+        max_bytes = raw_max
+    return iso, max_bytes, None
+
+
 def read_spool_config(config_path: Path | None = None) -> tuple[str, int, str | None]:
     """Read `spool` config purely, returning `(isolation, max_spool_entry_bytes, error_or_None)`."""
     if config_path is not None:
@@ -70,20 +88,7 @@ def read_spool_config(config_path: Path | None = None) -> tuple[str, int, str | 
         raw = json.loads(eff.read_text(encoding="utf-8"))
     except (OSError, ValueError, TypeError):
         return "workspace", DEFAULT_MAX_SPOOL_ENTRY_BYTES, None
-    if not isinstance(raw, dict) or "spool" not in raw:
-        return "workspace", DEFAULT_MAX_SPOOL_ENTRY_BYTES, None
-    if not isinstance((sc := raw["spool"]), dict):
-        return "", DEFAULT_MAX_SPOOL_ENTRY_BYTES, "invalid_spool_config"
-    iso = sc.get("isolation", "workspace")
-    if not isinstance(iso, str) or iso not in VALID_SPOOL_ISOLATIONS:
-        return "", DEFAULT_MAX_SPOOL_ENTRY_BYTES, "invalid_spool_config"
-    max_bytes = DEFAULT_MAX_SPOOL_ENTRY_BYTES
-    if "max_spool_entry_bytes" in sc:
-        raw_max = sc["max_spool_entry_bytes"]
-        if isinstance(raw_max, bool) or not isinstance(raw_max, int) or raw_max < 1:
-            return "", DEFAULT_MAX_SPOOL_ENTRY_BYTES, "invalid_spool_config"
-        max_bytes = raw_max
-    return iso, max_bytes, None
+    return parse_spool_config_map(raw)
 
 
 def read_spool_isolation_config(config_path: Path | None = None) -> tuple[str, str | None]:
