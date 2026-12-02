@@ -10,16 +10,18 @@ from typing import Any, Callable, Iterator, Mapping, TypeVar
 
 from core.contracts import resolve_read_confirm_policy
 from core.platform_io import (
-    LOCK_EX, LOCK_UN, atomic_write_bytes, check_unsafe_link, flock, resolve_plugin_root, utc_now_iso_z, warn,
+    LOCK_EX, LOCK_UN, atomic_write_bytes, check_unsafe_link, flock, read_plugin_version,
+    resolve_plugin_root, utc_now_iso_z, warn,
 )
 from core.scrub import scrub_home_paths, scrub_value
 from policies.api import (
-    ADAPTER_CONTRACT_VERSION, CAPABILITY_CONTRACT_SCHEMA_VERSION, GOVERNOR_SCHEMA_VERSION,
-    HARD_INTEGRITY_FAILURE_REASONS, HARNESS_OUTPUT_CAPABILITIES,
+    ADAPTER_CONTRACT_VERSION, CAPABILITY_CONTRACT_SCHEMA_VERSION, EVIDENCE_SCHEMA_VERSION,
+    GOVERNOR_SCHEMA_VERSION, HARD_INTEGRITY_FAILURE_REASONS, HARNESS_OUTPUT_CAPABILITIES,
     VALID_CAPABILITY_EVIDENCE_LEVELS, CapabilityAttestationKey, CapabilityContractV1,
     CircuitBreakerStateV1, GovernorContractV1, OptimizerDecisionV1,
 )
 
+DEFAULT_EVIDENCE_GATE_FILENAME: str = "evidence_report.json"
 DEFAULT_GOVERNOR_STATE_FILENAME: str = "governor_state.json"
 GOVERNED_OPTIMIZERS: tuple[str, ...] = ("range_trim", "auto_outline", "cli_rewrites", "output_spool")
 GOVERNED_CAPABILITIES: tuple[str, ...] = (
@@ -51,12 +53,12 @@ _KNOWN_HOOK_EVENTS = frozenset({
 })
 
 __all__ = [
-    "DEFAULT_GOVERNOR_STATE_FILENAME", "GOVERNED_CAPABILITIES", "GOVERNED_OPTIMIZERS",
-    "OPTIMIZER_REQUIRED_CAPABILITIES", "apply_runtime_governor", "attest_capability",
-    "build_capability_attestation_key", "compute_hook_config_fingerprint",
+    "DEFAULT_EVIDENCE_GATE_FILENAME", "DEFAULT_GOVERNOR_STATE_FILENAME", "GOVERNED_CAPABILITIES",
+    "GOVERNED_OPTIMIZERS", "OPTIMIZER_REQUIRED_CAPABILITIES", "apply_runtime_governor",
+    "attest_capability", "build_capability_attestation_key", "compute_hook_config_fingerprint",
     "evaluate_capability_contract", "evaluate_governor", "is_optimizer_tripped",
     "is_provider_only_evidence", "record_governor_signal", "reset_circuit_breaker",
-    "resolve_governor_state_path",
+    "resolve_evidence_gate_path", "resolve_governor_state_path",
 ]
 
 
@@ -145,6 +147,13 @@ def resolve_governor_state_path(state_dir: str | Path | None = None) -> Path:
     if (env_state := str(os.environ.get("CONTEXT_GUARD_STATE_DIR") or "").strip()):
         return _normalize_state_dir(env_state) / DEFAULT_GOVERNOR_STATE_FILENAME
     return resolve_plugin_root() / "telemetry" / DEFAULT_GOVERNOR_STATE_FILENAME
+
+
+def resolve_evidence_gate_path(state_dir: str | Path | None = None) -> Path:
+    """Resolve persisted `evidence_report.json` under explicit `state_dir` or canonical governor state dir."""
+    if state_dir is not None and str(state_dir).strip():
+        return Path(str(state_dir).strip()).expanduser() / DEFAULT_EVIDENCE_GATE_FILENAME
+    return resolve_governor_state_path(state_dir).parent / DEFAULT_EVIDENCE_GATE_FILENAME
 
 
 def _path_absent(path: Path) -> bool:
@@ -581,6 +590,44 @@ def _decide_optimizer(
     return _dec("active", configured_mode, reason, False)
 
 
+def _load_verified_disk_evidence_gate(gate_path: Path, clean_harness: str) -> bool:
+    if clean_harness == "unknown" or check_unsafe_link(gate_path.parent) or check_unsafe_link(gate_path):
+        return False
+    try:
+        fh = _open_fd_stream(gate_path, os.O_RDONLY | _O_FLAGS, "rb")
+    except OSError:
+        return False
+    try:
+        with fh:
+            st = os.fstat(fh.fileno())
+            if not stat.S_ISREG(st.st_mode) or st.st_nlink > 1:
+                return False
+            parsed = json.loads(fh.read().decode("utf-8"))
+    except (OSError, UnicodeDecodeError, ValueError, TypeError):
+        return False
+    if not isinstance(parsed, Mapping):
+        return False
+    if "schema_version" in parsed and (isinstance(parsed["schema_version"], bool) or parsed["schema_version"] != EVIDENCE_SCHEMA_VERSION):
+        return False
+    if parsed.get("tier") not in ("small_live_pilot", "release_evaluation"):
+        return False
+    verdict = parsed.get("gate_verdict")
+    if not isinstance(verdict, Mapping) or verdict.get("ok") is not True:
+        return False
+    env = parsed.get("environment")
+    if not isinstance(env, Mapping) or not isinstance(env.get("harness_id"), str) or _norm_harness(env.get("harness_id")) != clean_harness:
+        return False
+    if "context_guard_version" in env and env.get("context_guard_version") is not None:
+        raw_ver = env.get("context_guard_version")
+        if not isinstance(raw_ver, str):
+            return False
+        if (rep_ver := raw_ver.strip()):
+            cur_ver = str(read_plugin_version() or "").strip()
+            if cur_ver and cur_ver != "unavailable" and rep_ver != cur_ver:
+                return False
+    return True
+
+
 def evaluate_governor(
     harness_id: str, *, runtime_cfg: Mapping[str, Any] | None = None, state_dir: str | Path | None = None,
     harness_build_id: str = "unavailable", adapter_version: str = ADAPTER_CONTRACT_VERSION,
@@ -604,8 +651,13 @@ def evaluate_governor(
         )
         for cap_id in GOVERNED_CAPABILITIES
     }
-    verdict = eff_report.get("gate_verdict") if isinstance(eff_report, Mapping) else None
-    ev_gate_passed = bool(isinstance(verdict, Mapping) and verdict.get("ok")) if isinstance(eff_report, Mapping) else (not eff_gate_req)
+    if isinstance(eff_report, Mapping):
+        verdict = eff_report.get("gate_verdict")
+        ev_gate_passed = bool(isinstance(verdict, Mapping) and verdict.get("ok"))
+    elif eff_gate_req:
+        ev_gate_passed = _load_verified_disk_evidence_gate(resolve_evidence_gate_path(state_dir), clean_harness)
+    else:
+        ev_gate_passed = True
     raw_opts_val = runtime_cfg.get("optimizers") if isinstance(runtime_cfg, Mapping) else None
     raw_opts: Mapping[str, Any] = raw_opts_val if isinstance(raw_opts_val, Mapping) else {}
     read_policy = resolve_read_confirm_policy(runtime_cfg.get("read_confirm_policy"), clean_harness) if isinstance(runtime_cfg, Mapping) else "strict"

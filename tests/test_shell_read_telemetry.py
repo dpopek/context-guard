@@ -191,7 +191,7 @@ def test_e2e_codex_bounded_shell_followups_and_non_codex_behavior(tmp_path: Path
         row = read_outcomes_ledger(sd)["by_key"]["codex|unknown|outline_pull"]
         assert row["recovery"]["targeted"] == 0 and row["recovery"]["full"] == 1 and row["regret"]["suspected"] == 1, bad_cmd
 
-    # Non-codex harness treats bounded shell sed as full bypass; sed -i invalidates cache without triggering bypass.
+    # sed -i invalidates cache without triggering bypass.
     cl_mut = tmp_path / "cl_sed_mut"
     ptu.evaluate_hook(
         {"session_id": "clm", "tool_name": "Bash", "tool_input": {"command": f"cg-outline {target}"}},
@@ -206,6 +206,7 @@ def test_e2e_codex_bounded_shell_followups_and_non_codex_behavior(tmp_path: Path
     assert read_outcomes_ledger(cl_mut)["by_key"]["claude|unknown|outline_pull"]["recovery"]["full"] == 0
     assert os.path.realpath(target) not in read_session_state(cl_mut).get("files", {})
 
+    # Non-codex harness also treats bounded shell sed as targeted followup.
     cl_sd = tmp_path / "cl_sed"
     ptu.evaluate_hook(
         {"session_id": "cls", "tool_name": "Bash", "tool_input": {"command": f"cg-outline {target}"}},
@@ -218,7 +219,7 @@ def test_e2e_codex_bounded_shell_followups_and_non_codex_behavior(tmp_path: Path
         cli_harness="claude",
     )
     cl_row = read_outcomes_ledger(cl_sd)["by_key"]["claude|unknown|outline_pull"]
-    assert cl_row["recovery"]["full"] == 1 and cl_row["regret"]["suspected"] == 1
+    assert cl_row["recovery"]["targeted"] == 1 and cl_row["recovery"]["full"] == 0 and cl_row["regret"]["suspected"] == 0
 
 
 def test_e2e_codex_mcp_auto_outline_bounded_sed_records_targeted_followup(tmp_path: Path) -> None:

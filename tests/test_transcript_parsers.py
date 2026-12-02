@@ -232,6 +232,7 @@ def test_antigravity_planner_response_with_usage() -> None:
         cache_read=34422,
         cache_write=0,
         day="",
+        step_idx=4,
     )
 
 
@@ -331,3 +332,17 @@ def test_parsers_handle_malformed_nested_types_and_model_fallbacks() -> None:
     assert ag_synth is not None and ag_synth.model == "fallback"
     cl_synth = parse_claude_record({"type": "assistant", "message": {"id": "m_s", "model": " <synthetic>", "usage": {"input_tokens": 5}}})
     assert cl_synth is not None and cl_synth.model == "unknown"
+
+
+def test_antigravity_record_extracts_step_tool_count() -> None:
+    record = {
+        "type": "PLANNER_RESPONSE",
+        "step_index": 10,
+        "tool_calls": [{"name": "read_file"}, {"name": "run_command"}, "ignored"],
+        "input_tokens": 500,
+        "output_tokens": 50,
+    }
+    ev = parse_antigravity_record(record, "gemini-4-carbon")
+    assert ev is not None
+    assert ev.step_idx == 10
+    assert ev.step_tool_count == 2

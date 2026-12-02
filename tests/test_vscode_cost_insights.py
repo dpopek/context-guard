@@ -124,8 +124,8 @@ def test_cost_insights_2026_tariffs_aliases_and_partial_coverage_verdict() -> No
     from services.usage_report import denial_overhead, savings_share, sunset_verdict
 
     probes = [
-        "gemini4neonhigh", "models/gemini4hydrogenxhigh", "GOOGLE/GEMINI4CARBONHIGH",
-        "gemini4argonhigh", "gemini-pro-orchestrator-high", "orchestrator-carbon",
+        "gemini4neon", "gemini4neonhigh", "models/gemini4hydrogenxhigh", "GOOGLE/GEMINI4CARBONHIGH",
+        "gemini4argonhigh", "gemini-pro-orchestrator-high", "orchestratorcarbonhigh", "orchestrator-carbon",
         "orchestratorargonhigh", "google/gemini-flash-worker-agy-v1",
         "anthropic/claude-opus-5-5-20261001", "openai/gpt-6.2-sol:latest",
         "codex-auto-review", "claudesonnet4.6thinking", "claudesonnet5.5", "unknown", "custom-model",

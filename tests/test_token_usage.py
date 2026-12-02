@@ -10,23 +10,12 @@ from typing import Any
 import pytest
 
 from services import token_usage, transcript_parsers
-from services.token_usage import (
-    ingest_transcripts,
-    prune_component_use,
-    prune_vanished,
-    refresh_usage,
-)
+from services.token_usage import ingest_transcripts, prune_component_use, prune_vanished, refresh_usage
 
 
 def claude_line(
-    mid: str = "msg_1",
-    inp: int = 10,
-    out: int = 5,
-    read: int = 100,
-    write: int = 20,
-    sidechain: bool = False,
-    ts: str = "2026-11-01T10:00:00.000Z",
-    model: str = "claude-opus-5-5",
+    mid: str = "msg_1", inp: int = 10, out: int = 5, read: int = 100, write: int = 20,
+    sidechain: bool = False, ts: str = "2026-11-01T10:00:00.000Z", model: str = "claude-opus-5-5",
 ) -> dict[str, Any]:
     return {
         "type": "assistant",
@@ -770,3 +759,39 @@ def test_migrate_usage_state_v2_to_v3_resets_only_antigravity(tmp_path: Path) ->
     cur_st["cursors"][str(ag_cur)] = {"inode": ag_cur.stat().st_ino, "offset": 0, "model": " Gemini 4 Carbon ", "preamble_done": False}
     token_usage.fold_jsonl_file(cur_st, "antigravity", ag_cur, 10000)
     assert cur_st["totals"]["antigravity|gemini4carbon"]["input"] == 50
+
+
+def test_fold_indexes_call_ids_and_antigravity_session_steps(tmp_path: Path) -> None:
+    roots = roots_in(tmp_path)
+    cl = roots["claude"] / "p" / "s.jsonl"
+    cl_rec = claude_line("m_cl", inp=1_000_000, out=0, read=0, write=0, model="claude-sonnet-4-6")
+    cl_rec["message"]["content"] = [{"type": "tool_use", "id": "t_1"}, {"type": "tool_use", "id": "t_2"}]
+    write_jsonl(cl, [cl_rec])
+    cx = roots["codex"] / "2026" / "11" / "19" / "rollout-1.jsonl"
+    cx_head = [{"type": "turn_context", "payload": {"model": "gpt-5"}}, {"type": "response_item", "payload": {"type": "function_call", "call_id": "cx_1"}}]
+    cx_tail = [{"type": "response_item", "payload": {"type": "custom_tool_call", "call_id": "cx_2"}}, codex_event(100, input_tokens=1_000_000)]
+    write_jsonl(cx, cx_head)
+    head_sz = cx.stat().st_size
+    append_jsonl(cx, cx_tail)
+    ag = roots["antigravity"] / "ag-sess-9" / ".system_generated" / "logs" / "transcript_full.jsonl"
+    write_jsonl(ag, [{"step_index": 5, "type": "PLANNER_RESPONSE", "model": "gemini-4-carbon", "created_at": "2026-11-19T10:00:00Z", "input_tokens": 1_000_000, "output_tokens": 0, "cache_read_tokens": 0}])
+    state = fresh_state()
+    token_usage.fold_jsonl_file(state, "codex", cx, budget=head_sz)
+    assert state["cursors"][str(cx)]["codex_pending_call_ids"] == ["cx_1"]
+    ingest_transcripts(state, roots)
+    assert "codex_pending_call_ids" not in state["cursors"][str(cx)]
+    assert state["recent_turn_costs"]["claude|t_1"]["k"] == 2
+    assert state["recent_turn_costs"]["codex|cx_1"]["k"] == 2 and "codex|cx_2" in state["recent_turn_costs"]
+    assert state["recent_turn_costs"]["antigravity|ag-sess-9:5"]["model"] == "gemini-4-carbon"
+    assert state["cursors"][str(cl)]["mtime"] > 0
+
+
+def test_claude_multichunk_msg_updates_call_ids_without_double_count(tmp_path: Path) -> None:
+    roots = roots_in(tmp_path)
+    p1, p2 = roots["claude"] / "p" / "s1.jsonl", roots["claude"] / "p" / "s2.jsonl"
+    mk = lambda *tids: {**(r := claude_line("m_s", inp=1_000_000, out=0, read=0, write=0, model="claude-sonnet-4-6")), "message": {**r["message"], "content": [{"type": "tool_use", "id": t} for t in tids]}}
+    write_jsonl(p1, [mk()]); state = fresh_state(); ingest_transcripts(state, roots)
+    append_jsonl(p1, [mk("tu_a"), mk("tu_b")]); write_jsonl(p2, [mk("tu_copy")]); ingest_transcripts(state, roots)
+    assert state["totals"]["claude|claude-sonnet-4-6"]["events"] == 1
+    assert state["recent_turn_costs"]["claude|tu_a"]["k"] == 2 and state["recent_turn_costs"]["claude|tu_b"]["k"] == 2
+    assert "claude|tu_copy" not in state["recent_turn_costs"]

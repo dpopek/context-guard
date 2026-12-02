@@ -6,7 +6,6 @@ from __future__ import annotations
 import argparse
 import json
 import math
-import os
 from pathlib import Path
 import sys
 from typing import Any, Callable, Mapping
@@ -15,7 +14,7 @@ _PACKAGE_ROOT = Path(__file__).resolve().parent.parent
 if str(_PACKAGE_ROOT) not in sys.path:
     sys.path.insert(0, str(_PACKAGE_ROOT))
 
-from core.platform_io import atomic_write_bytes, check_unsafe_link, resolve_plugin_root  # noqa: E402
+from core.platform_io import atomic_write_bytes, check_unsafe_link  # noqa: E402 -- sys.path configured above for standalone CLI execution
 from evidence.conformance import (  # noqa: E402
     build_capability_limitation_matrix,
     render_conformance_markdown,
@@ -24,10 +23,18 @@ from evidence.conformance import (  # noqa: E402
     run_platform_conformance_suite,
 )
 from evidence.ledger import (  # noqa: E402
-    DEFAULT_EVENT_LEDGER_FILENAME,
     derive_outcomes_from_ledger,
     ingest_context_receipts,
     run_cursor_cli_conformance,
+)
+from evidence.pilot_runner import (  # noqa: E402 -- sys.path configured above for standalone CLI execution
+    check_pilot_readiness,
+    load_runs_file_bundle,
+    render_ledger_markdown,
+    render_pilot_readiness_markdown,
+    render_plan_markdown,
+    resolve_ledger_paths,
+    save_verified_evidence_gate,
 )
 from evidence.runner import (  # noqa: E402
     evaluate_runs_file_bundle,
@@ -35,7 +42,6 @@ from evidence.runner import (  # noqa: E402
     run_explainability_hardening_gate,
     run_offline_evidence_replay,
 )
-from spool.receipts import receipts_path_for  # noqa: E402
 
 
 def _as_map(val: Any) -> Mapping[str, Any]:
@@ -56,55 +62,16 @@ def _render_bool_table(title: str, meta_lines: list[str], col: str, rows: Mappin
     return "\n".join(lines) + "\n"
 
 
-def _render_plan_markdown(plan: Mapping[str, Any]) -> str:
-    matrix, env, budget = _as_map(plan.get("matrix")), _as_map(plan.get("environment")), _as_map(plan.get("budget_contract"))
-    arms = ", ".join(f"`{a}`" for a in (plan.get("arms") or ())) or "_none_"
-    return "\n".join([
-        f"# Context-Guard Evaluation Plan (`{plan.get('tier', '')}`)",
-        "",
-        f"- Campaign ID: `{plan.get('campaign_id', '')}` | Gate role: `{plan.get('gate_role', '')}` | Statistical proof: `{bool(plan.get('statistical_proof'))}`",
-        f"- Harness: `{env.get('harness_id', '')}` (`{env.get('harness_build_id', 'unavailable')}`) | Model: `{env.get('model_id', '')}` | CG: `v{env.get('context_guard_version', 'unavailable')}`",
-        f"- Matrix: `{matrix.get('tasks', 0)}` tasks x `{matrix.get('arm_count', 0)}` arms ({arms}) x `{matrix.get('repeats', 0)}` repeats = `{plan.get('total_runs', 0)}` isolated runs",
-        f"- Budget per run: `max_turns={budget.get('max_turns')}`, `timeout_s={budget.get('timeout_s')}`, `max_cost_usd={budget.get('max_cost_usd')}`",
-        f"- Network executed: `{bool(plan.get('network_executed', False))}` | Subprocesses spawned: `{int(plan.get('subprocesses_spawned', 0) or 0)}`",
-    ]) + "\n"
-
-
-def _render_ledger_markdown(res: Mapping[str, Any]) -> str:
-    totals = _as_map(res.get("totals"))
-    lines = [
-        "# Context-Guard Durable Evidence Ledger Verification",
-        "",
-        (
-            f"- OK: `{bool(res.get('ok'))}` | Completeness: `{res.get('completeness', 'unavailable')}` | "
-            f"Events: `{int(res.get('event_count', 0) or 0)}` | Corrupt lines: `{int(res.get('corrupt_source_lines', 0) or 0)}`"
-        ),
-        (
-            f"- Totals: `created={totals.get('created', 'unavailable')}`, "
-            f"`delivery_verified={totals.get('delivery_verified', 'unavailable')}`, "
-            f"`recoveries={totals.get('recoveries', 'unavailable')}`, "
-            f"`reliability_failures={res.get('reliability_failures', 0)}`"
-        ),
-    ]
-    by_group = res.get("by_group")
-    if isinstance(by_group, Mapping) and by_group:
-        lines.extend(["", "| Group | Created | Verified | Recoveries | Reliability Failures |", "|---|---:|---:|---:|---:|"])
-        lines.extend(
-            f"| `{gkey}` | {int(row.get('created', 0) or 0)} | {int(row.get('delivery_verified', 0) or 0)} | {int(row.get('recoveries', 0) or 0)} | {int(row.get('reliability_failures', 0) or 0)} |"
-            for gkey, row in by_group.items()
-            if isinstance(row, Mapping)
-        )
-    return "\n".join(lines) + "\n"
-
-
 def render_evidence_markdown(report: Mapping[str, Any]) -> str:
-    """Format an Evidence Engine contract, plan, conformance, governor, hardening, or ledger report as Markdown."""
+    """Format an Evidence Engine contract, plan, readiness, conformance, governor, hardening, or ledger report as Markdown."""
     if "adapter_conformance" in report or "migration_and_rollback_conformance" in report:
         return render_conformance_markdown(report)
     if "deprecation_policy" in report and "harnesses" in report:
         return render_platform_matrix_markdown(report)
     if "run_specs" in report and "matrix" in report:
-        return _render_plan_markdown(report)
+        return render_plan_markdown(report)
+    if "cli_binary" in report and "evidence_gate" in report:
+        return render_pilot_readiness_markdown(report)
     if "admitted" in report and "checks" in report and report.get("harness_id") == "cursor":
         meta = [
             f"- Status: `{'PASS' if report.get('ok') else 'FAIL'}` | Admitted: `{bool(report.get('admitted'))}` | Comparisons blocked: `{bool(report.get('comparisons_blocked'))}`",
@@ -112,7 +79,7 @@ def render_evidence_markdown(report: Mapping[str, Any]) -> str:
         ]
         return _render_bool_table("Context-Guard Cursor CLI Conformance Gate", meta, "Check", _as_map(report.get("checks")))
     if "completeness" in report and "arm_summaries" not in report:
-        return _render_ledger_markdown(report)
+        return render_ledger_markdown(report)
     if "gates" in report and "checks_passed" in report:
         gates = _as_map(report.get("gates"))
         meta = [f"- Status: `{'PASS' if report.get('ok') else 'FAIL'}` | Gates passed: `{int(report.get('checks_passed', 0) or 0)}/{int(report.get('checks_total', len(gates)) or 0)}`"]
@@ -185,6 +152,8 @@ def render_evidence_markdown(report: Mapping[str, Any]) -> str:
     ])
     if isinstance((raw_viols := controls.get("violations")), (list, tuple)) and raw_viols:
         lines.append(f"- Control violations: `{', '.join(str(v) for v in raw_viols)}`")
+    if isinstance((save_info := report.get("evidence_gate_save")), Mapping):
+        lines.append(f"- Evidence gate saved: `{bool(save_info.get('saved'))}` (`{save_info.get('gate_path') or save_info.get('error', '')}`)")
     return "\n".join(lines) + "\n"
 
 
@@ -200,6 +169,8 @@ def _build_parser() -> argparse.ArgumentParser:
     mode.add_argument("--hardening-check", action="store_true", help="Run 8-gate explainability, off-hot-path OTel, benchmark, and hardening check.")
     mode.add_argument("--conformance", action="store_true", help="Run 10-gate platform, adapter, policy-pack, migration, and rollback conformance suite.")
     mode.add_argument("--platform-matrix", action="store_true", help="Emit verified 4-harness capability, limitation, schema, and effectiveness matrix.")
+    parser.add_argument("--readiness", action="store_true", help="Run offline non-mutating pilot readiness check for --harness.")
+    parser.add_argument("--save-gate", action="store_true", help="Atomically persist verified --runs-file report as evidence_report.json.")
     parser.add_argument("--plan", action="store_true", help="Emit isolated campaign plan without running external LLMs.")
     parser.add_argument("--runs-file", type=Path, default=None, help="JSON file of isolated campaign runs to evaluate.")
     parser.add_argument("--outcomes-baseline", type=Path, default=None, help="Optional Outcomes v4 JSON baseline for --ledger-verify.")
@@ -222,32 +193,6 @@ def _build_parser() -> argparse.ArgumentParser:
 def _emit_error(code: str, detail: str, as_json: bool) -> int:
     print(json.dumps({"ok": False, "error": code, "detail": detail}) if as_json else f"error: {detail}", file=(sys.stdout if as_json else sys.stderr))
     return 2
-
-
-def _load_runs_file(path: Path) -> tuple[list[Mapping[str, Any]], dict[str, Any], str | None]:
-    if check_unsafe_link(path.parent) or check_unsafe_link(path) or not path.is_file():
-        return [], {}, "runs file does not exist or is an unsafe link"
-    try:
-        parsed = json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, UnicodeDecodeError, ValueError) as exc:
-        return [], {}, f"failed to parse runs file JSON: {exc}"
-    if isinstance(parsed, list):
-        return ([], {}, "runs file list entries must be JSON objects") if any(not isinstance(item, Mapping) for item in parsed) else (parsed, {}, None)
-    if isinstance(parsed, Mapping) and isinstance(parsed.get("runs"), list):
-        raw_runs = parsed["runs"]
-        return ([], {}, "runs file 'runs' entries must be JSON objects") if any(not isinstance(item, Mapping) for item in raw_runs) else (raw_runs, dict(parsed), None)
-    return [], {}, "runs file must be a JSON array or an object with a 'runs' list"
-
-
-def _resolve_ledger_paths(ns: argparse.Namespace) -> tuple[Path, Path]:
-    receipts_p = Path(ns.receipts_path) if ns.receipts_path is not None else receipts_path_for()
-    if ns.ledger_path is not None:
-        return Path(ns.ledger_path), receipts_p
-    if ns.receipts_path is not None or str(os.environ.get("CONTEXT_GUARD_SPOOL_DIR") or "").strip():
-        return receipts_p.parent / DEFAULT_EVENT_LEDGER_FILENAME, receipts_p
-    if (env_state := str(os.environ.get("CONTEXT_GUARD_STATE_DIR") or "").strip()):
-        return Path(env_state) / DEFAULT_EVENT_LEDGER_FILENAME, receipts_p
-    return resolve_plugin_root() / "telemetry" / DEFAULT_EVENT_LEDGER_FILENAME, receipts_p
 
 
 def _emit_report(report: Mapping[str, Any], ns: argparse.Namespace, *, check_ok: bool = True) -> int:
@@ -292,27 +237,34 @@ def main(argv: list[str] | None = None) -> int:
     )
     for active, flag, runner_fn, check_ok in standalone:
         if active:
-            if ns.runs_file is not None or ns.plan:
-                return _emit_error("invalid_arguments", f"{flag} cannot be combined with --plan or --runs-file", as_json)
+            if ns.runs_file is not None or ns.plan or ns.readiness or ns.save_gate:
+                return _emit_error("invalid_arguments", f"{flag} cannot be combined with --plan, --runs-file, --readiness, or --save-gate", as_json)
             return _emit_report(runner_fn(), ns, check_ok=check_ok)
 
     if ns.ledger_verify:
-        if ns.runs_file is not None or ns.plan:
-            return _emit_error("invalid_arguments", "--ledger-verify cannot be combined with --plan or --runs-file", as_json)
+        if ns.runs_file is not None or ns.plan or ns.readiness or ns.save_gate:
+            return _emit_error("invalid_arguments", "--ledger-verify cannot be combined with --plan, --runs-file, --readiness, or --save-gate", as_json)
         if ns.outcomes_baseline is not None:
             ob_p = Path(ns.outcomes_baseline)
             if check_unsafe_link(ob_p.parent) or check_unsafe_link(ob_p) or not ob_p.is_file():
                 return _emit_error("invalid_outcomes_baseline", f"Missing or unsafe outcomes baseline: {ob_p}", as_json)
-        ledger_p, receipts_p = _resolve_ledger_paths(ns)
+        ledger_p, receipts_p = resolve_ledger_paths(ns.ledger_path, ns.receipts_path)
         ingest_res = ingest_context_receipts(ledger_p, receipts_p, outcomes_path=ns.outcomes_baseline) if (receipts_p.exists() or ns.outcomes_baseline is not None) else None
         derived = derive_outcomes_from_ledger(ledger_p)
         if ingest_res is not None:
             derived["ingest"] = ingest_res
         return _emit_report(derived, ns, check_ok=True)
 
+    if ns.readiness:
+        if ns.plan or ns.runs_file is not None or ns.save_gate or ns.offline_replay:
+            return _emit_error("invalid_arguments", "--readiness cannot be combined with --plan, --runs-file, --save-gate, or --offline-replay", as_json)
+        return _emit_report(check_pilot_readiness(ns.harness), ns, check_ok=True)
+
     tier = "small_live_pilot" if ns.pilot else ("release_evaluation" if ns.release else "offline_replay")
-    if ns.plan and ns.runs_file is not None:
-        return _emit_error("invalid_arguments", "--plan and --runs-file are mutually exclusive", as_json)
+    if ns.plan and (ns.runs_file is not None or ns.save_gate):
+        return _emit_error("invalid_arguments", "--plan cannot be combined with --runs-file or --save-gate", as_json)
+    if ns.save_gate and (ns.offline_replay or ns.runs_file is None):
+        return _emit_error("invalid_arguments", "--save-gate requires --pilot or --release with --runs-file", as_json)
     if ns.plan:
         try:
             plan = plan_isolated_campaign(tier, harness_id=ns.harness, model_id=ns.model, harness_build_id=ns.harness_build, task_count=ns.tasks, repeats=ns.repeats, max_budget_usd=ns.max_budget_usd)
@@ -320,19 +272,23 @@ def main(argv: list[str] | None = None) -> int:
             return _emit_error("invalid_arguments", str(exc), as_json)
         return _emit_report(plan, ns, check_ok=False)
     if ns.runs_file is not None:
-        runs, meta, load_err = _load_runs_file(Path(ns.runs_file))
+        runs, meta, load_err = load_runs_file_bundle(Path(ns.runs_file))
         if load_err is not None:
             return _emit_error("invalid_runs_file", load_err, as_json)
         bundle_meta = {
-            **meta,
-            "campaign_id": meta.get("campaign_id") or f"{tier}_{Path(ns.runs_file).stem}",
+            **meta, "campaign_id": meta.get("campaign_id") or f"{tier}_{Path(ns.runs_file).stem}",
             "harness_build_id": meta.get("harness_build_id") or ns.harness_build,
-            "model_id": meta.get("model_id") or ns.model,
-            "seed": int(ns.seed),
+            "model_id": meta.get("model_id") or ns.model, "seed": int(ns.seed),
         }
         report = evaluate_runs_file_bundle(runs, bundle_meta, tier, harness_override=ns.harness)
-        rc = _emit_report(report, ns, check_ok=False)
-        return rc if rc != 0 else (0 if report["gate_verdict"].get("ok") else 1)
+        out_report: dict[str, Any] = dict(report)
+        save_ok = True
+        if ns.save_gate:
+            save_res = save_verified_evidence_gate(report)
+            out_report["evidence_gate_save"] = save_res
+            save_ok = bool(save_res.get("ok"))
+        rc = _emit_report(out_report, ns, check_ok=False)
+        return rc if rc != 0 else (0 if (out_report["gate_verdict"].get("ok") and save_ok) else 1)
     if tier in ("small_live_pilot", "release_evaluation"):
         return _emit_error("missing_plan_or_runs_file", f"--{'pilot' if ns.pilot else 'release'} requires --plan or --runs-file <path>; live LLM processes are not spawned automatically.", as_json)
     offline_report = run_offline_evidence_replay(harness_id=ns.harness, model_id=ns.model, harness_build_id=ns.harness_build, seed=int(ns.seed))

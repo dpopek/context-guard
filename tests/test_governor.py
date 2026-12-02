@@ -15,34 +15,15 @@ from hooks import config as hooks_config, policy_engine, post_tool_use, pre_tool
 import policies
 from policies import api as policies_api, governor as policies_governor
 from policies.api import (
-    ADAPTER_CONTRACT_VERSION,
-    CAPABILITY_CONTRACT_SCHEMA_VERSION,
-    GOVERNOR_SCHEMA_VERSION,
-    HARD_INTEGRITY_FAILURE_REASONS,
-    NON_TRIPPING_SIGNALS,
-    VALID_BREAKER_STATES,
-    VALID_GOVERNOR_MODES,
-    CapabilityContractV1,
-    CircuitBreakerStateV1,
-    GovernorContractV1,
-    OptimizerDecisionV1,
+    ADAPTER_CONTRACT_VERSION, CAPABILITY_CONTRACT_SCHEMA_VERSION, GOVERNOR_SCHEMA_VERSION,
+    HARD_INTEGRITY_FAILURE_REASONS, NON_TRIPPING_SIGNALS, VALID_BREAKER_STATES, VALID_GOVERNOR_MODES,
+    CapabilityContractV1, CircuitBreakerStateV1, GovernorContractV1, OptimizerDecisionV1,
 )
 from policies.governor import (
-    DEFAULT_GOVERNOR_STATE_FILENAME,
-    GOVERNED_CAPABILITIES,
-    GOVERNED_OPTIMIZERS,
-    OPTIMIZER_REQUIRED_CAPABILITIES,
-    apply_runtime_governor,
-    attest_capability,
-    build_capability_attestation_key,
-    compute_hook_config_fingerprint,
-    evaluate_capability_contract,
-    evaluate_governor,
-    is_optimizer_tripped,
-    is_provider_only_evidence,
-    record_governor_signal,
-    reset_circuit_breaker,
-    resolve_governor_state_path,
+    DEFAULT_EVIDENCE_GATE_FILENAME, DEFAULT_GOVERNOR_STATE_FILENAME, GOVERNED_CAPABILITIES, GOVERNED_OPTIMIZERS,
+    OPTIMIZER_REQUIRED_CAPABILITIES, apply_runtime_governor, attest_capability, build_capability_attestation_key,
+    compute_hook_config_fingerprint, evaluate_capability_contract, evaluate_governor, is_optimizer_tripped,
+    is_provider_only_evidence, record_governor_signal, reset_circuit_breaker, resolve_governor_state_path,
 )
 
 
@@ -787,3 +768,20 @@ def test_unknown_dict_payloads_and_client_build_version_invalidation(tmp_path: P
     cl_upg = apply_runtime_governor(cl_cfg, "claude", state_dir=cl_dir, payload={"tool_name": "Bash", "claude_version": "2.2.0"})
     assert cl_upg["optimizers"]["output_spool"] == "shadow"
     assert evaluate_governor("claude", runtime_cfg=cl_cfg, state_dir=cl_dir, harness_build_id="2.2.0")["capabilities"]["output_replacement"]["invalidated_reason"] == "build_changed"
+
+
+def test_persisted_evidence_gate_validation_and_fail_closed(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    assert DEFAULT_EVIDENCE_GATE_FILENAME == "evidence_report.json"
+    ver = str(json.loads((Path(__file__).resolve().parent.parent / "plugin.json").read_text(encoding="utf-8"))["version"])
+    cfg, sdir = {"optimizers": {"output_spool": "active"}, "governor": {"evidence_gate_required": True}}, tmp_path / "persisted_ev"
+    sdir.mkdir()
+    gpath = sdir / DEFAULT_EVIDENCE_GATE_FILENAME
+    good_doc = {"schema_version": 1, "tier": "small_live_pilot", "environment": {"harness_id": "claude", "context_guard_version": ver}, "gate_verdict": {"ok": True}}
+    gpath.write_text(json.dumps(good_doc), encoding="utf-8")
+    assert evaluate_governor("claude", runtime_cfg=cfg, state_dir=sdir)["decisions"]["output_spool"]["selected_mode"] == "active"
+    monkeypatch.setenv("CONTEXT_GUARD_STATE_DIR", str(sdir))
+    assert evaluate_governor("claude", runtime_cfg=cfg)["evidence_gate_passed"] is True
+    for bad in ({**good_doc, "tier": "offline_replay"}, {**good_doc, "gate_verdict": {"ok": False}}, {**good_doc, "environment": {"harness_id": "cursor", "context_guard_version": ver}}, {**good_doc, "environment": {"harness_id": "claude", "context_guard_version": "0.0.0"}}, "{corrupt"):
+        gpath.write_text(bad if isinstance(bad, str) else json.dumps(bad), encoding="utf-8")
+        res = evaluate_governor("claude", runtime_cfg=cfg, state_dir=sdir)
+        assert res["evidence_gate_passed"] is False and res["decisions"]["output_spool"]["selected_mode"] == "shadow" and res["decisions"]["output_spool"]["reason"] == "evidence_gate_not_passed"

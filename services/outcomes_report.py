@@ -1,15 +1,16 @@
-"""Outcomes Schema v4 cost attribution (`1/k` step-weighted, budget-capped) and Markdown rendering."""
+"""Outcomes Schema v4 cost attribution (per-call_id join + step-weighted fallback) and Markdown rendering."""
 
 from __future__ import annotations
 
 import math
 from typing import Any, Mapping
 
+from services.call_correlation import attribute_outcomes_with_call_join
 from services.tariffs import TARIFF_EFFECTIVE_DATE, attribute_turn_cost, resolve_model_tariff
 
 COST_ATTRIBUTION_BASIS = (
-    "1/k step-weighted share of mean (harness, model) API list event cost; "
-    "non-causal approximation; per-call_id join deferred to a future release"
+    "Exact per-call_id / Antigravity step_index turn cost attribution (1/k across parallel tool calls) "
+    "when matched, with 1/k step-weighted budget-capped mean event cost fallback; non-causal approximation"
 )
 
 
@@ -25,20 +26,49 @@ def _pct_label(part: int, total: int) -> str:
     return f"{round(part * 100 / total)}%" if total > 0 else "n/a"
 
 
+def _row_attribution_method(
+    matched_calls: int, remaining_w: float, can_fallback: bool, unpriced: bool
+) -> str:
+    if matched_calls > 0:
+        return "mixed_call_id_and_step_weighted" if (remaining_w > 0.0 and can_fallback) else "call_id_joined"
+    if unpriced:
+        return "unpriced"
+    return "step_weighted_fallback" if (remaining_w > 0.0 and can_fallback) else "none"
+
+
+def _overall_attribution_method(per_key_out: Mapping[str, Mapping[str, Any]]) -> str:
+    if not per_key_out:
+        return "none"
+    methods = {str(row.get("attribution_method") or "none") for row in per_key_out.values()}
+    active = methods - {"none", "unpriced"}
+    if not active:
+        return "unpriced" if "unpriced" in methods else "none"
+    if active == {"call_id_joined"}:
+        return "call_id_joined"
+    if active == {"step_weighted_fallback"}:
+        return "step_weighted_fallback"
+    return "mixed_call_id_and_step_weighted"
+
+
 def compute_associated_model_costs(
     outcomes_state: Mapping[str, Any] | None,
     usage_state: Mapping[str, Any] | None,
 ) -> dict[str, Any]:
-    """Compute dimensionless step weights and budget-capped associated model cost USD per row."""
+    """Compute dimensionless step weights, call-joined USD, and budget-capped fallback cost per row."""
     by_key = outcomes_state.get("by_key") if isinstance(outcomes_state, Mapping) else {}
     if not isinstance(by_key, Mapping):
         by_key = {}
     totals = usage_state.get("totals") if isinstance(usage_state, Mapping) else {}
     attributed = attribute_turn_cost(totals if isinstance(totals, Mapping) else {})
+    call_joined = attribute_outcomes_with_call_join(outcomes_state, usage_state)
 
     raw_rows: dict[str, dict[str, Any]] = {}
-    group_raw_sums: dict[str, float] = {}
+    group_matched_sums: dict[str, float] = {}
+    group_fallback_sums: dict[str, float] = {}
+    active_groups: set[str] = set()
     total_weighted = 0.0
+    total_matched_calls = 0
+    total_matched_cost = 0.0
 
     for key, row in sorted(by_key.items()):
         if not isinstance(key, str) or not isinstance(row, Mapping):
@@ -48,31 +78,71 @@ def compute_associated_model_costs(
         group_key = f"{harness}|{model}"
         w_steps = round(_safe_nonneg_float(row.get("weighted_turns")), 6)
         total_weighted += w_steps
+
+        join_info = call_joined.get(key)
+        matched_calls = int(join_info["matched_calls"]) if join_info else 0
+        matched_cost = float(join_info["matched_cost_usd"]) if join_info else 0.0
+        matched_w = float(join_info["matched_weighted_steps"]) if join_info else 0.0
+        raw_rem = round(max(0.0, w_steps - matched_w), 6)
+        remaining_w = raw_rem if raw_rem > 1e-5 else 0.0
+
+        total_matched_calls += matched_calls
+        total_matched_cost += matched_cost
+
         g_info = attributed.get(group_key)
-        mean_ev = g_info.get("mean_event_cost_usd") if g_info else None
-        unpriced = resolve_model_tariff(model) is None
-        raw_usd = (w_steps * float(mean_ev)) if (mean_ev is not None and not unpriced) else None
-        if raw_usd is not None:
-            group_raw_sums[group_key] = group_raw_sums.get(group_key, 0.0) + raw_usd
+        raw_mean = g_info.get("mean_event_cost_usd") if g_info else None
+        mean_ev = float(raw_mean) if isinstance(raw_mean, (int, float)) and not isinstance(raw_mean, bool) else None
+        unpriced_model = resolve_model_tariff(model) is None
+        can_fallback = (mean_ev is not None) and (not unpriced_model)
+        fallback_usd = (remaining_w * mean_ev) if (remaining_w > 0.0 and mean_ev is not None and not unpriced_model) else 0.0
+        is_priced_row = (matched_calls > 0) or can_fallback
+        raw_usd: float | None = (matched_cost + fallback_usd) if is_priced_row else None
+
+        if is_priced_row:
+            active_groups.add(group_key)
+            group_matched_sums[group_key] = group_matched_sums.get(group_key, 0.0) + matched_cost
+            group_fallback_sums[group_key] = group_fallback_sums.get(group_key, 0.0) + fallback_usd
+
+        method = _row_attribution_method(matched_calls, remaining_w, can_fallback, unpriced_model)
         raw_rows[key] = {
             "group_key": group_key,
             "weighted_intervention_steps": w_steps,
+            "matched_calls": matched_calls,
+            "matched_cost_usd": matched_cost,
+            "fallback_usd": fallback_usd,
             "raw_cost_usd": raw_usd,
-            "unpriced": unpriced,
+            "unpriced": unpriced_model and matched_calls == 0,
+            "attribution_method": method,
         }
 
     groups: dict[str, dict[str, Any]] = {}
+    group_alphas: dict[str, tuple[float, float, bool]] = {}
     any_capped = False
-    for group_key, raw_sum in sorted(group_raw_sums.items()):
+    for group_key in sorted(active_groups):
+        matched_sum = group_matched_sums.get(group_key, 0.0)
+        fallback_sum = group_fallback_sums.get(group_key, 0.0)
+        raw_sum = matched_sum + fallback_sum
         measured = (attributed.get(group_key) or {}).get("measured_cost_usd")
-        alpha = min(1.0, float(measured) / raw_sum) if (measured is not None and raw_sum > 0.0) else 1.0
-        capped = alpha < 1.0
+        if measured is not None:
+            meas_f = float(measured)
+            if matched_sum > meas_f and matched_sum > 0.0:
+                m_alpha = meas_f / matched_sum
+                f_alpha = 0.0
+            else:
+                m_alpha = 1.0
+                rem_budget = max(0.0, meas_f - matched_sum)
+                f_alpha = min(1.0, rem_budget / fallback_sum) if fallback_sum > 0.0 else 1.0
+        else:
+            m_alpha, f_alpha = 1.0, 1.0
+        capped = (m_alpha < 1.0) or (f_alpha < 1.0)
         if capped:
             any_capped = True
+        eff_alpha = ((matched_sum * m_alpha + fallback_sum * f_alpha) / raw_sum) if raw_sum > 0.0 else 1.0
+        group_alphas[group_key] = (m_alpha, f_alpha, capped)
         groups[group_key] = {
             "measured_cost_usd": round(float(measured), 6) if measured is not None else None,
             "raw_sum_usd": round(raw_sum, 6),
-            "alpha": alpha,
+            "alpha": eff_alpha,
             "budget_capped": capped,
         }
 
@@ -81,26 +151,33 @@ def compute_associated_model_costs(
     has_priced = False
     for key, entry in raw_rows.items():
         g_key = entry["group_key"]
-        grp = groups.get(g_key)
-        alpha = grp["alpha"] if grp else 1.0
-        capped = bool(grp["budget_capped"]) if grp else False
+        m_alpha, f_alpha, capped = group_alphas.get(g_key, (1.0, 1.0, False))
         raw_usd = entry["raw_cost_usd"]
-        est_usd = round(raw_usd * alpha, 6) if raw_usd is not None else None
-        if est_usd is not None:
-            priced_total += est_usd
+        if raw_usd is not None:
+            est_val = round(entry["matched_cost_usd"] * m_alpha + entry["fallback_usd"] * f_alpha, 6)
+            priced_total += est_val
             has_priced = True
+            est_usd: float | None = est_val
+        else:
+            est_usd = None
         per_key_out[key] = {
             "weighted_intervention_steps": entry["weighted_intervention_steps"],
             "raw_cost_usd": round(raw_usd, 6) if raw_usd is not None else None,
             "estimated_associated_model_cost_usd": est_usd,
             "budget_capped": capped,
             "unpriced": entry["unpriced"],
+            "attribution_method": entry["attribution_method"],
+            "matched_calls": entry["matched_calls"],
+            "matched_cost_usd": round(entry["matched_cost_usd"], 8),
         }
 
     return {
         "tariff_effective_date": TARIFF_EFFECTIVE_DATE,
         "basis": COST_ATTRIBUTION_BASIS,
         "causal_ab": {"status": "not_run"},
+        "attribution_method": _overall_attribution_method(per_key_out),
+        "matched_calls": total_matched_calls,
+        "matched_cost_usd": round(total_matched_cost, 8),
         "weighted_intervention_steps": round(total_weighted, 6),
         "estimated_associated_model_cost_usd": round(priced_total, 6) if has_priced else None,
         "budget_capped": any_capped,
@@ -117,6 +194,21 @@ def _dim_int(row: Mapping[str, Any], dim: str, field: str) -> int:
         except (TypeError, ValueError):
             return 0
     return 0
+
+
+def _format_cost_cell(cost_row: Mapping[str, Any]) -> str:
+    est_usd = cost_row.get("estimated_associated_model_cost_usd")
+    if est_usd is not None:
+        tags: list[str] = []
+        method = cost_row.get("attribution_method")
+        if method == "call_id_joined":
+            tags.append("call_id")
+        elif method == "mixed_call_id_and_step_weighted":
+            tags.append("mixed")
+        if cost_row.get("budget_capped"):
+            tags.append("capped")
+        return f"${float(est_usd):.4f}" + (f" ({', '.join(tags)})" if tags else "")
+    return "n/a (unpriced)" if cost_row.get("unpriced") else "—"
 
 
 def render_outcomes_report(
@@ -154,20 +246,21 @@ def render_outcomes_report(
                 cols = ["—", "—", "—", "—"]
             cost_row = costs["by_key"].get(key) or {}
             w_steps = float(cost_row.get("weighted_intervention_steps") or 0.0)
-            est_usd = cost_row.get("estimated_associated_model_cost_usd")
-            if est_usd is not None:
-                cost_cell = f"${est_usd:.4f}" + (" (capped)" if cost_row.get("budget_capped") else "")
-            elif cost_row.get("unpriced"):
-                cost_cell = "n/a (unpriced)"
-            else:
-                cost_cell = "—"
-            lines.append("| " + " | ".join([harness, model, kind, f"{total:,}", *cols, f"{w_steps:.2f}", cost_cell]) + " |")
+            lines.append(
+                "| "
+                + " | ".join([harness, model, kind, f"{total:,}", *cols, f"{w_steps:.2f}", _format_cost_cell(cost_row)])
+                + " |"
+            )
         unattr = (ledger.get("unattributed_anon") or {}).get("total", 0) if isinstance(ledger, Mapping) else 0
         late = (ledger.get("late_unattributed") or {}).get("total", 0) if isinstance(ledger, Mapping) else 0
         if unattr or late:
             lines.append(f"\n_Unattributed interventions: {int(unattr):,} · Late post-archive: {int(late):,}_")
         lines.append(f"\n_Basis: {COST_ATTRIBUTION_BASIS}_")
-        lines.append(f"_Causal A/B: {costs['causal_ab']['status']} · Tariff date: {TARIFF_EFFECTIVE_DATE}_")
+        lines.append(
+            f"_Attribution: {costs['attribution_method']} ({costs['matched_calls']:,} matched calls, "
+            f"${costs['matched_cost_usd']:.4f}) · Causal A/B: {costs['causal_ab']['status']} · "
+            f"Tariff date: {TARIFF_EFFECTIVE_DATE}_"
+        )
     if isinstance(receipt_summary, Mapping):
         rc_tot = max(0, int(receipt_summary.get("receipt_count") or 0))
         rc_cr = max(0, int(receipt_summary.get("created_count") or 0))

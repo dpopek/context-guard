@@ -363,7 +363,7 @@ def evaluate_hook(payload: dict[str, Any], state_dir: str | None = None, cli_har
                         counts: dict[tuple[str, str], int] = {}
                         by_kind: dict[str, list[str]] = {}
                         for target, p_kind, kl in resolved:
-                            bounded = norm.harness == "codex" and is_bounded_shell_read(cmd_line, total_lines=(kl or count_file_lines_streaming(target)), max_lines=FOLLOWUP_TARGETED_MAX_LINES)
+                            bounded = is_bounded_shell_read(cmd_line, total_lines=(kl or count_file_lines_streaming(target)), max_lines=FOLLOWUP_TARGETED_MAX_LINES)
                             key = (p_kind, "targeted_followup" if bounded else "shell_bypass")
                             counts[key] = counts.get(key, 0) + 1
                             by_kind.setdefault(p_kind, []).append(target)

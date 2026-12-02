@@ -127,7 +127,7 @@ def _slice_norm_fingerprint(read_target: str, pending_content: str | None, es: i
 def _followup_outcome(entry: dict[str, Any], files_map: dict[str, Any], peers: tuple[str, ...], s: int, e: int, t_lines: int) -> tuple[str, str] | None:
     p_kind = entry.get("pending_followup_kind") or next((pe.get("pending_followup_kind") for o in peers if isinstance((pe := files_map.get(o)), dict) and pe.get("pending_followup_kind") is not None), None)
     if p_kind not in ("outline", "outline_pull"): return None
-    span = (e if e != -1 else t_lines) - s + 1
+    span = ((min(e, t_lines) if t_lines > 0 else e) if e != -1 else t_lines) - s + 1
     tgt = not (s == 1 and e == -1) and (e != -1 or t_lines > 0) and span <= FOLLOWUP_TARGETED_MAX_LINES
     return str(p_kind), ("targeted_followup" if tgt else "full_bypass")
 

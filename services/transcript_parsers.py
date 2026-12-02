@@ -52,6 +52,9 @@ class UsageEvent:
     cache_write: int
     day: str
     total_only: bool = False
+    call_ids: tuple[str, ...] = ()
+    step_idx: int = 0
+    step_tool_count: int = 0
 
 
 def nonneg_int(value: Any) -> int:
@@ -109,6 +112,19 @@ def _claude_counts(usage: dict[str, Any]) -> tuple[int, int, int, int]:
     )
 
 
+def _claude_tool_use_ids(content: Any) -> tuple[str, ...]:
+    if not isinstance(content, list):
+        return ()
+    seen: dict[str, None] = {}
+    for block in content:
+        if not isinstance(block, dict) or block.get("type") != "tool_use":
+            continue
+        raw_id = block.get("id")
+        if isinstance(raw_id, str) and (cid := raw_id.strip()):
+            seen[cid] = None
+    return tuple(seen)
+
+
 def parse_claude_record(record: dict[str, Any]) -> UsageEvent | None:
     """An `assistant` line with non-zero `message.usage`; placeholder models such as `<synthetic>` report as unknown."""
     if record.get("type") != "assistant":
@@ -132,6 +148,7 @@ def parse_claude_record(record: dict[str, Any]) -> UsageEvent | None:
         cache_read=read,
         cache_write=write,
         day=parse_utc_day(record.get("timestamp")),
+        call_ids=_claude_tool_use_ids(message.get("content")),
     )
 
 
@@ -227,6 +244,10 @@ def parse_antigravity_record(record: dict[str, Any], model: str) -> UsageEvent |
             if norm_m not in (UNKNOWN_MODEL, "auto"):
                 rec_model = norm_m
                 break
+    raw_step = record.get("step_index")
+    step_idx = raw_step if isinstance(raw_step, int) and not isinstance(raw_step, bool) and raw_step > 0 else 0
+    raw_tcs = record.get("tool_calls")
+    step_tool_count = sum(1 for item in raw_tcs if isinstance(item, dict)) if isinstance(raw_tcs, list) else 0
     return UsageEvent(
         harness="antigravity",
         model=rec_model,
@@ -237,6 +258,8 @@ def parse_antigravity_record(record: dict[str, Any], model: str) -> UsageEvent |
         cache_read=read,
         cache_write=0,
         day=day,
+        step_idx=step_idx,
+        step_tool_count=step_tool_count,
     )
 
 

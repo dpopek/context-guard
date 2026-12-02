@@ -5,6 +5,16 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and [Sem
 
 ## [Unreleased]
 
+### Added
+- **Call-joined attribution (`services/call_correlation.py`):** Join costs by `call_id`/`step_idx` with bounded `1/k` step fallback.
+- **Usage retention (`services/usage_retention.py`):** Seal old cursors and prune stale `seen_ids` while keeping `totals` and `by_day`.
+- **Pilot readiness & gate (`pilot_runner.py`, `cg_eval.py`):** Add `--readiness` and `--save-gate` for `evidence_report.json`.
+
+### Changed
+- **Persisted governor gate (`policies/governor.py`):** Check `evidence_report.json` with safe-link/version gates, failing closed.
+- **Usage & cost wiring (`token_usage.py`, `outcomes_report.py`):** Wire `recent_turn_costs`, `call_ids`, and retention compaction.
+- **Bounded follow-ups (`read_planner.py`, `pre_tool_use.py`):** Clamp `EndLine` and allow cross-harness bounded shell follow-ups.
+
 ## [5.4.0] - 2026-12-02
 
 ### Added

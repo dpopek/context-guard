@@ -765,3 +765,31 @@ def test_open_outcome_window_preserves_scalar_meta_across_normalisation(tmp_path
     assert "" not in meta
 
 
+def test_e2e_followup_clamps_end_line_to_file_lines_preserving_unbounded(tmp_path: Path) -> None:
+    small = tmp_path / "small.py"
+    unb = tmp_path / "unb.py"
+    body = "\n".join(f"x_{i} = {i}" for i in range(100)) + "\n"
+    small.write_text(body, encoding="utf-8")
+    unb.write_text(body, encoding="utf-8")
+    sd = tmp_path / "sd"
+    ptu.evaluate_hook({"session_id": "s-clamp", "tool_name": "Bash", "tool_input": {"command": f"cg-outline {small}"}}, state_dir=str(sd), cli_harness="claude")
+    ptu.evaluate_hook({"session_id": "s-clamp", "tool_name": "Read", "tool_input": {"file_path": str(small), "offset": 1, "limit": 500}}, state_dir=str(sd), cli_harness="claude")
+    ptu.evaluate_hook({"session_id": "s-clamp", "tool_name": "Bash", "tool_input": {"command": f"cg-outline {unb}"}}, state_dir=str(sd), cli_harness="claude")
+    ptu.evaluate_hook({"session_id": "s-clamp", "tool_name": "Read", "tool_input": {"file_path": str(unb)}}, state_dir=str(sd), cli_harness="claude")
+    row = read_outcomes_ledger(sd)["by_key"]["claude|unknown|outline_pull"]
+    assert (row["recovery"]["targeted"], row["recovery"]["full"]) == (1, 1)
+
+
+def test_e2e_bounded_shell_followup_across_claude_and_antigravity(tmp_path: Path) -> None:
+    target = tmp_path / "mod.py"
+    target.write_text("\n".join(f"v_{i} = {i}" for i in range(300)) + "\n", encoding="utf-8")
+    cl_sd, ag_sd = tmp_path / "cl_sd", tmp_path / "ag_sd"
+    ptu.evaluate_hook({"session_id": "cl-b", "tool_name": "Bash", "tool_input": {"command": f"cg-outline {target}"}}, state_dir=str(cl_sd), cli_harness="claude")
+    ptu.evaluate_hook({"session_id": "cl-b", "tool_name": "Bash", "tool_input": {"command": f"sed -n '1,30p' {target}"}}, state_dir=str(cl_sd), cli_harness="claude")
+    cl_row = read_outcomes_ledger(cl_sd)["by_key"]["claude|unknown|outline_pull"]
+    assert (cl_row["recovery"]["targeted"], cl_row["recovery"]["full"]) == (1, 0)
+    ptu.evaluate_hook({"conversationId": "ag-b", "stepIdx": 1, "toolCall": {"name": "run_command", "args": {"CommandLine": f"cg-outline {target}"}}}, state_dir=str(ag_sd))
+    ptu.evaluate_hook({"conversationId": "ag-b", "stepIdx": 2, "toolCall": {"name": "run_command", "args": {"CommandLine": f"head -n 40 {target}"}}}, state_dir=str(ag_sd))
+    ag_row = read_outcomes_ledger(ag_sd)["by_key"]["antigravity|unknown|outline_pull"]
+    assert (ag_row["recovery"]["targeted"], ag_row["recovery"]["full"]) == (1, 0)
+

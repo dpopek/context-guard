@@ -631,7 +631,11 @@ def test_usage_summary_accepts_outcomes_v4_and_attaches_tariff_costs() -> None:
 def test_tariffs_2026_models_and_legacy_entries_intact() -> None:
     from services.tariffs import MODEL_TARIFFS_PER_M, resolve_model_tariff, resolve_model_tariff_info
 
-    for model in ("claude-opus-4-6", "claude-sonnet-4-6", "claude-haiku-4-5", "gpt-5.4", "gpt-4o", "o3", "gemini-3.1-pro"):
+    legacy_models = (
+        "claude-opus-4-6", "claude-sonnet-4-6", "claude-haiku-4-5", "claude-3-5-haiku",
+        "gpt-5.4", "gpt-4o", "o4-mini", "o3", "gemini-3.1-pro", "gemini-2.5-flash",
+    )
+    for model in legacy_models:
         assert model in MODEL_TARIFFS_PER_M
         assert resolve_model_tariff_info(model) == {"rates": MODEL_TARIFFS_PER_M[model], "canonical_model": model, "precision": "list_price"}
 
@@ -659,6 +663,7 @@ def test_tariffs_2026_models_and_legacy_entries_intact() -> None:
         "gemini-3.5-flash": (1.50, 1.50, 0.15, 9.0),
     }
     for model, rates in expected_2026.items():
+        assert MODEL_TARIFFS_PER_M[model] == rates
         assert resolve_model_tariff(model) == rates
         assert resolve_model_tariff_info(model) == {"rates": rates, "canonical_model": model, "precision": "list_price"}
 
@@ -670,13 +675,21 @@ def test_tariffs_alias_resolution_precision_and_unpriced() -> None:
     from services.tariffs import attribute_turn_cost, compute_turn_tariff_cost_usd, resolve_model_tariff, resolve_model_tariff_info
 
     alias_cases = [
+        ("gemini4neon", "gemini-4-neon", "list_price", (3.0, 3.0, 0.15, 15.0)),
         ("gemini4neonhigh", "gemini-4-neon", "list_price", (3.0, 3.0, 0.15, 15.0)),
         ("models/gemini4hydrogenxhigh", "gemini-4-hydrogen", "list_price", (1.50, 1.50, 0.075, 7.50)),
         ("GOOGLE/GEMINI4CARBONHIGH", "gemini-4-carbon", "list_price", (2.0, 2.0, 0.10, 10.0)),
         ("gemini4argonhigh", "gemini-4-argon", "list_price", (2.0, 2.0, 0.10, 10.0)),
+        ("gemini-4-argon-high", "gemini-4-argon", "list_price", (2.0, 2.0, 0.10, 10.0)),
+        ("gemini-pro-orchestrator", "gemini-4-carbon", "tier_alias", (2.0, 2.0, 0.10, 10.0)),
         ("gemini-pro-orchestrator-high", "gemini-4-carbon", "tier_alias", (2.0, 2.0, 0.10, 10.0)),
+        ("geminiproorchestrator", "gemini-4-carbon", "tier_alias", (2.0, 2.0, 0.10, 10.0)),
+        ("orchestratorcarbon", "gemini-4-carbon", "tier_alias", (2.0, 2.0, 0.10, 10.0)),
+        ("orchestratorcarbonhigh", "gemini-4-carbon", "tier_alias", (2.0, 2.0, 0.10, 10.0)),
         ("orchestrator-carbon", "gemini-4-carbon", "tier_alias", (2.0, 2.0, 0.10, 10.0)),
+        ("orchestratorargon", "gemini-4-carbon", "tier_alias", (2.0, 2.0, 0.10, 10.0)),
         ("orchestratorargonhigh", "gemini-4-carbon", "tier_alias", (2.0, 2.0, 0.10, 10.0)),
+        ("gemini-flash-worker-agy", "gemini-3.5-flash", "tier_alias", (1.50, 1.50, 0.15, 9.0)),
         ("google/gemini-flash-worker-agy-v1", "gemini-3.5-flash", "tier_alias", (1.50, 1.50, 0.15, 9.0)),
         ("codex-auto-review", "gpt-6.1-sol", "tier_alias", (2.0, 2.0, 0.10, 10.0)),
         ("claudesonnet4.6thinking", "claude-sonnet-4-6", "list_price", (3.0, 3.75, 0.30, 15.0)),
@@ -690,11 +703,14 @@ def test_tariffs_alias_resolution_precision_and_unpriced() -> None:
         assert resolve_model_tariff(unpriced) is None
         assert resolve_model_tariff_info(unpriced) == {"rates": None, "canonical_model": None, "precision": "unpriced"}
 
+    assert compute_turn_tariff_cost_usd("google/gemini4argonhigh", input_tokens=1_000_000, cache_read_tokens=1_000_000, output_tokens=500_000) == pytest.approx(7.10)
     assert compute_turn_tariff_cost_usd("codex-auto-review", input_tokens=1_000_000) == pytest.approx(2.0)
     attributed = attribute_turn_cost({
+        "antigravity|gemini-flash-worker-agy": {"events": 2, "input": 1_000_000, "cache_write": 0, "cache_read": 0, "output": 0, "total_only": 0},
         "codex|codex-auto-review": {"events": 1, "input": 100_000, "total_only": 0},
         "codex|custom-unpriced": {"events": 1, "input": 100_000, "total_only": 0},
     })
+    assert attributed["antigravity|gemini-flash-worker-agy"]["measured_cost_usd"] == pytest.approx(1.50)
     assert attributed["codex|codex-auto-review"]["measured_cost_usd"] == pytest.approx(0.20)
     assert attributed["codex|custom-unpriced"]["measured_cost_usd"] is None
 

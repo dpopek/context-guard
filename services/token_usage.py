@@ -10,46 +10,21 @@ from pathlib import Path
 from typing import Any
 
 from core.platform_io import (
-    LOCK_EX,
-    LOCK_UN,
-    flock,
-    now_iso,
-    read_json_object_or_quarantine,
-    resolve_plugin_root,
-    warn,
-    write_json_atomic,
+    LOCK_EX, LOCK_UN, flock, now_iso, read_json_object_or_quarantine, resolve_plugin_root, warn, write_json_atomic,
 )
 from hooks.json_outliners import ANTIGRAVITY_FULL_TRANSCRIPT_GLOB
-from hooks.model_identity import (
-    UNKNOWN_MODEL,
-    detect_codex_model,
-    normalize_model_label,
-    pinned_model,
-)
+from hooks.model_identity import UNKNOWN_MODEL, detect_codex_model, normalize_model_label, pinned_model
 from services import antigravity_cache
+from services.call_correlation import TurnCostAccumulator, extract_codex_pending_call_id, normalise_recent_turn_costs
 from services.preamble_attribution import (
-    CODEX_CLI_HARNESS,
-    MalformedAttachment,
-    accumulate_codex_preamble,
-    attribute_record,
-    cap_parts_to_measured,
-    codex_session_traits,
-    finalize_codex_preamble,
-    merge_parts,
-    usage_keys,
+    CODEX_CLI_HARNESS, MalformedAttachment, accumulate_codex_preamble, attribute_record, cap_parts_to_measured,
+    codex_session_traits, finalize_codex_preamble, merge_parts, usage_keys,
 )
 from services.transcript_parsers import (
-    UsageEvent,
-    antigravity_model_from_record,
-    codex_model_from_record,
-    codex_total_counts,
-    estimate_cursor_tokens,
-    nonneg_int,
-    parse_antigravity_record,
-    parse_claude_record,
-    parse_codex_record,
-    parse_utc_day,
+    UsageEvent, antigravity_model_from_record, codex_model_from_record, codex_total_counts, estimate_cursor_tokens,
+    nonneg_int, parse_antigravity_record, parse_claude_record, parse_codex_record, parse_utc_day,
 )
+from services.usage_retention import compact_usage_state, normalise_last_compaction
 
 _ROOT = resolve_plugin_root()
 DEFAULT_USAGE_PATH = _ROOT / "telemetry" / "token_usage.json"
@@ -99,6 +74,8 @@ def empty_usage_state() -> dict[str, Any]:
         "antigravity_coverage": {"planner": 0, "with_usage": 0},
         "antigravity_last_model": UNKNOWN_MODEL,
         "antigravity_cache": {},
+        "recent_turn_costs": {},
+        "last_compaction": None,
         "skipped_lines": 0,
         "saved_tokens_at_start": 0,
         "started_at": None,
@@ -159,6 +136,8 @@ def _normalise_usage_raw(raw: dict[str, Any]) -> dict[str, Any]:
     state["antigravity_cache"] = antigravity_cache.normalise(state["antigravity_cache"])
     state["preamble_parts"] = [row for row in state["preamble_parts"] if isinstance(row, dict)]
     state["codex_preamble_parts"] = [row for row in state["codex_preamble_parts"] if isinstance(row, dict)]
+    state["recent_turn_costs"] = normalise_recent_turn_costs(raw.get("recent_turn_costs"))
+    state["last_compaction"] = normalise_last_compaction(raw.get("last_compaction"))
     return state
 
 
@@ -293,6 +272,14 @@ def _event_from(
             codex_pending = accumulate_codex_preamble(cursor.get("codex_pending_parts"), record)
             if codex_pending is not None:
                 cursor["codex_pending_parts"] = codex_pending
+        if (cid := extract_codex_pending_call_id(record)):
+            raw_cids = cursor.get("codex_pending_call_ids")
+            cids = raw_cids if isinstance(raw_cids, list) else []
+            if cid not in cids:
+                cids.append(cid)
+                del cids[:-64]
+            cursor["codex_pending_call_ids"] = cids
+            return None
         model = codex_model_from_record(record)
         if model:
             cursor["model"] = model
@@ -305,8 +292,13 @@ def _event_from(
         cur_model = cursor.get("model")
         norm_cur = normalize_model_label(cur_model) if isinstance(cur_model, str) and cur_model else ""
         ev = parse_codex_record(record, (norm_cur if norm_cur != UNKNOWN_MODEL else "") or default_model)
-        if ev is not None and cursor.get("is_sidechain"):
-            return replace(ev, is_sidechain=True)
+        if ev is not None:
+            popped = cursor.pop("codex_pending_call_ids", None)
+            clean = tuple(c for c in popped if isinstance(c, str) and c) if isinstance(popped, list) else ()
+            if clean or cursor.get("is_sidechain"):
+                return replace(
+                    ev, call_ids=clean or ev.call_ids, is_sidechain=bool(cursor.get("is_sidechain")) or ev.is_sidechain
+                )
         return ev
     if harness == "antigravity":
         rec_type = record.get("type")
@@ -459,6 +451,7 @@ def fold_jsonl_file(
         cursor = {"inode": stat.st_ino, "offset": 0, "model": None, "preamble_done": False}
         state["cursors"][key] = cursor
     offset = nonneg_int(cursor.get("offset"))
+    cursor["mtime"] = float(stat.st_mtime)
     if stat.st_size <= offset or budget <= 0:
         state["cursors"][key] = cursor
         return 0
@@ -481,7 +474,13 @@ def fold_jsonl_file(
         default_model = UNKNOWN_MODEL
     fallback_day = _mtime_day(stat.st_mtime)
     main_thread = "subagents" not in path.parts
+    ag_log = (
+        harness == "antigravity" and len(path.parts) >= 4
+        and path.parent.name == "logs" and path.parents[1].name == ".system_generated"
+    )
+    session_id = path.parents[2].name if ag_log else ""
     seen = set(_id_list(state["seen_ids"].get(key)))
+    turn_costs = TurnCostAccumulator()
     for raw in body.splitlines():
         if not raw.strip():
             continue
@@ -502,7 +501,10 @@ def fold_jsonl_file(
         first_main = main_thread and not event.is_sidechain and not cursor.get("preamble_done")
         if event.message_id:
             if known[event.message_id] > 0:
-                if first_main and event.message_id not in seen:
+                if event.message_id in seen:
+                    eff = replace(event, model=fixed_model) if fixed_model else event
+                    turn_costs.record(state, eff, session_id=session_id)
+                elif first_main:
                     cursor["preamble_done"] = True
                     cursor.pop("pending_parts", None)
                     cursor.pop("codex_pending_parts", None)
@@ -516,6 +518,7 @@ def fold_jsonl_file(
         add_event(state, event, cursor)
         if harness == "antigravity":
             antigravity_cache.fold_step(state, cursor, event, record)
+        turn_costs.record(state, event, session_id=session_id)
         if first_main:
             measured = add_preamble(state, harness, event)
             cursor["preamble_done"] = True
@@ -530,6 +533,7 @@ def fold_jsonl_file(
                 capped = add_codex_preamble_parts(state, measured, cohort, codex_parts)
                 pre_meta["codex_parts"] = {"measured": measured, "cohort": cohort, "components": capped}
             cursor["folded_preamble"] = pre_meta
+    cursor.pop("sealed", None)
     cursor["offset"] = offset + len(body)
     state["cursors"][key] = cursor
     if seen:
@@ -687,6 +691,7 @@ def _refresh_usage_unlocked(
         state["saved_tokens_at_start"] = max(0, int(saved_tokens_now))
     ingest_transcripts(state, eff_roots, max_bytes)
     prune_vanished(state)
+    compact_usage_state(state)
     state["updated_at"] = now_iso()
     today = date.fromisoformat(state["updated_at"][:10])
     if state["component_use_since"] is None:
@@ -762,6 +767,7 @@ def read_usage_snapshot(
     migrate_usage_state(state, eff_roots)
     ingest_transcripts(state, eff_roots, max_bytes)
     prune_vanished(state)
+    compact_usage_state(state)
     state["updated_at"] = now_iso()
     today = date.fromisoformat(state["updated_at"][:10])
     if state["component_use_since"] is None and (
