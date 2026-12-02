@@ -353,3 +353,44 @@ def test_can_rewrite_shell_command_guards_non_string_permission_mode_and_outcome
     ledger = tmp_path / "outcomes.json"
     outcomes.record_direct_outcome("claude", "m", "outline_pull", "applied", ledger, count=0)
     assert not ledger.exists()
+
+
+def test_resolve_path_with_roots_and_shell_write_targets(tmp_path: Path) -> None:
+    from core.platform_io import resolve_path_with_roots
+    from core.shell_lexer import extract_shell_write_targets
+
+    ws_a, ws_b = tmp_path / "ws_a", tmp_path / "ws_b"
+    (ws_a / "sub").mkdir(parents=True)
+    ws_b.mkdir(parents=True)
+    (ws_b / "only_b.py").write_text("x = 1\n", encoding="utf-8")
+    assert resolve_path_with_roots("only_b.py", str(ws_a), (str(ws_b),)) == os.path.realpath(ws_b / "only_b.py")
+    assert resolve_path_with_roots("new_file.py", "/", (str(ws_a), str(ws_b))) == os.path.join(os.path.realpath(ws_a), "new_file.py")
+    broken = ws_a / "broken_link.py"
+    broken.symlink_to(ws_a / "missing_target.py")
+    assert resolve_path_with_roots("broken_link.py", str(ws_a)) == os.path.realpath(str(broken))
+
+    def p(rel: str) -> str:
+        return resolve_path_with_roots(rel, str(ws_a))
+    assert extract_shell_write_targets("echo hi > a.txt 2>/dev/null 3>> b.txt &>> c.txt", cwd=str(ws_a)) == (
+        (p("a.txt"), "inline_or_redir"), (p("b.txt"), "inline_or_redir"), (p("c.txt"), "inline_or_redir"),
+    )
+    assert extract_shell_write_targets("echo x | tee d.txt; sed -i 's/a/b/' e.txt; sed -n '1w f.txt' src.txt", cwd=str(ws_a)) == (
+        (p("d.txt"), "inline_or_redir"), (p("e.txt"), "inline_or_redir"), (p("f.txt"), "inline_or_redir"),
+    )
+    assert extract_shell_write_targets("perl -pi -e 's/a/b/' p.txt; ruby -i -e '1' r.txt; gawk -i inplace '{print}' g.txt", cwd=str(ws_a)) == (
+        (p("p.txt"), "inline_or_redir"), (p("r.txt"), "inline_or_redir"), (p("g.txt"), "inline_or_redir"),
+    )
+    assert extract_shell_write_targets('awk \'BEGIN{print 1 > "aw.txt"}\'', cwd=str(ws_a)) == ((p("aw.txt"), "inline_or_redir"),)
+    py_heredoc = "cat <<'EOF' | python3 -u -\nwith open(\n 'hd.py',\n 'w'\n) as f: f.write('x')\nfrom pathlib import Path\nPath('wb.bin').write_bytes(b'1')\nEOF"
+    assert dict(extract_shell_write_targets(py_heredoc, cwd=str(ws_a))) == {p("hd.py"): "inline_or_redir", p("wb.bin"): "inline_or_redir"}
+    assert dict(extract_shell_write_targets('node -e "fs.writeFileSync(\'nd.js\', \'x\')"; php -r "$f=fopen(\'ph.php\',\'r\');fwrite($f,\'x\');file_put_contents(\'ph2.php\',\'y\')"', cwd=str(ws_a))) == {
+        p("nd.js"): "inline_or_redir", p("ph.php"): "inline_or_redir", p("ph2.php"): "inline_or_redir",
+    }
+    cli_res = dict(extract_shell_write_targets("cp src.py sub && mv a.py b.py && dd if=/dev/zero of=d.bin && rm old.py && touch t.py && truncate -s 0 tr.py && (cd sub && touch in_sub.py)", cwd=str(ws_a)))
+    assert cli_res[p("sub/src.py")] == "cli_mutation" and cli_res[p("b.py")] == "cli_mutation"
+    assert cli_res[p("d.bin")] == "cli_mutation" and cli_res[p("sub/in_sub.py")] == "cli_mutation"
+    patch_file = ws_a / "chg.diff"
+    patch_file.write_text("--- a/patched.py\n+++ b/patched.py\n@@ -1 +1 @@\n-a\n+b\n", encoding="utf-8")
+    assert (p("patched.py"), "cli_mutation") in extract_shell_write_targets("git apply chg.diff && git restore -- rst.py", cwd=str(ws_a))
+    for ro in ("echo ok > /dev/null 2>&1", "git status", "git diff", "git log -n 5", "sed -n '1,10p' only_b.py", "python3 scripts/foo.py"):
+        assert extract_shell_write_targets(ro, cwd=str(ws_a)) == ()

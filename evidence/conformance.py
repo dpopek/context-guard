@@ -162,12 +162,12 @@ _HARNESS_SPECS: dict[str, dict[str, Any]] = {
     ),
     "cursor": _hspec(
         "Cursor", ["~/.cursor/hooks.json", "~/.cursor/mcp.json", "vscode-extension"], ["preToolUse", "postToolUse", "preCompact"],
-        "strict (tier-2 content-verified reads)", "shadow_or_mcp_cli_only_no_post_tool_replacement",
+        "strict (tier-2 content-verified reads)", "native_mcp_post_tool_replacement_no_shell_replacement",
         "auto_approved_permission_modes_only (bypassPermissions, dontAsk, auto)", "excluded_missing_telemetry", "transcript_derived",
         ["Native failClosed=true preToolUse hook enforces deterministic policy blocks.",
          "Tier-2 content-verified reads confirm delivered line slices in postToolUse.",
          "Missing Cursor CLI prompt-cache breakdown is reported honestly as excluded_missing_telemetry (never synthetic 0)."],
-        ["postToolUse cannot replace tool output payloads in-band (can_replace_tool_output=false; spool recovery relies on MCP/CLI).",
+        ["postToolUse replaces MCP tool payloads in-band (can_replace_mcp_output=true) while shell/non-MCP tool outputs rely on MCP/CLI spool recovery (can_replace_tool_output=false, can_replace_shell_output=false).",
          "Cursor CLI transcripts omit granular cache read/write token counters (cache_attribution_status=excluded_missing_telemetry)."],
     ),
     "codex": _hspec(
@@ -195,6 +195,7 @@ def build_capability_limitation_matrix(
             "harness_id": hid, "display_name": str((spec := _HARNESS_SPECS[hid])["display_name"]),
             "config_surfaces": list(spec["config_surfaces"]), "lifecycle_hooks": list(spec["lifecycle_hooks"]),
             "can_replace_tool_output": bool((caps := HARNESS_OUTPUT_CAPABILITIES[hid]).can_replace_tool_output),
+            "can_replace_mcp_output": bool(caps.can_replace_mcp_output), "can_replace_shell_output": bool(caps.can_replace_shell_output),
             "has_native_fail_closed_hook": bool(caps.has_native_fail_closed_hook),
             "supports_apply_patch_block": bool(caps.supports_apply_patch_block),
             "supports_content_verified_reads": bool(caps.supports_content_verified_reads),
@@ -664,6 +665,7 @@ def _run_suite_in_dir(root: Path) -> ConformanceContractV1:
     adapters, packs, mig = run_adapter_conformance_suite(), run_baseline_policy_pack_conformance(work_dir=root / "packs"), run_migration_and_rollback_conformance(work_dir=root / "migrations")
     matrix_ok = set(harnesses) == set(SUPPORTED_HARNESS_IDS) and harnesses["cursor"]["cache_telemetry"] == "excluded_missing_telemetry" and all(
         (r := harnesses[h])["can_replace_tool_output"] == (c := HARNESS_OUTPUT_CAPABILITIES[h]).can_replace_tool_output
+        and r["can_replace_mcp_output"] == c.can_replace_mcp_output and r["can_replace_shell_output"] == c.can_replace_shell_output
         and r["has_native_fail_closed_hook"] == c.has_native_fail_closed_hook and r["supports_apply_patch_block"] == c.supports_apply_patch_block
         and r["supports_content_verified_reads"] == c.supports_content_verified_reads
         and len(r["verified_guarantees"]) >= 3 and len(r["documented_limitations"]) >= 2 for h in SUPPORTED_HARNESS_IDS

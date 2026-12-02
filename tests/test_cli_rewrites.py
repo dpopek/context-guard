@@ -645,3 +645,34 @@ def test_rtk_three_tier_coexistence_and_cli_rewrites_shadow_parity(
     assert outs["shadow"] == outs["off"]
     assert outs["shadow"][0] == 0 and json.loads(outs["shadow"][1]) == {} and outs["shadow"][2] == []
 
+
+def test_rewrite_standard_cli_flags_comprehensive() -> None:
+    from core.shell_lexer import rewrite_standard_cli_flags
+
+    assert rewrite_standard_cli_flags("git status") == "git status -sb"
+    assert rewrite_standard_cli_flags("FOO=1 env -u BAR git -C sub status") == "FOO=1 env -u BAR git -C sub status -sb"
+    assert rewrite_standard_cli_flags("git status --short") is None
+    assert rewrite_standard_cli_flags("find src -name '*.py'") == "find src -not -path '*/.git/*' -not -path '*/node_modules/*' -not -path '*/__pycache__/*' -not -path '*/.venv/*' -name '*.py'"
+    assert rewrite_standard_cli_flags("find . -maxdepth 2 -delete") is None
+    assert rewrite_standard_cli_flags("tree src") == "tree src -I '.git|node_modules|__pycache__|.venv'"
+    assert rewrite_standard_cli_flags("tree --gitignore src") is None
+    assert rewrite_standard_cli_flags("cargo build") == "cargo build -q"
+    assert rewrite_standard_cli_flags("cargo check --all-targets") == "cargo check --all-targets -q"
+    assert rewrite_standard_cli_flags("cargo clippy") == "cargo clippy -q"
+    assert rewrite_standard_cli_flags("cargo test -- --nocapture") is None
+    assert rewrite_standard_cli_flags("pip install pytest") == "pip install pytest -q"
+    assert rewrite_standard_cli_flags("uv pip install -r req.txt") == "uv pip install -r req.txt -q"
+    assert rewrite_standard_cli_flags("python3 -m pip install -q requests") is None
+    assert rewrite_standard_cli_flags("npm install") == "npm install --no-fund --no-audit"
+    assert rewrite_standard_cli_flags("npm ci") == "npm ci --no-fund --no-audit"
+    assert rewrite_standard_cli_flags("ruff check .") == "ruff check . --output-format concise"
+    assert rewrite_standard_cli_flags("uv run ruff check src") == "uv run ruff check src --output-format concise"
+    assert rewrite_standard_cli_flags("ruff check --output-format json .") is None
+    assert rewrite_standard_cli_flags("tsc --noEmit") == "tsc --noEmit --pretty false"
+    assert rewrite_standard_cli_flags("pnpm exec tsc --noEmit") == "pnpm exec tsc --noEmit --pretty false"
+    assert rewrite_standard_cli_flags("tsc --pretty") is None
+    for untouchable in ("jest", "npx jest --runInBand", "npm test", "pnpm test", "vitest run --silent"):
+        assert rewrite_standard_cli_flags(untouchable) is None
+    vitest_rw = rewrite_standard_cli_flags("vitest run") or ""
+    assert vitest_rw == "vitest run --reporter=dot" and "--silent" not in vitest_rw
+

@@ -81,6 +81,8 @@ class HarnessOutputCapabilities:
     has_native_fail_closed_hook: bool
     supports_apply_patch_block: bool
     supports_content_verified_reads: bool
+    can_replace_mcp_output: bool = False
+    can_replace_shell_output: bool = False
 
 
 HARNESS_OUTPUT_CAPABILITIES: dict[str, HarnessOutputCapabilities] = {
@@ -89,24 +91,32 @@ HARNESS_OUTPUT_CAPABILITIES: dict[str, HarnessOutputCapabilities] = {
         has_native_fail_closed_hook=True,
         supports_apply_patch_block=True,
         supports_content_verified_reads=True,
+        can_replace_mcp_output=True,
+        can_replace_shell_output=True,
     ),
     "cursor": HarnessOutputCapabilities(
         can_replace_tool_output=False,
         has_native_fail_closed_hook=True,
         supports_apply_patch_block=True,
         supports_content_verified_reads=True,
+        can_replace_mcp_output=True,
+        can_replace_shell_output=False,
     ),
     "antigravity": HarnessOutputCapabilities(
         can_replace_tool_output=False,
         has_native_fail_closed_hook=False,
         supports_apply_patch_block=True,
         supports_content_verified_reads=False,
+        can_replace_mcp_output=False,
+        can_replace_shell_output=False,
     ),
     "codex": HarnessOutputCapabilities(
         can_replace_tool_output=False,
         has_native_fail_closed_hook=False,
         supports_apply_patch_block=False,
         supports_content_verified_reads=False,
+        can_replace_mcp_output=False,
+        can_replace_shell_output=False,
     ),
 }
 
@@ -452,6 +462,8 @@ class HarnessCapabilityMatrixRowV1(TypedDict):
     config_surfaces: list[str]
     lifecycle_hooks: list[str]
     can_replace_tool_output: bool
+    can_replace_mcp_output: bool
+    can_replace_shell_output: bool
     has_native_fail_closed_hook: bool
     supports_apply_patch_block: bool
     supports_content_verified_reads: bool

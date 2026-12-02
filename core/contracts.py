@@ -2,35 +2,71 @@
 
 from __future__ import annotations
 
+from collections.abc import Sequence
 from dataclasses import dataclass, field
+import json
 import math
 import os
 from pathlib import Path
+import re
 from typing import Any, Literal, Mapping
 
 from core.platform_io import atomic_write_bytes, coerce_float, coerce_int
 
 VALID_CONFIRM_TIERS: tuple[int, ...] = (1, 2)
+READ_CONFIRM_POLICIES: frozenset[str] = frozenset({"strict", "bounded"})
+UNKNOWN_MODEL: str = "unknown"
+MAX_MODEL_LABEL_LEN: int = 48
+ANTIGRAVITY_LOSS_MIN_PREV_CTX: int = 30_000
+ANTIGRAVITY_LOSS_RATIO: float = 0.50
 MAX_FORMAT_JSON_BYTES: int = 512 * 1024
 MAX_OUTLINE_FILE_BYTES: int = 2 * 1024 * 1024
 
+_MODEL_BAD_CHARS_RE = re.compile(r"[^a-z0-9._:/-]")
+_AG_CARBON_SLUG_RE = re.compile(r"^gemini4carbon(high|low)$")
+_AG_HYDROGEN_SLUG_RE = re.compile(r"^gemini4hydrogen([a-z0-9]*)$")
+_AG_ORCHESTRATOR_SLUG_RE = re.compile(r"^orchestrator(carbon)$")
+_CLAUDE_5_SLUG_RE = re.compile(r"^claude(sonnet|opus|haiku)5\.5$")
+_CLAUDE_FABLE_SLUG_RE = re.compile(r"^claudefable5\.2$")
+_AG_MODEL_CHANGE_RE = re.compile(r"changed setting `Model Selection` from .+? to ([^\n<]+)")
+_AG_SETTINGS_BLOCK_RE = re.compile(r"<USER_SETTINGS_CHANGE>(.*?)</USER_SETTINGS_CHANGE>", re.DOTALL)
+_AG_SIDECHAIN_HEAD_RE = re.compile(r'(?<!\\)"type"\s*:\s*"SYSTEM_MESSAGE"|(?<!\\)"content"\s*:\s*"\s*<SYSTEM_MESSAGE>')
+
 __all__ = [
+    "ANTIGRAVITY_LOSS_MIN_PREV_CTX",
+    "ANTIGRAVITY_LOSS_RATIO",
+    "AntigravityScanState",
+    "AntigravityStepMetrics",
     "HARNESS_CAPABILITIES",
     "HarnessReadCaps",
     "MAX_FORMAT_JSON_BYTES",
+    "MAX_MODEL_LABEL_LEN",
     "MAX_OUTLINE_FILE_BYTES",
     "OutcomeWindow",
     "PendingRead",
     "PendingUnwrapWrite",
     "PlannerMeta",
     "PreparedOutline",
+    "READ_CONFIRM_POLICIES",
     "ReadInterval",
     "ShadowEntry",
     "SpoolDecision",
+    "UNKNOWN_MODEL",
     "VALID_CONFIRM_TIERS",
     "WindowAction",
+    "antigravity_model_from_record",
+    "extract_antigravity_model_selection",
     "finalize_outline_text",
+    "fold_antigravity_step_metrics",
+    "is_antigravity_sidechain_head",
     "materialize_unwrap_write",
+    "normalize_antigravity_model_slug",
+    "normalize_model_slug",
+    "normalize_read_confirm_policy",
+    "parse_antigravity_step_metrics",
+    "resolve_read_confirm_policy",
+    "scan_antigravity_jsonl_delta",
+    "scan_antigravity_lines_reverse",
 ]
 
 
@@ -394,3 +430,329 @@ class SpoolDecision:
     updated_output: Any
     shape: str
     meta: dict[str, Any] = field(default_factory=dict)
+
+
+@dataclass(frozen=True)
+class AntigravityScanState:
+    """Incremental byte offset and checkpoint cursor state for Antigravity JSONL scanning."""
+
+    start_offset: int = 0
+    last_cp_step: int = 0
+    cp_end_offset: int = 0
+    is_subagent: bool = False
+
+
+@dataclass(frozen=True)
+class AntigravityStepMetrics:
+    """Parsed telemetry and boundary signals from one Antigravity transcript JSONL record."""
+
+    record_type: str
+    step_index: int | None = None
+    input_tokens: int = 0
+    cache_read_tokens: int = 0
+    output_tokens: int = 0
+    context_tokens: int = 0
+    model: str | None = None
+    is_checkpoint: bool = False
+    plan_mode_marker: str | None = None
+    subagent_signal: bool | None = None
+
+
+def normalize_read_confirm_policy(
+    raw_policy: Any,
+    known_harnesses: Sequence[str] = (),
+) -> str | dict[str, str] | None:
+    """Validate and normalize `read_confirm_policy` (`'strict'|'bounded'` or per-harness map)."""
+    if isinstance(raw_policy, str):
+        clean = raw_policy.strip().lower()
+        return clean if clean in READ_CONFIRM_POLICIES else None
+    if isinstance(raw_policy, Mapping):
+        if not raw_policy:
+            return None
+        allowed = {str(h).strip().lower() for h in known_harnesses if str(h).strip()} | {"default"}
+        out: dict[str, str] = {}
+        for k, v in raw_policy.items():
+            if not isinstance(k, str) or not isinstance(v, str):
+                return None
+            ck, cv = k.strip().lower(), v.strip().lower()
+            if not ck or cv not in READ_CONFIRM_POLICIES or (known_harnesses and ck not in allowed):
+                return None
+            out[ck] = cv
+        return out
+    return None
+
+
+def _ci_map_lookup(mapping: Mapping[str, Any], target_key: str) -> tuple[bool, Any]:
+    if target_key in mapping:
+        return True, mapping[target_key]
+    for k, v in mapping.items():
+        if isinstance(k, str) and k.strip().lower() == target_key:
+            return True, v
+    return False, None
+
+
+def resolve_read_confirm_policy(raw_policy: Any, harness: str) -> str:
+    """Resolve effective `'strict'|'bounded'` read confirmation policy for `harness`."""
+    raw = (
+        raw_policy.get("read_confirm_policy", "strict")
+        if isinstance(raw_policy, Mapping) and "read_confirm_policy" in raw_policy
+        else raw_policy
+    )
+    if isinstance(raw, str):
+        clean = raw.strip().lower()
+        return clean if clean in READ_CONFIRM_POLICIES else "strict"
+    if not isinstance(raw, Mapping):
+        return "strict"
+    h = str(harness or "").strip().lower()
+    found, cand = _ci_map_lookup(raw, h) if h else (False, None)
+    if not found:
+        _, cand = _ci_map_lookup(raw, "default")
+    if isinstance(cand, str) and (clean := cand.strip().lower()) in READ_CONFIRM_POLICIES:
+        return clean
+    return "strict"
+
+
+def normalize_antigravity_model_slug(cleaned_slug: str) -> str:
+    """Canonicalize supported space-stripped Antigravity slugs while leaving unrelated names untouched."""
+    if not isinstance(cleaned_slug, str) or not cleaned_slug:
+        return cleaned_slug if isinstance(cleaned_slug, str) else ""
+    if (m := _AG_CARBON_SLUG_RE.match(cleaned_slug)):
+        return f"gemini-4-carbon-{m.group(1)}"
+    if (m := _AG_HYDROGEN_SLUG_RE.match(cleaned_slug)):
+        tier = m.group(1)
+        if tier == "tieredhigh":
+            tier = "tiered-high"
+        return f"gemini-4-hydrogen-{tier}" if tier else "gemini-4-hydrogen"
+    if (m := _AG_ORCHESTRATOR_SLUG_RE.match(cleaned_slug)):
+        return f"orchestrator-{m.group(1)}"
+    if (m := _CLAUDE_5_SLUG_RE.match(cleaned_slug)):
+        return f"claude-{m.group(1)}-5-5"
+    if _CLAUDE_FABLE_SLUG_RE.match(cleaned_slug):
+        return "claude-fable-5-2"
+    return cleaned_slug
+
+
+def normalize_model_slug(raw: Any) -> str:
+    """Lowercase model slug limited to `[a-z0-9._:/-]` and MAX_MODEL_LABEL_LEN; empty becomes `unknown`."""
+    if not isinstance(raw, str):
+        return UNKNOWN_MODEL
+    cleaned = _MODEL_BAD_CHARS_RE.sub("", raw.strip().lower())
+    if not cleaned:
+        return UNKNOWN_MODEL
+    return normalize_antigravity_model_slug(cleaned)[:MAX_MODEL_LABEL_LEN] or UNKNOWN_MODEL
+
+
+def _valid_model_slug(raw: Any) -> str | None:
+    if isinstance(raw, str) and raw.strip() and not raw.strip().startswith("<"):
+        norm = normalize_model_slug(raw)
+        return norm if norm not in (UNKNOWN_MODEL, "auto") else None
+    return None
+
+
+def extract_antigravity_model_selection(content: str, *, allow_auto: bool = False) -> str | None:
+    """Extract the latest `<USER_SETTINGS_CHANGE>` `Model Selection` slug; optionally keep `'auto'`."""
+    if not isinstance(content, str) or "<USER_SETTINGS_CHANGE>" not in content:
+        return None
+    matches = _AG_MODEL_CHANGE_RE.findall("\n".join(_AG_SETTINGS_BLOCK_RE.findall(content)))
+    raw_slug = matches[-1].split(". ", 1)[0].rstrip(". ").strip() if matches else ""
+    norm = normalize_model_slug(raw_slug) if raw_slug and not raw_slug.startswith("<") else UNKNOWN_MODEL
+    if norm == UNKNOWN_MODEL or (not allow_auto and norm == "auto"):
+        return None
+    return norm
+
+
+def antigravity_model_from_record(rec: Mapping[str, Any]) -> str | None:
+    """Extract normalized model slug from an Antigravity `USER_INPUT`, `PLANNER_RESPONSE`, or `assistant` dict."""
+    rtype = rec.get("type")
+    if rtype == "USER_INPUT":
+        return extract_antigravity_model_selection(str(rec.get("content") or ""))
+    if rtype == "PLANNER_RESPONSE":
+        return next((m for k in ("model", "modelName", "model_name") for m in (_valid_model_slug(rec.get(k)),) if m), None)
+    if rtype == "assistant" and isinstance((msg := rec.get("message")), Mapping):
+        return _valid_model_slug(msg.get("model"))
+    return None
+
+
+def _parse_json_line_dict(raw_line: str) -> dict[str, Any] | None:
+    try:
+        rec = json.loads(raw_line) if raw_line.strip() else None
+    except ValueError:
+        return None
+    return rec if isinstance(rec, dict) else None
+
+
+def is_antigravity_sidechain_head(raw_line: str) -> bool:
+    """Return True iff the first transcript line indicates a subagent/sidechain session."""
+    rec = _parse_json_line_dict(raw_line)
+    if rec is None:
+        return bool(_AG_SIDECHAIN_HEAD_RE.search(raw_line)) and "<USER_REQUEST>" not in raw_line
+    if rec.get("type") not in ("SYSTEM_MESSAGE", "USER_INPUT") or rec.get("step_index") not in (0, None):
+        return False
+    content = str(rec.get("content") or "")
+    return "<SYSTEM_MESSAGE>" in content and (rec.get("type") == "SYSTEM_MESSAGE" or "<USER_REQUEST>" not in content)
+
+
+def scan_antigravity_lines_reverse(text: str, *, ignore_settings: bool = False) -> tuple[str | None, bool]:
+    """Scan Antigravity JSONL text in reverse, returning `(model_or_none, saw_auto)`."""
+    for ln in reversed(text.splitlines()):
+        rec = _parse_json_line_dict(ln)
+        if not rec:
+            continue
+        if rec.get("type") == "USER_INPUT":
+            if ignore_settings:
+                continue
+            sel = extract_antigravity_model_selection(str(rec.get("content") or ""), allow_auto=True)
+            if sel == "auto":
+                ignore_settings = True
+            elif sel is not None:
+                return sel, ignore_settings
+        elif (m := antigravity_model_from_record(rec)):
+            return m, ignore_settings
+    return None, ignore_settings
+
+
+def parse_antigravity_step_metrics(obj: Mapping[str, Any]) -> AntigravityStepMetrics | None:
+    """Extract step, token, checkpoint, plan-mode, and subagent signals from one Antigravity record."""
+    if not isinstance(obj, Mapping) or not isinstance((rtype := obj.get("type")), str) or not rtype:
+        return None
+    step_idx = _parse_optional_int(obj.get("step_index"))
+    if rtype == "CHECKPOINT":
+        return AntigravityStepMetrics(record_type=rtype, step_index=step_idx, is_checkpoint=True)
+    if rtype == "PLANNER_RESPONSE":
+        inp = max(0, coerce_int(obj.get("input_tokens"), 0))
+        cr = max(0, coerce_int(obj.get("cache_read_tokens"), 0))
+        out = max(0, coerce_int(obj.get("output_tokens"), 0))
+        return AntigravityStepMetrics(
+            record_type=rtype, step_index=step_idx, input_tokens=inp, cache_read_tokens=cr,
+            output_tokens=out, context_tokens=inp + cr, model=antigravity_model_from_record(obj),
+        )
+    if rtype == "USER_INPUT":
+        content = str(obj.get("content") or "")
+        sub_sig: bool | None = (
+            False if "<USER_REQUEST>" in content else (True if step_idx == 0 and "<SYSTEM_MESSAGE>" in content else None)
+        )
+        return AntigravityStepMetrics(
+            record_type=rtype, step_index=step_idx,
+            model=extract_antigravity_model_selection(content), subagent_signal=sub_sig,
+        )
+    if rtype == "SYSTEM_MESSAGE":
+        content = str(obj.get("content") or "")
+        sub_sig = True if step_idx == 0 and "<SYSTEM_MESSAGE>" in content else None
+        pm = "on" if "Plan mode is on" in content else ("off" if "Plan mode is off" in content else None)
+        return AntigravityStepMetrics(record_type=rtype, step_index=step_idx, plan_mode_marker=pm, subagent_signal=sub_sig)
+    if rtype == "assistant" and isinstance(obj.get("message"), Mapping):
+        return AntigravityStepMetrics(record_type=rtype, step_index=step_idx, model=antigravity_model_from_record(obj))
+    return None
+
+
+def scan_antigravity_jsonl_delta(
+    file_path: str,
+    state: AntigravityScanState | None = None,
+    *,
+    collect_metrics: bool = False,
+) -> tuple[AntigravityScanState, list[AntigravityStepMetrics]]:
+    """Incrementally scan Antigravity JSONL bytes from `state.start_offset`, returning updated state and metrics."""
+    cur = state or AntigravityScanState()
+    current_offset, last_cp_step, cp_end_offset, is_subagent = (
+        cur.start_offset, cur.last_cp_step, cur.cp_end_offset, cur.is_subagent,
+    )
+    metrics: list[AntigravityStepMetrics] = []
+    with open(file_path, "rb") as fh:
+        if cur.start_offset > 0:
+            fh.seek(cur.start_offset)
+        for raw_line in fh:
+            line_offset = current_offset
+            current_offset += len(raw_line)
+            has_core = b"CHECKPOINT" in raw_line or b"<SYSTEM_MESSAGE>" in raw_line or b"<USER_REQUEST>" in raw_line
+            has_met = collect_metrics and (
+                b"PLANNER_RESPONSE" in raw_line or b"Plan mode is " in raw_line or b"<USER_SETTINGS_CHANGE>" in raw_line
+            )
+            if not has_core and not has_met:
+                continue
+            entry = _parse_json_line_dict(raw_line.decode("utf-8", errors="replace"))
+            if entry is None or (parsed := parse_antigravity_step_metrics(entry)) is None:
+                continue
+            if parsed.is_checkpoint:
+                last_cp_step = parsed.step_index or 0
+                cp_end_offset = current_offset
+            elif parsed.record_type in ("USER_INPUT", "SYSTEM_MESSAGE"):
+                raw_step = entry.get("step_index")
+                if parsed.subagent_signal is False:
+                    is_subagent = False
+                elif (raw_step == 0 or (raw_step is None and line_offset == 0)) and "<SYSTEM_MESSAGE>" in str(entry.get("content") or ""):
+                    is_subagent = True
+            if collect_metrics and (parsed.record_type == "PLANNER_RESPONSE" or parsed.plan_mode_marker or parsed.model or parsed.is_checkpoint):
+                metrics.append(parsed)
+    return AntigravityScanState(
+        start_offset=current_offset, last_cp_step=last_cp_step, cp_end_offset=cp_end_offset, is_subagent=is_subagent,
+    ), metrics
+
+
+def fold_antigravity_step_metrics(
+    canon_metrics: Sequence[AntigravityStepMetrics],
+    full_metrics: Sequence[AntigravityStepMetrics] = (),
+    prev_cursor: Mapping[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Fold deduplicated step token counts and Plan-Mode / model-change cache losses across transcript deltas."""
+    c = prev_cursor if isinstance(prev_cursor, Mapping) else {}
+    max_step = coerce_int(c.get("max_metric_step_idx"), -1)
+    max_ctrl_step = coerce_int(c.get("max_ctrl_step_idx"), -1)
+    latest_ctx = max(0, coerce_int(c.get("latest_context_tokens"), 0))
+    latest_inp = max(0, coerce_int(c.get("latest_input_tokens"), 0))
+    latest_cr = max(0, coerce_int(c.get("latest_cache_read_tokens"), 0))
+    latest_model = str(c.get("latest_model") or "")
+    pending_plan = c.get("pending_plan_mode") if isinstance(c.get("pending_plan_mode"), str) else None
+    loss_tokens = max(0, coerce_int(c.get("plan_mode_loss_tokens"), 0))
+    loss_transition = str(c.get("plan_mode_transition") or "")
+    has_canon_planner = any(m.record_type == "PLANNER_RESPONSE" for m in canon_metrics)
+    raw_events = (
+        list(canon_metrics) + list(full_metrics)
+        if not has_canon_planner
+        else list(canon_metrics) + [m for m in full_metrics if m.record_type != "PLANNER_RESPONSE"]
+    )
+    events = sorted(
+        raw_events,
+        key=lambda m: (m.step_index is None, m.step_index if m.step_index is not None else 0, m.record_type == "PLANNER_RESPONSE"),
+    )
+    seen_ctrl: set[tuple[int, str]] = set()
+    for m in events:
+        if m.record_type == "PLANNER_RESPONSE":
+            if m.step_index is not None and m.step_index <= max_step:
+                continue
+            if m.step_index is not None:
+                max_step = m.step_index
+            cur_model = m.model or latest_model
+            if latest_ctx >= ANTIGRAVITY_LOSS_MIN_PREV_CTX and m.cache_read_tokens < ANTIGRAVITY_LOSS_RATIO * latest_ctx:
+                if pending_plan or (latest_model and cur_model and latest_model != cur_model):
+                    loss_tokens = m.input_tokens
+                    loss_transition = f"plan_mode_{pending_plan}" if pending_plan else f"{latest_model}->{cur_model}"
+            else:
+                loss_tokens, loss_transition = 0, ""
+            pending_plan = None
+            latest_ctx, latest_inp, latest_cr = m.context_tokens, m.input_tokens, m.cache_read_tokens
+            if cur_model:
+                latest_model = cur_model
+            continue
+        if m.step_index is not None:
+            ctrl_key = (m.step_index, m.record_type)
+            if m.step_index <= max_ctrl_step or ctrl_key in seen_ctrl:
+                continue
+            seen_ctrl.add(ctrl_key)
+            max_ctrl_step = max(max_ctrl_step, m.step_index)
+        if m.is_checkpoint:
+            pending_plan, loss_tokens, loss_transition = None, 0, ""
+        elif m.plan_mode_marker is not None:
+            pending_plan = m.plan_mode_marker
+        elif m.record_type == "USER_INPUT" and m.model:
+            latest_model = m.model
+    return {
+        "max_metric_step_idx": max_step,
+        "max_ctrl_step_idx": max_ctrl_step,
+        "latest_context_tokens": latest_ctx,
+        "latest_input_tokens": latest_inp,
+        "latest_cache_read_tokens": latest_cr,
+        "latest_model": latest_model,
+        "pending_plan_mode": pending_plan,
+        "plan_mode_loss_tokens": loss_tokens,
+        "plan_mode_transition": loss_transition,
+    }

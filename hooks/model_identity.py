@@ -6,12 +6,19 @@ import re
 from pathlib import Path
 from typing import Any
 
+from core.contracts import (
+    MAX_MODEL_LABEL_LEN,
+    UNKNOWN_MODEL,
+    extract_antigravity_model_selection,
+    is_antigravity_sidechain_head,
+    normalize_model_slug,
+    scan_antigravity_lines_reverse,
+)
 from hooks.config import KNOWN_HARNESSES, cached_raw_config
 
-UNKNOWN_MODEL = "unknown"
 MODEL_REFRESH_STEPS = 20
 TAIL_BYTES = 64 * 1024
-MAX_LABEL_LEN = 48
+MAX_LABEL_LEN = MAX_MODEL_LABEL_LEN
 
 CODEX_SESSIONS_DIR = Path.home() / ".codex" / "sessions"
 CODEX_CONFIG_PATH = Path.home() / ".codex" / "config.toml"
@@ -22,15 +29,11 @@ MAX_SIBLING_TRANSCRIPTS = 25
 _MODEL_FIELD_RE = re.compile(r'"model"\s*:\s*"([^"\\]*)"')
 _TOML_MODEL_RE = re.compile(r'^\s*model\s*=\s*"([^"]+)"', re.MULTILINE)
 _SESSION_ID_RE = re.compile(r"^[A-Za-z0-9_-]{1,128}$")
-_LABEL_BAD_CHARS_RE = re.compile(r"[^a-z0-9._:/-]")
-_AG_MODEL_CHANGE_RE = re.compile(r"changed setting `Model Selection` from .+? to ([^\n<]+)")
-_AG_SETTINGS_BLOCK_RE = re.compile(r"<USER_SETTINGS_CHANGE>(.*?)</USER_SETTINGS_CHANGE>", re.DOTALL)
-_AG_SIDECHAIN_HEAD_RE = re.compile(r'(?<!\\)"type"\s*:\s*"SYSTEM_MESSAGE"|(?<!\\)"content"\s*:\s*"\s*<SYSTEM_MESSAGE>')
 
 
 def normalize_model_label(raw: Any) -> str:
     """Lowercase slug limited to `[a-z0-9._:/-]` and MAX_LABEL_LEN; empty becomes `unknown`."""
-    return _LABEL_BAD_CHARS_RE.sub("", raw.strip().lower())[:MAX_LABEL_LEN] or UNKNOWN_MODEL if isinstance(raw, str) else UNKNOWN_MODEL
+    return normalize_model_slug(raw)
 
 
 def _read_tail(path: Path, max_bytes: int = TAIL_BYTES) -> str:
@@ -52,71 +55,9 @@ def _parse_json_dict(raw_line: str) -> dict[str, Any] | None:
     return rec if isinstance(rec, dict) else None
 
 
-def _valid_model(raw: Any) -> str | None:
-    if isinstance(raw, str) and raw.strip() and not raw.strip().startswith("<"):
-        norm = normalize_model_label(raw)
-        return norm if norm not in (UNKNOWN_MODEL, "auto") else None
-    return None
-
-
-def _ag_settings_selection(content: str) -> str | None:
-    if not isinstance(content, str) or "<USER_SETTINGS_CHANGE>" not in content:
-        return None
-    matches = _AG_MODEL_CHANGE_RE.findall("\n".join(_AG_SETTINGS_BLOCK_RE.findall(content)))
-    raw_slug = matches[-1].split(". ", 1)[0].rstrip(". ").strip() if matches else ""
-    norm = normalize_model_label(raw_slug) if raw_slug and not raw_slug.startswith("<") else UNKNOWN_MODEL
-    return None if norm == UNKNOWN_MODEL else norm
-
-
 def extract_antigravity_model_change(content: str) -> str | None:
     """Extract the latest `<USER_SETTINGS_CHANGE>` `Model Selection` slug, ignoring `Auto`/`unknown`."""
-    sel = _ag_settings_selection(content)
-    return None if sel in (None, "auto") else sel
-
-
-def _antigravity_model_from_record(rec: dict[str, Any]) -> str | None:
-    rtype = rec.get("type")
-    if rtype == "USER_INPUT":
-        return extract_antigravity_model_change(str(rec.get("content") or ""))
-    if rtype == "PLANNER_RESPONSE":
-        return next((m for k in ("model", "modelName", "model_name") for m in (_valid_model(rec.get(k)),) if m), None)
-    if rtype == "assistant" and isinstance(rec.get("message"), dict):
-        return _valid_model(rec["message"].get("model"))
-    return None
-
-
-def _is_antigravity_sidechain_start(raw_line: str) -> bool:
-    rec = _parse_json_dict(raw_line)
-    if rec is None:
-        return bool(_AG_SIDECHAIN_HEAD_RE.search(raw_line)) and "<USER_REQUEST>" not in raw_line
-    if rec.get("type") not in ("SYSTEM_MESSAGE", "USER_INPUT") or rec.get("step_index") not in (0, None):
-        return False
-    content = str(rec.get("content") or "")
-    return "<SYSTEM_MESSAGE>" in content and (rec.get("type") == "SYSTEM_MESSAGE" or "<USER_REQUEST>" not in content)
-
-
-def _scan_ag_lines_reverse_with_state(text: str, *, ignore_settings: bool = False) -> tuple[str | None, bool]:
-    for ln in reversed(text.splitlines()):
-        rec = _parse_json_dict(ln)
-        if not rec:
-            continue
-        if rec.get("type") == "USER_INPUT":
-            if ignore_settings:
-                continue
-            sel = _ag_settings_selection(str(rec.get("content") or ""))
-            if sel == "auto":
-                ignore_settings = True
-            elif sel is not None:
-                return sel, ignore_settings
-        else:
-            m = _antigravity_model_from_record(rec)
-            if m:
-                return m, ignore_settings
-    return None, ignore_settings
-
-
-def _scan_ag_lines_reverse(text: str) -> str | None:
-    return _scan_ag_lines_reverse_with_state(text)[0]
+    return extract_antigravity_model_selection(content, allow_auto=False)
 
 
 def _antigravity_model_in_transcript(path: Path, *, ignore_sidechain: bool = False) -> tuple[str | None, bool]:
@@ -126,17 +67,17 @@ def _antigravity_model_in_transcript(path: Path, *, ignore_sidechain: bool = Fal
             return None, False
         if size <= TAIL_BYTES:
             text = _read_tail(path, size)
-            if ignore_sidechain and _is_antigravity_sidechain_start(next((ln for ln in text.splitlines() if ln.strip()), "")):
+            if ignore_sidechain and is_antigravity_sidechain_head(next((ln for ln in text.splitlines() if ln.strip()), "")):
                 return None, True
-            return _scan_ag_lines_reverse(text), False
+            return scan_antigravity_lines_reverse(text)[0], False
         start = size - TAIL_BYTES - 1
         with path.open("rb") as fh:
-            if ignore_sidechain and _is_antigravity_sidechain_start(fh.readline(TAIL_BYTES).decode("utf-8", errors="replace")):
+            if ignore_sidechain and is_antigravity_sidechain_head(fh.readline(TAIL_BYTES).decode("utf-8", errors="replace")):
                 return None, True
             fh.seek(start)
             raw_tail = fh.read()
             tail_b = raw_tail if start == 0 else (raw_tail[1:] if raw_tail[:1] == b"\n" else raw_tail.partition(b"\n")[2])
-            found, saw_auto = _scan_ag_lines_reverse_with_state(tail_b.decode("utf-8", errors="replace"))
+            found, saw_auto = scan_antigravity_lines_reverse(tail_b.decode("utf-8", errors="replace"))
             if found:
                 return found, False
             fh.seek(0)
@@ -145,7 +86,7 @@ def _antigravity_model_in_transcript(path: Path, *, ignore_sidechain: bool = Fal
         return None, False
     nl = raw_head.rfind(b"\n")
     head = raw_head[: nl + 1].decode("utf-8", errors="replace") if nl != -1 else ""
-    return (_scan_ag_lines_reverse_with_state(head, ignore_settings=saw_auto)[0] if head else None), False
+    return (scan_antigravity_lines_reverse(head, ignore_settings=saw_auto)[0] if head else None), False
 
 
 def detect_antigravity_model(

@@ -2,10 +2,12 @@
 
 from __future__ import annotations
 
+from collections.abc import Sequence
 from datetime import datetime, timezone
 import errno
 import json
 import math
+import ntpath
 import os
 from pathlib import Path
 import stat
@@ -45,6 +47,7 @@ __all__ = [
     "now_iso",
     "read_json_object_or_quarantine",
     "read_plugin_version",
+    "resolve_path_with_roots",
     "resolve_plugin_root",
     "safe_finite_int",
     "utc_now_iso_z",
@@ -275,3 +278,92 @@ def safe_finite_int(raw: Any, default: int = 0) -> int:
     if isinstance(raw, int) and not isinstance(raw, bool):
         return raw
     return int(raw) if isinstance(raw, float) and math.isfinite(raw) else default
+
+
+def _is_win_drive_path(path_str: str) -> bool:
+    return len(path_str) >= 3 and path_str[0].isalpha() and path_str[1] == ":" and path_str[2] in ("/", "\\")
+
+
+def _safe_canonical_path(path_str: str) -> str:
+    if os.name != "nt" and _is_win_drive_path(path_str):
+        return ntpath.normpath(path_str)
+    try:
+        return os.path.realpath(path_str)
+    except (OSError, ValueError):
+        return os.path.normpath(path_str)
+
+
+def _is_root_only(path_str: str) -> bool:
+    stripped = path_str.strip()
+    if not stripped or stripped in ("/", "\\"):
+        return True
+    try:
+        return os.path.normpath(stripped) in ("/", "\\")
+    except (OSError, ValueError):
+        return False
+
+
+def resolve_path_with_roots(
+    raw_path: str,
+    cwd: str | None = None,
+    workspace_roots: Sequence[str] = (),
+) -> str:
+    """Resolve `raw_path` against existing files under `(cwd, *workspace_roots)` or first valid non-root dir."""
+    if not isinstance(raw_path, str):
+        return ""
+    cleaned = raw_path.strip()
+    if not cleaned:
+        return ""
+    try:
+        expanded = os.path.expanduser(cleaned)
+    except (OSError, ValueError, RuntimeError):
+        expanded = cleaned
+    if os.path.isabs(expanded) or expanded.startswith("/") or _is_win_drive_path(expanded):
+        return _safe_canonical_path(expanded)
+
+    bases: list[str] = []
+    seen: set[str] = set()
+    for raw_base in (cwd, *workspace_roots):
+        if not isinstance(raw_base, str) or not (b := raw_base.strip()):
+            continue
+        try:
+            b_exp = os.path.expanduser(b)
+        except (OSError, ValueError, RuntimeError):
+            b_exp = b
+        if _is_root_only(b_exp) or b_exp in seen:
+            continue
+        seen.add(b_exp)
+        bases.append(b_exp)
+
+    for base in bases:
+        cand = ntpath.join(base, expanded) if (os.name != "nt" and _is_win_drive_path(base)) else os.path.join(base, expanded)
+        try:
+            if os.path.lexists(cand) and not os.path.isdir(cand):
+                return _safe_canonical_path(cand)
+        except (OSError, ValueError):
+            continue
+    for base in bases:
+        cand = ntpath.join(base, expanded) if (os.name != "nt" and _is_win_drive_path(base)) else os.path.join(base, expanded)
+        try:
+            if os.path.exists(cand):
+                return _safe_canonical_path(cand)
+        except (OSError, ValueError):
+            continue
+
+    for base in bases:
+        try:
+            if os.path.isdir(base):
+                return _safe_canonical_path(os.path.join(base, expanded))
+        except (OSError, ValueError):
+            continue
+    for base in bases:
+        if os.name != "nt" and _is_win_drive_path(base):
+            return ntpath.normpath(ntpath.join(base, expanded))
+        if os.path.isabs(base) or base.startswith("/"):
+            return _safe_canonical_path(os.path.join(base, expanded))
+    if bases:
+        return _safe_canonical_path(os.path.join(bases[0], expanded))
+    try:
+        return os.path.normpath(expanded)
+    except (OSError, ValueError):
+        return expanded

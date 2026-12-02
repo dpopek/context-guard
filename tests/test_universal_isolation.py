@@ -502,3 +502,36 @@ def test_npm_and_pnpm_test_commands_are_not_silenced() -> None:
         "cd /repo && pnpm test",
     ):
         assert rewrite_quiet_cli_flags(cmd) is None
+
+
+def test_per_harness_read_confirm_policy_and_shell_edit_guard_isolation(
+    isolated_user_env: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from core.contracts import resolve_read_confirm_policy
+    from policies.api import PolicyContext
+    from policies.repeat_deny import evaluate_shell_edit_guard
+
+    cfg_path = isolated_user_env / ".config" / "context-guard" / "config.json"
+    cfg_path.parent.mkdir(parents=True, exist_ok=True)
+    cfg_path.write_text(json.dumps({"read_confirm_policy": {"antigravity": "bounded", "default": "strict"}, "optimizers": {"shell_edit_guard": "warn"}}), encoding="utf-8")
+    guard_config.clear_config_cache()
+    loaded = guard_config.load_runtime_config()
+    assert loaded["config_error"] is None and loaded["read_confirm_policy"] == {"antigravity": "bounded", "default": "strict"}
+    assert loaded["optimizers"]["shell_edit_guard"] == "warn"
+    assert resolve_read_confirm_policy(loaded, "antigravity") == "bounded"
+    assert resolve_read_confirm_policy(loaded, "cursor") == "strict"
+
+    for bad_cfg in (
+        {"read_confirm_policy": {"bogus_harness": "bounded"}},
+        {"read_confirm_policy": {"claude": "invalid"}},
+        {"optimizers": {"shell_edit_guard": "yolo"}},
+    ):
+        cfg_path.write_text(json.dumps(bad_cfg), encoding="utf-8")
+        guard_config.clear_config_cache()
+        assert guard_config.load_runtime_config()["config_error"] is not None
+
+    cfg_path.write_text("{}", encoding="utf-8")
+    guard_config.clear_config_cache()
+    assert guard_config.load_runtime_config()["optimizers"]["shell_edit_guard"] == "off"
+    ctx = PolicyContext("claude", "c1", "run_command", {"CommandLine": "echo x > foo.py"}, (), "Bash", {}, str(tmp_path), "s", 1, str(tmp_path), {}, None, {"tracked_files": ["foo.py"]})
+    assert evaluate_shell_edit_guard(ctx, "off") is None
