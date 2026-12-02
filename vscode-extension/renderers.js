@@ -20,6 +20,25 @@ const {
 
 // The only commands the status bar tooltip links to; the tooltip trusts nothing else.
 const TOOLTIP_COMMANDS = ["contextGuard.refresh", "contextGuard.showReport", "contextGuard.update"];
+const VERDICT_SHORT_LABELS = {
+  collecting_30d_window: "Collecting",
+  net_positive: "Net Positive",
+  partial_coverage_positive: "Partial Positive",
+  sunset_candidate: "Review / Sunset",
+};
+
+function formatVerdictLabel(status) {
+  return VERDICT_SHORT_LABELS[status] || status;
+}
+
+function verdictSubtitleHtml(iv) {
+  const parts = [];
+  if (iv.verdictDetail) parts.push(escapeHtml(iv.verdictDetail));
+  if (iv.verdictStatus && iv.verdictStatus !== "n/a") {
+    parts.push(`<code>${escapeHtml(iv.verdictStatus)}</code>`);
+  }
+  return parts.join(" &bull; ");
+}
 
 function formatSignedCompactTokens(value) {
   const raw = typeof value === "boolean" ? 0 : Number(value);
@@ -34,6 +53,8 @@ function insightsView(insights) {
   const docLabel = src.doctor && src.doctor.statusLabel ? String(src.doctor.statusLabel) : "n/a";
   const verdict = src.sunsetVerdict && typeof src.sunsetVerdict === "object" ? src.sunsetVerdict : null;
   const verdictStatus = verdict && verdict.status ? String(verdict.status) : "n/a";
+  const verdictLabel = formatVerdictLabel(verdictStatus);
+  const verdictPositive = verdictStatus === "net_positive" || verdictStatus === "partial_coverage_positive";
   const verdictDetail =
     verdict && Number.isFinite(verdict.windowDays) && Number.isFinite(verdict.targetDays)
       ? `${verdict.windowDays}/${verdict.targetDays}d (${formatSignedCompactTokens(verdict.netSaved)} tok)`
@@ -53,7 +74,8 @@ function insightsView(insights) {
   const weightedStepsValue = typeof rawSteps === "number" && Number.isFinite(rawSteps) ? rawSteps.toFixed(2) : "0.00";
   const causalAbStatus = ci && ci.causal_ab && ci.causal_ab.status ? String(ci.causal_ab.status) : "not_run";
   return {
-    hasInsights: Boolean(insights), cacheHit, docLabel, verdictStatus, verdictDetail, preLast, byHarness,
+    hasInsights: Boolean(insights), cacheHit, docLabel, verdictStatus, verdictLabel, verdictPositive,
+    verdictDetail, preLast, byHarness,
     costImpactLabel: (ci && ci.costImpactLabel) || "Estimated Cost Impact (non-counterfactual)",
     costImpactValue, weightedStepsValue, causalAbStatus,
   };
@@ -96,8 +118,12 @@ function buildTooltipMarkdown(MarkdownStringCls, version, stats, updateLine = ""
       ? `\`${formatCompactTokens(iv.preLast.last)}\` (Recent (10): \`${formatCompactTokens(iv.preLast.recentMedian)}\`, \`${escapeMarkdownCodeSpan(iv.preLast.harness)}\`)`
       : "`n/a`";
     const verdictSuffix = iv.verdictDetail ? ` *(${escapeMarkdownText(iv.verdictDetail)})*` : "";
+    const verdictDisplay =
+      iv.verdictLabel !== iv.verdictStatus
+        ? `${escapeMarkdownText(iv.verdictLabel)} (\`${escapeMarkdownCodeSpan(iv.verdictStatus)}\`)`
+        : `\`${escapeMarkdownCodeSpan(iv.verdictStatus)}\``;
     md.appendMarkdown(
-      `**Cache Hit:** \`${escapeMarkdownCodeSpan(iv.cacheHit)}\` &nbsp;&bull;&nbsp; **Preamble (Last):** ${preText} &nbsp;&bull;&nbsp; **Doctor:** \`${escapeMarkdownCodeSpan(iv.docLabel)}\` &nbsp;&bull;&nbsp; **30d Verdict:** \`${escapeMarkdownCodeSpan(iv.verdictStatus)}\`${verdictSuffix}\n\n`
+      `**Cache Hit:** \`${escapeMarkdownCodeSpan(iv.cacheHit)}\` &nbsp;&bull;&nbsp; **Preamble (Last):** ${preText} &nbsp;&bull;&nbsp; **Doctor:** \`${escapeMarkdownCodeSpan(iv.docLabel)}\` &nbsp;&bull;&nbsp; **30d Verdict:** ${verdictDisplay}${verdictSuffix}\n\n`
     );
   }
   if (lastEv && lastEv.savedTokens > 0) {
@@ -180,12 +206,13 @@ function renderSidebarHtml(version, stats, insights = null) {
     const preSub = iv.preLast
       ? `Recent (10): ${escapeHtml(formatCompactTokens(iv.preLast.recentMedian))} (${escapeHtml(iv.preLast.harness)})`
       : "Recent (10): n/a";
+    const verdictSub = verdictSubtitleHtml(iv);
     v4Cards = `
   <div class="kpi-grid">
     <div class="kpi-card"><div class="kpi-lbl">Cache Hit</div><div class="kpi-val">${escapeHtml(iv.cacheHit)}</div></div>
     <div class="kpi-card"><div class="kpi-lbl">Preamble (Last)</div><div class="kpi-val">${preVal}</div><div class="kpi-lbl">${preSub}</div></div>
     <div class="kpi-card"><div class="kpi-lbl">Doctor</div><div class="kpi-val">${escapeHtml(iv.docLabel)}</div></div>
-    <div class="kpi-card"><div class="kpi-lbl">30d Verdict</div><div class="kpi-val">${escapeHtml(iv.verdictStatus)}</div>${iv.verdictDetail ? `<div class="kpi-lbl">${escapeHtml(iv.verdictDetail)}</div>` : ""}</div>
+    <div class="kpi-card"><div class="kpi-lbl">30d Verdict</div><div class="kpi-val${iv.verdictPositive ? " accent" : ""}">${escapeHtml(iv.verdictLabel)}</div>${verdictSub ? `<div class="kpi-lbl">${verdictSub}</div>` : ""}</div>
   </div>`;
   }
 
@@ -208,10 +235,12 @@ ${WEBVIEW_CSP_META}
   .hero-title { font-size: 10px; text-transform: uppercase; letter-spacing: 0.5px; opacity: 0.75; }
   .hero-tokens { font-size: 20px; font-weight: 700; margin: 2px 0 4px; white-space: nowrap; }
   .cost-pill { display: inline-block; font-size: 10.5px; font-weight: 600; padding: 2px 7px; border-radius: 10px; background: var(--vscode-badge-background, rgba(78,201,176,0.16)); color: var(--vscode-testing-iconPassed, #4ec9b0); }
+  .accent { color: var(--vscode-testing-iconPassed, #4ec9b0); }
   .kpi-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 6px; margin-bottom: 10px; }
-  .kpi-card { padding: 6px 8px; border-radius: 6px; border: 1px solid var(--vscode-panel-border, rgba(128,128,128,0.18)); background: var(--vscode-editorWidget-background, rgba(128,128,128,0.05)); }
-  .kpi-lbl { font-size: 10px; opacity: 0.7; }
-  .kpi-val { font-size: 13px; font-weight: 600; margin-top: 2px; font-variant-numeric: tabular-nums; }
+  .kpi-card { min-inline-size: 0; container-type: inline-size; padding: 6px 8px; border-radius: 6px; border: 1px solid var(--vscode-panel-border, rgba(128,128,128,0.18)); background: var(--vscode-editorWidget-background, rgba(128,128,128,0.05)); }
+  .kpi-lbl { font-size: 10px; opacity: 0.7; overflow-wrap: anywhere; }
+  .kpi-lbl code { font-size: 9.5px; word-break: break-word; }
+  .kpi-val { font-size: 13px; font-weight: 600; margin-top: 2px; font-variant-numeric: tabular-nums; overflow-wrap: anywhere; }
   h3 { font-size: 10.5px; text-transform: uppercase; letter-spacing: 0.5px; opacity: 0.8; margin: 12px 0 6px; padding-bottom: 4px; border-bottom: 1px solid var(--vscode-panel-border, rgba(128,128,128,0.2)); }
   .h-item { margin-bottom: 7px; }
   .h-header { display: flex; justify-content: space-between; font-size: 11px; margin-bottom: 3px; }
@@ -300,11 +329,12 @@ function renderWebviewHtml(version, stats, insights = null) {
     const preSub = iv.preLast
       ? `Recent (10): ${escapeHtml(formatCompactTokens(iv.preLast.recentMedian))} &bull; ${escapeHtml(iv.preLast.harness)}`
       : "Recent (10): n/a";
+    const verdictSub = verdictSubtitleHtml(iv);
     v4Cards = `
     <div class="card"><div class="label">Cache Hit</div><div class="value">${escapeHtml(iv.cacheHit)}</div></div>
     <div class="card"><div class="label">Preamble (Last)</div><div class="value">${preVal}</div><div class="label">${preSub}</div></div>
     <div class="card"><div class="label">Doctor</div><div class="value">${escapeHtml(iv.docLabel)}</div></div>
-    <div class="card"><div class="label">30d Verdict</div><div class="value">${escapeHtml(iv.verdictStatus)}</div>${iv.verdictDetail ? `<div class="label">${escapeHtml(iv.verdictDetail)}</div>` : ""}</div>
+    <div class="card"><div class="label">30d Verdict</div><div class="value${iv.verdictPositive ? " accent" : ""}">${escapeHtml(iv.verdictLabel)}</div>${verdictSub ? `<div class="label">${verdictSub}</div>` : ""}</div>
     <div class="card"><div class="label">${escapeHtml(iv.costImpactLabel)}</div><div class="value">${escapeHtml(iv.costImpactValue)}</div><div class="label">Steps: ${escapeHtml(iv.weightedStepsValue)} &bull; A/B: ${escapeHtml(iv.causalAbStatus)}</div></div>`;
     const preEntries = Object.entries(iv.byHarness);
     if (preEntries.length) {
@@ -334,9 +364,10 @@ ${WEBVIEW_CSP_META}
   body { font-family: var(--vscode-font-family, sans-serif); padding: 24px; color: var(--vscode-foreground); background: var(--vscode-editor-background); }
   h1, h2 { border-bottom: 1px solid var(--vscode-panel-border); padding-bottom: 8px; }
   .cards { display: grid; grid-template-columns: repeat(auto-fit, minmax(170px, 1fr)); gap: 14px; margin: 20px 0; }
-  .card { padding: 14px; border: 1px solid var(--vscode-panel-border); border-radius: 8px; background: var(--vscode-editorWidget-background); }
-  .card .label { font-size: 12px; opacity: 0.8; }
-  .card .value { font-size: 22px; font-weight: 700; margin-top: 6px; }
+  .card { min-inline-size: 0; container-type: inline-size; padding: 14px; border: 1px solid var(--vscode-panel-border); border-radius: 8px; background: var(--vscode-editorWidget-background); }
+  .card .label { font-size: 12px; opacity: 0.8; margin-top: 4px; overflow-wrap: anywhere; }
+  .card .label code { font-size: 11px; word-break: break-word; }
+  .card .value { font-size: clamp(16px, 11cqi, 22px); font-weight: 700; margin-top: 6px; overflow-wrap: anywhere; }
   .accent { color: var(--vscode-testing-iconPassed, #4ec9b0); }
   table { width: 100%; border-collapse: collapse; margin-top: 12px; }
   th, td { text-align: left; padding: 8px 10px; border-bottom: 1px solid var(--vscode-panel-border); }

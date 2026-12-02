@@ -7,7 +7,7 @@ const TARGET_WINDOW_DAYS = 30;
 const CACHE_READ_PRICE_RATIO = 0.1;
 const DENIAL_KINDS = new Set(["outline", "reread_block", "shell_block", "wide_followup"]);
 const TARIFF_EFFECTIVE_DATE = "2026-11-19";
-const COST_ATTRIBUTION_BASIS = "1/k step-weighted share of mean (harness, model) API list event cost; non-causal approximation; per-call_id join deferred to a future release";
+const COST_ATTRIBUTION_BASIS = "Exact per-call_id / Antigravity step_index turn cost attribution (1/k across parallel tool calls) when matched, with 1/k step-weighted budget-capped mean event cost fallback; non-causal approximation";
 
 const OPUS_RATE = [15.0, 18.75, 1.5, 75.0];
 const SONNET_RATE = [3.0, 3.75, 0.3, 15.0];
@@ -270,16 +270,105 @@ function computeSunsetVerdict(norm, tokenUsage, outcomes) {
   };
 }
 
+function coerceTurnCostEntry(entry) {
+  if (!entry || typeof entry !== "object" || typeof entry.usd === "boolean") return null;
+  const usd = Number(entry.usd);
+  if (!Number.isFinite(usd) || usd < 0) return null;
+  const k = typeof entry.k === "number" && Number.isInteger(entry.k) && entry.k >= 1 ? entry.k : 1;
+  const model = typeof entry.model === "string" && entry.model.trim() ? entry.model.trim() : "unknown";
+  return { usd: Math.round(usd * 1e8) / 1e8, k, model };
+}
+
+function resolveLookupKey(harness, eventId, stepKey, costs) {
+  const idx = eventId.lastIndexOf(":");
+  const cid = idx >= 0 ? eventId.slice(0, idx) : eventId;
+  if (cid && Object.prototype.hasOwnProperty.call(costs, `${harness}|${cid}`)) return `${harness}|${cid}`;
+  if (harness === "antigravity" && Object.prototype.hasOwnProperty.call(costs, `antigravity|${stepKey}`)) return `antigravity|${stepKey}`;
+  return "";
+}
+
+function attributeOutcomesWithCallJoin(outcomes, tokenUsage) {
+  const stepLedger = outcomes && typeof outcomes.step_ledger === "object" ? outcomes.step_ledger : null;
+  const rawCosts = tokenUsage && typeof tokenUsage.recent_turn_costs === "object" ? tokenUsage.recent_turn_costs : null;
+  if (!stepLedger || !rawCosts) return {};
+  const costs = {};
+  for (const [k, v] of Object.entries(rawCosts)) {
+    const parsed = k.includes("|") ? coerceTurnCostEntry(v) : null;
+    if (parsed) costs[k] = parsed;
+  }
+  if (!Object.keys(costs).length) return {};
+  const perKeyCalls = {}, perKeyWeight = {}, lookupPairWeights = {};
+  for (const [stepKey, rawEvs] of Object.entries(stepLedger)) {
+    if (!stepKey.includes(":") || !Array.isArray(rawEvs)) continue;
+    const dedup = {};
+    for (const it of rawEvs) {
+      if (it && typeof it === "object" && typeof it.event_id === "string" && it.event_id && typeof it.key === "string" && it.key) {
+        dedup[it.event_id] = it.key;
+      }
+    }
+    const entries = Object.entries(dedup);
+    if (!entries.length) continue;
+    const share = 1.0 / entries.length;
+    for (const [eventId, outKey] of entries) {
+      const p1 = outKey.indexOf("|");
+      const h = p1 >= 0 ? outKey.slice(0, p1) : outKey;
+      const p2 = p1 >= 0 ? outKey.indexOf("|", p1 + 1) : -1;
+      const kind = p2 >= 0 ? outKey.slice(p2 + 1) : "";
+      const lk = resolveLookupKey(h, eventId, stepKey, costs);
+      if (!lk) continue;
+      perKeyCalls[outKey] = (perKeyCalls[outKey] || 0) + 1;
+      perKeyWeight[outKey] = (perKeyWeight[outKey] || 0) + share;
+      const pm = lookupPairWeights[lk] || (lookupPairWeights[lk] = {});
+      const pKey = `${outKey}\0${kind}`;
+      pm[pKey] = (pm[pKey] || 0) + share;
+    }
+  }
+  const perKeyCost = {}, perKeyTgroups = {};
+  for (const [lk, pm] of Object.entries(lookupPairWeights)) {
+    const entry = costs[lk];
+    const sliceUsd = entry.usd / Math.max(1, entry.k);
+    const totalW = Object.values(pm).reduce((a, b) => a + b, 0);
+    if (!(totalW > 0)) continue;
+    for (const [pKey, pairW] of Object.entries(pm)) {
+      const outKey = pKey.slice(0, pKey.indexOf("\0"));
+      const partUsd = sliceUsd * (pairW / totalW);
+      perKeyCost[outKey] = (perKeyCost[outKey] || 0) + partUsd;
+      const h = outKey.slice(0, outKey.indexOf("|"));
+      const tg = `${h}|${entry.model}`;
+      const tm = perKeyTgroups[outKey] || (perKeyTgroups[outKey] = {});
+      tm[tg] = (tm[tg] || 0) + partUsd;
+    }
+  }
+  const out = {};
+  for (const outKey of Object.keys(perKeyCalls).sort()) {
+    out[outKey] = {
+      matchedCalls: perKeyCalls[outKey],
+      matchedCostUsd: Math.round((perKeyCost[outKey] || 0) * 1e8) / 1e8,
+      matchedWeightedSteps: round6(perKeyWeight[outKey]),
+      byTranscriptGroup: perKeyTgroups[outKey] || {},
+    };
+  }
+  return out;
+}
+
+function rowAttributionMethod(matchedCalls, remainingW, canFallback, unpriced) {
+  if (matchedCalls > 0) return remainingW > 0 && canFallback ? "mixed_call_id_and_step_weighted" : "call_id_joined";
+  if (unpriced) return "unpriced";
+  return remainingW > 0 && canFallback ? "step_weighted_fallback" : "none";
+}
+
 function summarizeOutcomesCostImpact(outcomes, tokenUsage) {
   const base = {
     costImpactLabel: "Estimated Cost Impact (non-counterfactual)", tariff_effective_date: TARIFF_EFFECTIVE_DATE,
-    basis: COST_ATTRIBUTION_BASIS, causal_ab: { status: "not_run" }, weighted_intervention_steps: 0,
+    basis: COST_ATTRIBUTION_BASIS, causal_ab: { status: "not_run" }, attribution_method: "none",
+    matched_calls: 0, matched_cost_usd: 0, weighted_intervention_steps: 0,
     estimated_associated_model_cost_usd: null, budget_capped: false, unpriced: false, by_key: {},
   };
   if (!isSupportedOutcomes(outcomes)) return base;
   const metrics = computeGroupCostMetrics(tokenUsage && tokenUsage.totals);
-  const rawRows = {}, groupRawSums = {};
-  let totalWeighted = 0, anyUnpriced = false;
+  const callJoined = attributeOutcomesWithCallJoin(outcomes, tokenUsage);
+  const rawRows = {}, matchedByTgroup = {}, fallbackByGroup = {}, activeGroups = new Set();
+  let totalWeighted = 0, totalMatchedCalls = 0, totalMatchedCost = 0, anyUnpriced = false;
   for (const key of Object.keys(outcomes.by_key).sort()) {
     const row = outcomes.by_key[key];
     if (!row || typeof row !== "object") continue;
@@ -287,28 +376,70 @@ function summarizeOutcomesCostImpact(outcomes, tokenUsage) {
     const gKey = `${parts[0] || "unknown"}|${parts[1] || "unknown"}`;
     const w = round6(finiteNonNeg(row.weighted_turns));
     totalWeighted += w;
-    const unpriced = resolveModelTariff(parts[1] || "unknown") === null;
-    if (unpriced && w > 0) anyUnpriced = true;
-    const g = metrics[gKey];
-    const rawUsd = g && g.meanEventCostUsd !== null && !unpriced ? w * g.meanEventCostUsd : null;
-    if (rawUsd !== null) groupRawSums[gKey] = (groupRawSums[gKey] || 0) + rawUsd;
-    rawRows[key] = { gKey, w, rawUsd, unpriced };
+    const ji = callJoined[key];
+    const matchedCalls = ji ? ji.matchedCalls : 0, matchedCost = ji ? ji.matchedCostUsd : 0;
+    const rawRem = ji ? round6(Math.max(0, w - ji.matchedWeightedSteps)) : w;
+    const remW = rawRem > 1e-5 ? rawRem : 0;
+    totalMatchedCalls += matchedCalls;
+    totalMatchedCost += matchedCost;
+    const g = metrics[gKey], unpriced = resolveModelTariff(parts[1] || "unknown") === null;
+    if (unpriced && matchedCalls === 0 && w > 0) anyUnpriced = true;
+    const canFallback = Boolean(g && g.meanEventCostUsd !== null && !unpriced);
+    const fallbackUsd = remW > 0 && canFallback ? remW * g.meanEventCostUsd : 0;
+    const isPriced = matchedCalls > 0 || canFallback;
+    const byTg = ji && Object.keys(ji.byTranscriptGroup).length ? ji.byTranscriptGroup : (matchedCost > 0 ? { [gKey]: matchedCost } : {});
+    if (isPriced) {
+      activeGroups.add(gKey);
+      for (const [tg, tgUsd] of Object.entries(byTg)) {
+        activeGroups.add(tg);
+        matchedByTgroup[tg] = (matchedByTgroup[tg] || 0) + tgUsd;
+      }
+      fallbackByGroup[gKey] = (fallbackByGroup[gKey] || 0) + fallbackUsd;
+    }
+    rawRows[key] = {
+      gKey, w, matchedCalls, matchedCost, byTg, fallbackUsd, isPriced,
+      unpriced: unpriced && matchedCalls === 0, method: rowAttributionMethod(matchedCalls, remW, canFallback, unpriced),
+    };
   }
-  const alphas = {};
+  const tMAlpha = {}, fAlpha = {};
   let anyCapped = false;
-  for (const [gKey, rawSum] of Object.entries(groupRawSums)) {
+  for (const gKey of activeGroups) {
+    const tSum = matchedByTgroup[gKey] || 0, fSum = fallbackByGroup[gKey] || 0;
     const measured = metrics[gKey] ? metrics[gKey].measuredCostUsd : null;
-    const alpha = measured !== null && rawSum > 0 ? Math.min(1.0, measured / rawSum) : 1.0;
-    if (alpha < 1.0) anyCapped = true;
-    alphas[gKey] = alpha;
+    if (measured !== null) {
+      if (tSum > measured && tSum > 0) { tMAlpha[gKey] = measured / tSum; fAlpha[gKey] = fSum > 0 ? 0 : 1; }
+      else { tMAlpha[gKey] = 1; fAlpha[gKey] = fSum > 0 ? Math.min(1, Math.max(0, measured - tSum) / fSum) : 1; }
+    } else { tMAlpha[gKey] = 1; fAlpha[gKey] = 1; }
+    if (tMAlpha[gKey] < 1 || (fSum > 0 && fAlpha[gKey] < 1)) anyCapped = true;
   }
   let pricedSum = 0, hasPriced = false;
+  const activeMethods = new Set();
   for (const [key, entry] of Object.entries(rawRows)) {
-    const alpha = alphas[entry.gKey] !== undefined ? alphas[entry.gKey] : 1.0;
-    const est = entry.rawUsd !== null ? round6(entry.rawUsd * alpha) : null;
-    if (est !== null) { pricedSum += est; hasPriced = true; }
-    base.by_key[key] = { weighted_intervention_steps: entry.w, estimated_associated_model_cost_usd: est, budget_capped: alpha < 1.0, unpriced: entry.unpriced };
+    let est = null, capped = false;
+    if (entry.isPriced) {
+      let matchedEst = 0;
+      for (const [tg, tgUsd] of Object.entries(entry.byTg)) {
+        const ma = tMAlpha[tg] !== undefined ? tMAlpha[tg] : 1;
+        matchedEst += tgUsd * ma;
+        if (ma < 1) capped = true;
+      }
+      const fa = fAlpha[entry.gKey] !== undefined ? fAlpha[entry.gKey] : 1;
+      if (entry.fallbackUsd > 0 && fa < 1) capped = true;
+      est = round6(matchedEst + entry.fallbackUsd * fa);
+      pricedSum += est;
+      hasPriced = true;
+    }
+    if (entry.method !== "none" && entry.method !== "unpriced") activeMethods.add(entry.method);
+    base.by_key[key] = {
+      weighted_intervention_steps: entry.w, estimated_associated_model_cost_usd: est, budget_capped: capped,
+      unpriced: entry.unpriced, attribution_method: entry.method, matched_calls: entry.matchedCalls,
+      matched_cost_usd: Math.round(entry.matchedCost * 1e8) / 1e8,
+    };
   }
+  base.attribution_method = activeMethods.size === 0 ? (anyUnpriced ? "unpriced" : "none")
+    : activeMethods.size === 1 ? [...activeMethods][0] : "mixed_call_id_and_step_weighted";
+  base.matched_calls = totalMatchedCalls;
+  base.matched_cost_usd = Math.round(totalMatchedCost * 1e8) / 1e8;
   base.weighted_intervention_steps = round6(totalWeighted);
   base.estimated_associated_model_cost_usd = hasPriced ? round6(pricedSum) : null;
   base.budget_capped = anyCapped;
