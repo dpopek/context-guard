@@ -5,6 +5,8 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and [Sem
 
 ## [Unreleased]
 
+## [5.5.0] - 2026-12-02
+
 ### Added
 - **Call-joined attribution (`services/call_correlation.py`):** Join costs by `call_id`/`step_idx` with bounded `1/k` step fallback.
 - **Usage retention (`services/usage_retention.py`):** Seal old cursors and prune stale `seen_ids` while keeping `totals` and `by_day`.

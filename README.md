@@ -1,4 +1,4 @@
-# Context-Guard (v5.4.0)
+# Context-Guard (v5.5.0)
 
 Zero-prompt Policy API v1 platform, Read Ledger v2 (`range_trim`), reversible spooler, artifact unwrapper, budget advisor, Evidence Engine, Governor, and OTel exporter for **Antigravity**, **Claude Code**, **Cursor IDE**, and **OpenAI Codex** (`macOS`, `Linux`, `Windows`).
 
@@ -158,9 +158,9 @@ Enforced by `tests/test_module_boundaries.py` and `tests/test_version_source.py`
 Clone anywhere (`~/.gemini/config/plugins/context-guard` for Antigravity; `CONTEXT_GUARD_HOME` overrides):
 
 ```bash
-CG_DIR=~/tools/context-guard  # or unpack dist/context-guard-v5.4.0.zip
+CG_DIR=~/tools/context-guard  # or unpack dist/context-guard-v5.5.0.zip
 git clone https://github.com/dpopek/context-guard.git "$CG_DIR"
-python3 "$CG_DIR/bin/install_harnesses.py" --install  # hooks + advox.context-guard-statusbar-5.4.0
+python3 "$CG_DIR/bin/install_harnesses.py" --install  # hooks + advox.context-guard-statusbar-5.5.0
 python3 "$CG_DIR/bin/install_harnesses.py" --status   # also: --dry-run, --pack-source <dir>, --uninstall
 ```
 
