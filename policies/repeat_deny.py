@@ -101,16 +101,26 @@ def _snapshot_candidate_paths(snapshot: Any, cwd: str | None, ws_roots: Sequence
     return known
 
 
+_IGNORED_REPO_SEGMENTS: frozenset[str] = frozenset({
+    ".git", "node_modules", "__pycache__", ".venv", "venv",
+    ".pytest_cache", ".mypy_cache", ".ruff_cache", ".tox", ".nox",
+    ".cache", "dist", "build", "target", ".next", ".nuxt",
+})
+
+
 def _is_existing_git_repo_file(path_str: str) -> bool:
     try:
         if not os.path.isfile(path_str):
             return False
         cur = os.path.dirname(os.path.abspath(path_str))
+        segments: list[str] = []
         while cur:
-            if os.path.basename(cur) == ".git":
+            base = os.path.basename(cur)
+            if base == ".git":
                 return False
             if os.path.exists(os.path.join(cur, ".git")):
-                return True
+                return not any(seg in _IGNORED_REPO_SEGMENTS for seg in segments)
+            segments.append(base)
             parent = os.path.dirname(cur)
             if parent == cur:
                 break

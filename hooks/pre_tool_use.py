@@ -24,7 +24,7 @@ from hooks.policy_engine import (apply_overwrite_to_call, apply_policy_packs_wit
                                  run_pre_decision_hooks, verify_security_policies_post_transform)
 from hooks.read_planner import FOLLOWUP_TARGETED_MAX_LINES, FileReadOutcome, PlannedFileRead, commit_planned_file_read, plan_file_read_verdict  # noqa: E402 -- sys.path setup precedes local imports
 from hooks.session_lifecycle import invalidate_mutated_paths, prune_state_on_rewind, record_recent_edit, snapshot_recent_paths  # noqa: E402 -- sys.path setup precedes local imports
-from hooks.shell_parser import (cli_rewrite_rule_for, command_uses_rtk, extract_outline_pull_targets,  # noqa: E402 -- sys.path setup precedes local imports
+from hooks.shell_parser import (CLI_REWRITE_HEADER_CAPS, cli_rewrite_rule_for, command_uses_rtk, extract_outline_pull_targets,  # noqa: E402 -- sys.path setup precedes local imports
                                 extract_shell_read_targets, is_bounded_shell_read, is_outline_pull, rewrite_quiet_cli_flags)
 from hooks.state_store import (StatePersistenceError, advance_session_step, emit_json_and_sanitize_stdio,  # noqa: E402 -- sys.path setup precedes local imports
                                enqueue_pending_cli_rewrite, locked_state, outcomes_session_id, resolve_state_dir,
@@ -280,7 +280,7 @@ def evaluate_hook(payload: dict[str, Any], state_dir: str | None = None, cli_har
         if tool_name == "run_command":
             cmd_line = args.get("CommandLine")
             if not isinstance(cmd_line, str) or not cmd_line.strip(): return _allow(allow_dec, norm)
-            auto_step = advance_session_step(state_dir_path) if (norm.harness != "antigravity" and step_idx <= 0) else 0
+            auto_step = advance_session_step(state_dir_path, eff_cid or "") if (norm.harness != "antigravity" and step_idx <= 0) else 0
             cur_cmd_step = step_idx if step_idx > 0 else auto_step
             raw_cwd = args.get("Cwd")
             raw_c = raw_cwd.strip() if isinstance(raw_cwd, str) and raw_cwd.strip() not in ("", "/", "\\") else None
@@ -402,11 +402,12 @@ def evaluate_hook(payload: dict[str, Any], state_dir: str | None = None, cli_har
                             mod = _memoize_session_model(state_dir_path, norm, transcript_path, cur_cmd_step)
                             cli_step = cur_cmd_step or (1 if norm.harness != "antigravity" else 0)
                             cli_sig_val = compute_command_signature(orig_norm.original_tool_name or "Bash", cmd_line)
-                            def _queue_cli() -> None:
-                                with locked_state(state_dir_path) as txn:
-                                    if enqueue_pending_cli_rewrite(txn.state, call_id=eff_cid or "", cmd_sig=cli_sig_val, step=cli_step, rule=cli_rewrite_rule_for(cmd_line, rewritten)):
-                                        txn.dirty = True
-                            run_telemetry_safely(_queue_cli, context="cli_rewrite_queue")
+                            if (rule := cli_rewrite_rule_for(cmd_line, rewritten)) in CLI_REWRITE_HEADER_CAPS:
+                                def _queue_cli() -> None:
+                                    with locked_state(state_dir_path) as txn:
+                                        if enqueue_pending_cli_rewrite(txn.state, call_id=eff_cid or "", cmd_sig=cli_sig_val, step=cli_step, rule=rule):
+                                            txn.dirty = True
+                                run_telemetry_safely(_queue_cli, context="cli_rewrite_queue")
                             dispatch_direct_outcome(record_direct_outcome, norm.harness, mod, "cli_rewrite", "applied", outcomes_path, session_id=outcomes_sess_id, step_idx=cli_step, call_id=eff_cid)
                             if cli_sig_val: open_outcome_window(norm.harness, mod, "cli_rewrite", outcomes_sess_id, f"cli:{cli_sig_val}", cli_step, regret_window_steps=reg_win, ledger_path=outcomes_path, meta={"base_sig": cli_sig_val})
                         run_telemetry_safely(_rec_cli, context="cli_rewrites")
@@ -414,7 +415,7 @@ def evaluate_hook(payload: dict[str, Any], state_dir: str | None = None, cli_har
             return _allow(allow_dec, norm)
 
         def _correlate_other() -> None:
-            cur_s = step_idx if step_idx > 0 else (advance_session_step(state_dir_path) if norm.harness != "antigravity" else 0)
+            cur_s = step_idx if step_idx > 0 else (advance_session_step(state_dir_path, eff_cid or "") if norm.harness != "antigravity" else 0)
             revs_o: list[dict[str, Any]] = []
             if not _apply_spool_followup(outcomes_sess_id, orig_norm, cur_s, sp_dir_arg, outcomes_path) and _is_non_self_mcp(orig_norm):
                 record_spool_command_repeat(outcomes_sess_id, compute_command_signature(orig_norm.original_tool_name, orig_norm.original_tool_input), cur_s, ledger_path=outcomes_path, reversals_out=revs_o)

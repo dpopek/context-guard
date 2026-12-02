@@ -376,7 +376,13 @@ def apply_shadow_invalidation(
     inclusive_rewind: bool = True, full_compact: bool = False,
 ) -> None:
     """Invalidate shadow sessions/paths on edit, compaction, or rewind; only global compact resets spools."""
-    targets = [state["sessions"].get(session_id)] if session_id else list(state["sessions"].values())
+    if session_id and full_compact and "#sub:" not in session_id:
+        targets = [
+            s for k, s in state["sessions"].items()
+            if isinstance(k, str) and (k == session_id or k.startswith(f"{session_id}#sub:"))
+        ]
+    else:
+        targets = [state["sessions"].get(session_id)] if session_id else list(state["sessions"].values())
     for sess in (s for s in targets if isinstance(s, dict)):
         paths = sess.setdefault("paths", {})
         if not isinstance(paths, dict):

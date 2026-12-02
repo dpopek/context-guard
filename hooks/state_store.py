@@ -214,14 +214,22 @@ def pop_pending_cli_rewrite(
     return matched
 
 
-def advance_session_step(state_dir_path: Path) -> int:
-    """Increment and return `auto_step_seq` when `state_dir_path` already exists; 0 otherwise."""
+def advance_session_step(state_dir_path: Path, call_id: str = "") -> int:
+    """Increment and return `auto_step_seq` (and record `spool_call_steps`) when dir exists; 0 otherwise."""
     if not state_dir_path.is_dir():
         return 0
     try:
         with locked_state(state_dir_path, create=False) as txn:
             next_step = int(txn.state.get("auto_step_seq") or 0) + 1
             txn.state["auto_step_seq"] = next_step
+            if isinstance(call_id, str) and call_id:
+                raw_scs = txn.state.get("spool_call_steps")
+                scs = {k: v for k, v in raw_scs.items() if isinstance(k, str) and _is_int(v)} if isinstance(raw_scs, dict) else {}
+                scs.pop(call_id, None)
+                if len(scs) >= 32:
+                    scs = dict(list(scs.items())[-31:])
+                scs[call_id] = next_step
+                txn.state["spool_call_steps"] = scs
             txn.dirty = True
             return next_step
     except OSError as exc:

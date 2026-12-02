@@ -757,8 +757,8 @@ def _extract_segment_writes(clean_seg: str, hd_bodies: list[str], piped_hd: list
             found.extend((resolve_path_with_roots(p, cwd, ws_roots), "inline_or_redir") for p in pos)
         codes = list(vals.get(cflag, []) + vals.get("--eval", []) + vals.get("-E", [])) + ((hd_bodies + piped_hd) if (not pos or pos[0] == "-") else [])
         found.extend((resolve_path_with_roots(t, cwd, ws_roots), "inline_or_redir") for c in codes for t in _extract_inline_code_targets(c, lang))
-    elif cmd in ("cp", "mv", "install", "patch", "git"):
-        paths = _extract_cp_mv_install(cmd, args, cwd, ws_roots) if cmd in ("cp", "mv", "install") else (_extract_patch_targets if cmd == "patch" else _extract_git_cli_targets)(args, cwd, ws_roots, hd_bodies + piped_hd)
+    elif cmd in ("cp", "mv", "install", "ln", "patch", "git"):
+        paths = _extract_cp_mv_install(cmd, args, cwd, ws_roots) if cmd in ("cp", "mv", "install", "ln") else (_extract_patch_targets if cmd == "patch" else _extract_git_cli_targets)(args, cwd, ws_roots, hd_bodies + piped_hd)
         found.extend((p, "cli_mutation") for p in paths)
     elif cmd == "dd":
         found.extend((resolve_path_with_roots(t[3:], cwd, ws_roots), "cli_mutation") for t in args if t.startswith("of=") and t[3:] not in _NON_FILE_TARGETS)

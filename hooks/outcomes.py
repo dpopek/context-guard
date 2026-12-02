@@ -131,15 +131,19 @@ def _real(p: str) -> str:
 
 def _reconcile_windows(
     session_id: str, pred: Callable[[str, str, dict[str, Any]], WindowAction], *,
-    ledger_path: Path | None = None, step_idx: int | None = None,
+    ledger_path: Path | None = None, step_idx: int | None = None, include_subagents: bool = False,
 ) -> bool:
     if not (ledger_path or DEFAULT_OUTCOMES_PATH).is_file():
         return False
+    sub_prefix = f"{session_id}#sub:" if (include_subagents and "#sub:" not in session_id) else ""
 
     def _step(st: dict[str, Any], _key: str) -> bool:
         mutated = False
         for wk in list(st["open_windows"]):
-            if not isinstance((w := st["open_windows"].get(wk)), dict) or w.get("session_id") != session_id:
+            if not isinstance((w := st["open_windows"].get(wk)), dict):
+                continue
+            w_sess = w.get("session_id")
+            if w_sess != session_id and not (sub_prefix and isinstance(w_sess, str) and w_sess.startswith(sub_prefix)):
                 continue
             if step_idx is not None and step_idx > 0 and step_idx > int(w.get("expires_step", 0)):
                 continue
@@ -230,7 +234,7 @@ def open_outcome_window(
 
 def close_outcome_windows(session_id: str, current_step: int | None = None, *, force_all: bool = False, rewind_step: int | None = None, ledger_path: Path | None = None) -> None:
     """Close expired, compacted, rewound, or ended windows into none/none/observed."""
-    _reconcile_windows(session_id, lambda _wp, _k, w: WindowAction("resolve", ("none", "none", "observed")) if should_close_outcome_window(w, current_step, force_all, rewind_step) else WindowAction("keep"), ledger_path=ledger_path)
+    _reconcile_windows(session_id, lambda _wp, _k, w: WindowAction("resolve", ("none", "none", "observed")) if should_close_outcome_window(w, current_step, force_all, rewind_step) else WindowAction("keep"), ledger_path=ledger_path, include_subagents=force_all)
 
 
 def consume_outcome_windows(session_id: str, target_paths: tuple[str, ...] | list[str] | str, *, kind: str | None = None, ledger_path: Path | None = None) -> None:

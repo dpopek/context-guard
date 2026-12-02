@@ -665,7 +665,8 @@ def scan_antigravity_jsonl_delta(
             current_offset += len(raw_line)
             has_core = b"CHECKPOINT" in raw_line or b"<SYSTEM_MESSAGE>" in raw_line or b"<USER_REQUEST>" in raw_line
             has_met = collect_metrics and (
-                b"PLANNER_RESPONSE" in raw_line or b"Plan mode is " in raw_line or b"<USER_SETTINGS_CHANGE>" in raw_line
+                b"PLANNER_RESPONSE" in raw_line or b"Plan mode is " in raw_line
+                or b"<USER_SETTINGS_CHANGE>" in raw_line or b'"assistant"' in raw_line
             )
             if not has_core and not has_met:
                 continue
@@ -714,6 +715,7 @@ def fold_antigravity_step_metrics(
         raw_events,
         key=lambda m: (m.step_index is None, m.step_index if m.step_index is not None else 0, m.record_type == "PLANNER_RESPONSE"),
     )
+    prev_ctrl_step = max_ctrl_step
     seen_ctrl: set[tuple[int, str]] = set()
     for m in events:
         if m.record_type == "PLANNER_RESPONSE":
@@ -735,7 +737,7 @@ def fold_antigravity_step_metrics(
             continue
         if m.step_index is not None:
             ctrl_key = (m.step_index, m.record_type)
-            if m.step_index <= max_ctrl_step or ctrl_key in seen_ctrl:
+            if m.step_index <= prev_ctrl_step or ctrl_key in seen_ctrl:
                 continue
             seen_ctrl.add(ctrl_key)
             max_ctrl_step = max(max_ctrl_step, m.step_index)

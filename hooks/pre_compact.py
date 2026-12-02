@@ -21,6 +21,7 @@ from hooks.session_lifecycle import apply_compaction_boundary  # noqa: E402
 from hooks.state_store import (  # noqa: E402
     emit_json_and_sanitize_stdio,
     locked_state,
+    outcomes_session_id,
     resolve_state_dir,
     state_file_in,
 )
@@ -35,14 +36,15 @@ def handle_pre_compact(
     if not isinstance(payload, dict):
         return {}
     sess_id = str(payload.get("session_id") or payload.get("conversation_id") or payload.get("conversationId") or "default")
+    eff_sess = outcomes_session_id(payload, sess_id)
     try:
         sp = shadow_path_for(state_dir)
         if (sp or DEFAULT_SHADOW_PATH).is_file():
-            invalidate_shadow_ledger(session_id=sess_id, full_compact=True, shadow_path=sp)
+            invalidate_shadow_ledger(session_id=eff_sess, full_compact=True, shadow_path=sp)
     except (OSError, ValueError, TypeError) as exc:
         warn(f"pre_compact shadow reset skipped: {type(exc).__name__}: {exc}")
     try:
-        close_outcome_windows(sess_id, force_all=True, ledger_path=ledger_path_for(state_dir))
+        close_outcome_windows(eff_sess, force_all=True, ledger_path=ledger_path_for(state_dir))
     except (OSError, ValueError, TypeError) as exc:
         warn(f"pre_compact outcomes close skipped: {type(exc).__name__}: {exc}")
 

@@ -18,8 +18,9 @@ def handle_session_end(payload: dict[str, Any], state_dir: str | None = None) ->
     if not isinstance(payload, dict):
         return {}
     sess_id = str(payload.get("session_id") or payload.get("conversation_id") or payload.get("conversationId") or "default")
+    eff_sess = state_store.outcomes_session_id(payload, sess_id)
     try:
-        close_outcome_windows(sess_id, force_all=True, ledger_path=ledger_path_for(state_dir))
+        close_outcome_windows(eff_sess, force_all=True, ledger_path=ledger_path_for(state_dir))
     except (OSError, ValueError, TypeError) as exc:
         warn(f"session_end outcomes cleanup skipped: {type(exc).__name__}: {exc}")
     state_snapshot: dict[str, Any] | None = None
