@@ -601,7 +601,7 @@ def test_classify_pre_tool_spool_followup_cli_mcp_and_direct_reads(tmp_path: Pat
     assert mcp_sl is not None and mcp_sl["kind"] == "slice" and mcp_sl["requested_lines"] == 80
 
     direct_full = classify_pre_tool_spool_followup("Read", {"file_path": str(blob_path)}, workspace_root=repo, spool_dir=spool_dir)
-    assert direct_full == {"spool_id": sid, "kind": "direct_read", "recovery": "full", "regret": "suspected", "evidence": "observed", "requested_lines": None}
+    assert direct_full == {"spool_id": sid, "kind": "direct_read", "recovery": "full", "regret": "confirmed", "evidence": "observed", "requested_lines": None}
 
     direct_part = classify_pre_tool_spool_followup("Read", {"file_path": str(blob_path), "limit": 40}, workspace_root=repo, spool_dir=spool_dir)
     assert direct_part is not None and direct_part["recovery"] == "targeted" and direct_part["regret"] == "none"

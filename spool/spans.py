@@ -5,15 +5,22 @@ from __future__ import annotations
 from datetime import datetime
 import hashlib
 import json
+import math
 import os
 from pathlib import Path
 import re
 import stat
 import sys
-from typing import Any, Mapping, Sequence
+from typing import Any, Mapping, NamedTuple, Sequence
 
-from core.platform_io import check_unsafe_link
+from core.contracts import OutcomeWindow
+from core.platform_io import check_unsafe_link, coerce_float, coerce_int, now_iso
 
+OUTCOMES_SCHEMA_VERSION, STEP_LEDGER_MAX_ENTRIES, ARCHIVED_STEP_KEYS_MAX = 4, 128, 512
+RECOVERY_KEYS = ("none", "targeted", "full", "pending_or_unknown")
+REGRET_KEYS = ("none", "suspected", "confirmed", "unknown")
+EVIDENCE_KEYS = ("observed", "heuristic", "replay", "causal_ab")
+OUTCOMES_DIM_KEYS = (("recovery", RECOVERY_KEYS), ("regret", REGRET_KEYS), ("evidence", EVIDENCE_KEYS))
 _SPOOL_ID_RE = re.compile(r"^sp_[0-9a-f]{12}$")
 _SPOOL_ID_TOKEN_RE = re.compile(r"\b(sp_[0-9a-f]{12})\b")
 _BLOB_TOKEN_RE = re.compile(r"(sp_[0-9a-f]{12})\.txt(?![A-Za-z0-9_])")
@@ -585,14 +592,31 @@ def mark_spool_followup_request_in_state(
     return True
 
 
+class SpoolWindowResolution(NamedTuple):
+    """Resolved or cleared `output_spool` window state and credit-reversal metadata."""
+
+    win_key: str
+    recovery: str
+    regret: str
+    saved_bytes: int = 0
+    harness: str = ""
+
+
+def spool_window_reversal_meta(win: Mapping[str, Any]) -> tuple[int, str]:
+    """Extract `(saved_bytes, harness)` from an `output_spool` window mapping."""
+    raw_wm = win.get("meta")
+    wm: Mapping[str, Any] = raw_wm if isinstance(raw_wm, Mapping) else {}
+    raw_sb = wm.get("saved_bytes")
+    saved_bytes = int(raw_sb) if isinstance(raw_sb, int) and not isinstance(raw_sb, bool) and raw_sb > 0 else 0
+    raw_h = wm.get("harness")
+    harness = raw_h.strip() if isinstance(raw_h, str) and raw_h.strip() else (str(win.get("key") or "").split("|", 1)[0] or "unknown")
+    return saved_bytes, harness
+
+
 def resolve_spool_window_in_state(
-    open_wins: dict[str, Any],
-    session_id: str,
-    call_id: str,
-    succeeded: bool,
-    spool_id: str = "",
-) -> tuple[str, str, str] | None:
-    """Resolve or clear one pending `output_spool` window; returns `(win_key, rec, reg)` on resolution."""
+    open_wins: dict[str, Any], session_id: str, call_id: str, succeeded: bool, spool_id: str = "",
+) -> SpoolWindowResolution | None:
+    """Resolve or clear one pending `output_spool` window; returns `SpoolWindowResolution` on change."""
     cands = open_wins if call_id else {
         k: v for k, v in open_wins.items()
         if isinstance(v, Mapping) and isinstance((m := v.get("meta")), Mapping) and "p_rec" in m and not m.get("p_cid")
@@ -601,6 +625,165 @@ def resolve_spool_window_in_state(
         return None
     if succeeded:
         w = open_wins.pop(wk)
-        wm = w.get("meta") if isinstance(w.get("meta"), Mapping) else {}
-        return str(w["key"]), str(wm.get("p_rec") or "targeted"), str(wm.get("p_reg") or "none")
-    return ("", "", "") if clear_pending_followup_meta(open_wins[wk]) else None
+        raw_wm = w.get("meta")
+        wm: Mapping[str, Any] = raw_wm if isinstance(raw_wm, Mapping) else {}
+        saved_bytes, harness = spool_window_reversal_meta(w)
+        return SpoolWindowResolution(str(w["key"]), str(wm.get("p_rec") or "targeted"), str(wm.get("p_reg") or "none"), saved_bytes, harness)
+    return SpoolWindowResolution("", "", "", 0, "") if clear_pending_followup_meta(open_wins[wk]) else None
+
+
+def nni_int(val: Any) -> int:
+    """Coerce `val` to a non-negative integer."""
+    return max(0, coerce_int(val))
+
+
+def _imap(raw: Any) -> dict[str, int]:
+    return {k: nni_int(v) for k, v in raw.items() if isinstance(k, str)} if isinstance(raw, Mapping) else {}
+
+
+def default_outcome_row() -> dict[str, Any]:
+    """Return a clean initialized Schema v4 per-key outcomes row."""
+    return {
+        "total": 0, "applied": 0, "weighted_turns": 0.0, "archived_weighted_turns": 0.0,
+        **{d: {k: 0 for k in ks} for d, ks in OUTCOMES_DIM_KEYS},
+    }
+
+
+def default_outcomes_dict() -> dict[str, Any]:
+    """Return a clean initialized Schema v4 outcomes ledger dictionary."""
+    return {
+        "schema_version": OUTCOMES_SCHEMA_VERSION, "updated_at": now_iso(), "by_key": {}, "step_ledger": {},
+        "archived_max_step_by_session": {}, "archived_step_keys": [], "open_windows": {},
+        "unattributed_anon": {"total": 0, "by_key": {}}, "late_unattributed": {"total": 0, "by_key": {}},
+    }
+
+
+def normalise_outcome_row(src: Mapping[str, Any], v3: bool = False) -> dict[str, Any]:
+    """Normalize one Schema v3 or v4 outcomes row safely."""
+    row = default_outcome_row()
+    row["total"], row["applied"] = nni_int(src.get("total")), nni_int(src.get("applied"))
+    if v3:
+        targ, full = nni_int(src.get("targeted_followup")), nni_int(src.get("full_bypass")) + nni_int(src.get("shell_bypass"))
+        row["recovery"]["targeted"], row["recovery"]["full"] = targ, full
+        row["regret"]["unknown"], row["regret"]["suspected"] = targ, full
+        row["evidence"]["heuristic"], row["legacy_v3"] = targ + full, True
+        return row
+    for dim, keys in OUTCOMES_DIM_KEYS:
+        if isinstance((rd := src.get(dim)), Mapping):
+            row[dim] = {k: nni_int(rd.get(k)) for k in keys}
+    for wk in ("archived_weighted_turns", "weighted_turns"):
+        row[wk] = round(max(0.0, coerce_float(src.get(wk))), 6)
+    return {**row, "legacy_v3": True} if src.get("legacy_v3") else row
+
+
+def recompute_weighted_turns(state: dict[str, Any]) -> None:
+    """Recompute active plus archived fractional weighted turns across `by_key`."""
+    active: dict[str, float] = {}
+    for evs in state["step_ledger"].values():
+        share = 1.0 / len(evs) if evs else 0.0
+        for item in evs:
+            active[item["key"]] = active.get(item["key"], 0.0) + share
+    for key, row in state["by_key"].items():
+        row["weighted_turns"] = round(coerce_float(row.get("archived_weighted_turns")) + active.get(key, 0.0), 6)
+
+
+def clean_trimmed_spans(raw: Any) -> list[list[int]]:
+    """Normalize up to 8 valid 1-based inclusive `[start, end]` trimmed line spans."""
+    if not isinstance(raw, (list, tuple)):
+        return []
+    out: list[list[int]] = []
+    for it in raw:
+        if (isinstance(it, (list, tuple)) and len(it) >= 2
+                and isinstance(it[0], int) and not isinstance(it[0], bool)
+                and isinstance(it[1], int) and not isinstance(it[1], bool) and 0 < it[0] <= it[1]):
+            out.append([int(it[0]), int(it[1])])
+    return out[:8]
+
+
+def clean_outcome_meta(meta: Any) -> dict[str, Any]:
+    """Sanitize up to 8 bounded scalar/span metadata entries on an open outcome window."""
+    if not isinstance(meta, Mapping):
+        return {}
+    cleaned: dict[str, Any] = {}
+    for k, v in meta.items():
+        if not isinstance(k, str) or not k:
+            continue
+        if k == "trimmed_spans":
+            if (spans := clean_trimmed_spans(v)):
+                cleaned[k] = spans
+        elif isinstance(v, (bool, int, str)):
+            cleaned[k] = v[:160] if isinstance(v, str) else v
+        elif isinstance(v, float) and math.isfinite(v):
+            cleaned[k] = v
+        if len(cleaned) >= 8:
+            break
+    return cleaned
+
+
+def normalise_outcomes_ledger(raw: Any) -> dict[str, Any]:
+    """Normalize a decoded Schema v3/v4 outcomes JSON object into Schema v4 defaults."""
+    base = default_outcomes_dict()
+    if not isinstance(raw, dict) or (ver := raw.get("schema_version")) not in (3, OUTCOMES_SCHEMA_VERSION):
+        return base
+    base["updated_at"] = ua if isinstance((ua := raw.get("updated_at")), str) and ua else base["updated_at"]
+    if isinstance((rbk := raw.get("by_key")), dict):
+        base["by_key"] = {str(k): normalise_outcome_row(v, ver == 3) for k, v in rbk.items() if isinstance(k, str) and isinstance(v, dict)}
+    if ver == 3:
+        return base
+    for sk, evs in rs.items() if isinstance((rs := raw.get("step_ledger")), dict) else ():
+        if isinstance(sk, str) and ":" in sk and isinstance(evs, list):
+            if d := {
+                e: {"event_id": e, "key": k} for it in evs
+                if isinstance(it, dict) and isinstance((e := it.get("event_id")), str) and e and isinstance((k := it.get("key")), str)
+            }:
+                base["step_ledger"][sk] = list(d.values())
+    base["archived_max_step_by_session"] = {s: v for s, v in _imap(raw.get("archived_max_step_by_session")).items() if v > 0}
+    if isinstance((ak := raw.get("archived_step_keys")), list):
+        base["archived_step_keys"] = [x for x in ak if isinstance(x, str)][-ARCHIVED_STEP_KEYS_MAX:]
+    if isinstance((ow := raw.get("open_windows")), dict):
+        for wk, wv in ow.items():
+            if isinstance(wk, str) and isinstance(wv, dict) and (p := OutcomeWindow.from_dict(wv, legacy_key=wk)):
+                base["open_windows"][wk] = OutcomeWindow(
+                    p.session_id, p.key, p.target_path, p.kind, p.step_idx, p.expires_step, clean_outcome_meta(p.meta)
+                ).to_dict()
+    for bn in ("unattributed_anon", "late_unattributed"):
+        if isinstance((rb := raw.get(bn)), Mapping):
+            base[bn] = {"total": nni_int(rb.get("total")), "by_key": _imap(rb.get("by_key"))}
+    if base["step_ledger"]:
+        recompute_weighted_turns(base)
+    return base
+
+
+def evict_step_ledger(
+    state: dict[str, Any],
+    max_entries: int = STEP_LEDGER_MAX_ENTRIES,
+    max_archived_keys: int = ARCHIVED_STEP_KEYS_MAX,
+) -> None:
+    """Evict oldest step-ledger entries while archiving fractional weights and max step watermarks."""
+    steps, ak = state["step_ledger"], state["archived_step_keys"]
+    while len(steps) > max_entries:
+        old_evs = steps.pop((old_key := next(iter(steps))))
+        share = 1.0 / len(old_evs) if old_evs else 0.0
+        for item in old_evs:
+            r = state["by_key"].setdefault(item["key"], default_outcome_row())
+            r["archived_weighted_turns"] = round(coerce_float(r.get("archived_weighted_turns")) + share, 6)
+        sess, _, step_s = old_key.rpartition(":")
+        if sess and step_s.isdigit() and (step_int := int(step_s)) > 0:
+            state["archived_max_step_by_session"][sess] = max(nni_int(state["archived_max_step_by_session"].get(sess)), step_int)
+            if old_key not in ak:
+                ak.append(old_key)
+                del ak[: max(0, len(ak) - max_archived_keys)]
+
+
+def trim_window_overlaps(meta: Any, req_start: int, req_end: int | None, is_bypass: bool) -> bool:
+    """Return True when a bypass or `[req_start, req_end]` read overlaps a recorded `range_trim` span."""
+    if is_bypass:
+        return True
+    if not isinstance(meta, Mapping):
+        return False
+    spans = clean_trimmed_spans(meta.get("trimmed_spans"))
+    ts, te = meta.get("trimmed_start"), meta.get("trimmed_end")
+    if isinstance(ts, int) and not isinstance(ts, bool) and isinstance(te, int) and not isinstance(te, bool):
+        spans.append([ts, te])
+    r_lo = max(1, int(req_start))
+    return any(s[1] >= s[0] > 0 and r_lo <= s[1] and (req_end is None or req_end == -1 or int(req_end) >= s[0]) for s in spans)

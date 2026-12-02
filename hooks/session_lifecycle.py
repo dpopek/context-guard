@@ -3,13 +3,14 @@
 from __future__ import annotations
 
 import os
-from typing import Any, Iterable
+from typing import Any, Iterable, Mapping
 
 from hooks.state_store import filter_reads
 
 PENDING_READ_TTL_SECONDS = 3600.0
 MAX_PENDING_READS_PER_FILE = 32
 COMPLETED_READ_IDS_MAX = 128
+RECENT_PATHS_MAX = 64
 
 _LEGACY_FALLBACK_KEYS: tuple[str, ...] = ("gitlab_fallback_allowed", "bq_raw_fallback_allowed")
 _TRANSIENT_POLICY_KEYS: tuple[str, ...] = (*_LEGACY_FALLBACK_KEYS, "policy_state")
@@ -50,6 +51,68 @@ def record_completed_read_id(entry: dict[str, Any], call_id: str, tier: int, cre
     completed: dict[str, Any] = dict(raw) if isinstance(raw, dict) else {}
     completed[call_id] = {"tier": tier, "credited": credited}
     entry["completed_read_ids"] = _trim_fifo(completed, COMPLETED_READ_IDS_MAX)
+
+
+def _canon_path(raw_path: str) -> str:
+    try:
+        return os.path.realpath(cl) if isinstance(raw_path, str) and (cl := raw_path.strip()) else ""
+    except OSError:
+        return raw_path.strip() if isinstance(raw_path, str) else ""
+
+
+def _recent_paths_map(state: dict[str, Any]) -> dict[str, dict[str, Any]]:
+    raw = state.get("recent_paths")
+    recent = {k: dict(v) for k, v in raw.items() if isinstance(k, str) and k and isinstance(v, Mapping)} if isinstance(raw, Mapping) else {}
+    state["recent_paths"] = recent
+    return recent
+
+
+def mark_recent_read(state: dict[str, Any], raw_path: str, step: int = 0) -> bool:
+    """Record a confirmed Read canonical path into bounded FIFO `state['recent_paths']` (max 64)."""
+    if not (canon := _canon_path(raw_path)):
+        return False
+    recent = _recent_paths_map(state)
+    rec = dict(recent.pop(canon, {}))
+    rec["last_read_step"] = max(_int_or_zero(rec.get("last_read_step")), max(0, _int_or_zero(step)))
+    recent[canon] = rec
+    _trim_fifo(recent, RECENT_PATHS_MAX)
+    return True
+
+
+def record_recent_edit(state: dict[str, Any], targets: Iterable[str], step: int = 0, *, phase: str = "pre") -> bool:
+    """Update `recent_paths` edit phase: `'pre'` (`pending_edit_step`), `'ok'` (`last_edit_ok_step`), or `'fail'`."""
+    if phase not in ("pre", "ok", "fail"):
+        return False
+    recent, eff_step, mutated = _recent_paths_map(state), max(1, _int_or_zero(step)), False
+    for raw_path in targets:
+        if not (canon := _canon_path(raw_path)):
+            continue
+        rec = dict(recent.pop(canon, {}))
+        if phase == "pre":
+            rec["pending_edit_step"] = eff_step
+        else:
+            rec.pop("pending_edit_step", None)
+            if phase == "ok":
+                rec.pop("last_edit_failure_step", None)
+                rec["last_edit_ok_step"] = eff_step
+            else:
+                rec["last_edit_failure_step"] = eff_step
+        recent[canon], mutated = rec, True
+    if mutated:
+        _trim_fifo(recent, RECENT_PATHS_MAX)
+    return mutated
+
+
+def snapshot_recent_paths(state: Mapping[str, Any]) -> dict[str, tuple[str, ...]]:
+    """Return `tracked_files` and `edit_bypass_candidates` tuples for `_snapshot_session_state`."""
+    raw_recent, raw_files = state.get("recent_paths"), state.get("files")
+    recent = {k: v for k, v in raw_recent.items() if isinstance(k, str) and k and isinstance(v, Mapping)} if isinstance(raw_recent, Mapping) else {}
+    candidates = tuple(
+        k for k, rec in recent.items()
+        if _int_or_zero(rec.get("pending_edit_step")) > 0 or _int_or_zero(rec.get("last_edit_failure_step")) > _int_or_zero(rec.get("last_edit_ok_step"))
+    )
+    extra = [k for k in (raw_files if isinstance(raw_files, Mapping) else ()) if isinstance(k, str) and k and k not in recent]
+    return {"tracked_files": (*recent, *extra), "edit_bypass_candidates": candidates}
 
 
 def invalidate_mutated_paths(state: dict[str, Any], targets: Iterable[str]) -> bool:
@@ -111,6 +174,8 @@ def prune_state_on_rewind(state: dict[str, Any], current_step: int, inclusive: b
     if current_step == 0:
         if _pop_keys(state, _LEGACY_FALLBACK_KEYS):
             mutated = True
+        if state.pop("recent_paths", None) is not None:
+            mutated = True
         if isinstance((files_map := state.get("files")), dict):
             for entry in files_map.values():
                 if isinstance(entry, dict) and entry.pop("completed_read_ids", None) is not None:
@@ -123,6 +188,7 @@ def apply_compaction_boundary(state: dict[str, Any], checkpoint_step: int | None
     _pop_keys(state, _TRANSIENT_POLICY_KEYS)
     if checkpoint_step is None:
         state["files"] = {}
+        state.pop("recent_paths", None)
         state["last_compact_warn_step"] = 0
         return
     state["last_checkpoint_step"] = checkpoint_step

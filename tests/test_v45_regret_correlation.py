@@ -205,7 +205,7 @@ def test_output_spool_full_read_above_200_lines_and_80_pct_resolves_suspected_re
     _bash_pre(sd, "sf1", f"cg-spool slice {sid_f1} --start 1 --limit 250", "f2", cwd=tmp_path)
     _bash_post(sd, "sf1", f"cg-spool slice {sid_f1} --start 1 --limit 250", '{"ok": true}', "f2", cwd=tmp_path)
 
-    # Suspected Case B: direct unbounded Read of sp_<id>.txt -> full/suspected/observed
+    # Confirmed Case B: direct unbounded Read of sp_<id>.txt -> full/confirmed/observed
     _bash_pre(sd, "sf2", "pytest t3", "f3", cwd=tmp_path)
     sid_f2 = _extract_spool_id(_bash_post(sd, "sf2", "pytest t3", _big_lines(250, "f2"), "f3", cwd=tmp_path))
     blob_f2 = spool_dir / f"{sid_f2}.txt"
@@ -226,7 +226,8 @@ def test_output_spool_full_read_above_200_lines_and_80_pct_resolves_suspected_re
     assert row["recovery"]["targeted"] == 1
     assert row["recovery"]["full"] == 2
     assert row["regret"]["none"] == 1
-    assert row["regret"]["suspected"] == 2
+    assert row["regret"]["suspected"] == 1
+    assert row["regret"]["confirmed"] == 1
     assert row["evidence"]["observed"] == 3
 
 
@@ -248,12 +249,12 @@ def test_output_spool_command_repeat_without_edit_resolves_confirmed_regret(
     _bash_pre(sd, "sr", "pytest tests/", "r1", cwd=tmp_path)
     _extract_spool_id(_bash_post(sd, "sr", "pytest tests/", _big_lines(260, "rep"), "r1", cwd=tmp_path))
 
-    # Step 2 (no intervening edit): repeating `pytest tests/` resolves output_spool as full/suspected/observed
+    # Step 2 (no intervening edit): repeating `pytest tests/` resolves output_spool as full/confirmed/observed
     _bash_pre(sd, "sr", "pytest tests/", "r2", cwd=tmp_path)
     spool_row = _spool_row(sd, "output_spool")
     assert spool_row["recovery"]["full"] == 1
-    assert spool_row["regret"]["suspected"] == 1
-    assert spool_row["regret"]["confirmed"] == 0
+    assert spool_row["regret"]["suspected"] == 0
+    assert spool_row["regret"]["confirmed"] == 1
     assert spool_row["evidence"]["observed"] == 1
     assert not any(w["key"].endswith("|output_spool") for w in read_outcomes_ledger(sd)["open_windows"].values())
 
@@ -280,8 +281,8 @@ def test_output_spool_command_repeat_without_edit_resolves_confirmed_regret(
         state_dir=str(sd),
         cli_harness="claude",
     )
-    assert _spool_row(sd, "output_spool")["regret"]["suspected"] == 2
-    assert _spool_row(sd, "output_spool")["regret"]["confirmed"] == 0
+    assert _spool_row(sd, "output_spool")["regret"]["suspected"] == 0
+    assert _spool_row(sd, "output_spool")["regret"]["confirmed"] == 2
 
 
 def test_edit_clears_cmd_sig_preventing_false_regret_while_preserving_later_slice_recovery(
@@ -348,8 +349,8 @@ def test_cli_rewrite_verbose_override_regret_and_edit_clear(
     assert "updatedInput" not in (d2.get("hookSpecificOutput") or {})
     cli_row = _spool_row(sd, "cli_rewrite")
     assert cli_row["recovery"]["full"] == 1
-    assert cli_row["regret"]["suspected"] == 1
-    assert cli_row["regret"]["confirmed"] == 0
+    assert cli_row["regret"]["suspected"] == 0
+    assert cli_row["regret"]["confirmed"] == 1
     assert cli_row["evidence"]["observed"] == 1
 
     # Case B: Edit clears cli_rewrite window with none/none so a subsequent verbose run records zero additional regret
@@ -360,8 +361,8 @@ def test_cli_rewrite_verbose_override_regret_and_edit_clear(
     assert read_outcomes_ledger(sd)["open_windows"] == {}
     _bash_pre(sd, "sv2", "pytest --verbose tests/", "v6", cwd=tmp_path)
     cli_after = _spool_row(sd, "cli_rewrite")
-    assert cli_after["regret"]["suspected"] == 1
-    assert cli_after["regret"]["confirmed"] == 0
+    assert cli_after["regret"]["suspected"] == 0
+    assert cli_after["regret"]["confirmed"] == 1
     assert cli_after["regret"]["none"] == 1
 
 
