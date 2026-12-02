@@ -9,6 +9,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Mapping
 
+from core.contracts import normalize_read_confirm_policy
 from core.platform_io import warn
 
 DEFAULT_USER_CONFIG_PATH = Path.home() / ".config" / "context-guard" / "config.json"
@@ -24,6 +25,7 @@ REQUIRED_CONFIG_KEYS: tuple[str, ...] = (
 READ_CONFIRM_POLICIES: frozenset[str] = frozenset({"strict", "bounded"})
 OPTIMIZER_MODES: frozenset[str] = frozenset({"active", "shadow", "off"})
 CLI_REWRITE_MODES: frozenset[str] = frozenset({"auto", "force", "shadow", "off"})
+SHELL_EDIT_GUARD_MODES: frozenset[str] = frozenset({"off", "shadow", "warn", "active", "block"})
 INTEGRATION_MODES: frozenset[str] = frozenset({"active", "off"})
 SPOOL_ISOLATION_MODES: frozenset[str] = frozenset({"workspace", "session", "global"})
 DEFAULT_MAX_SPOOL_ENTRY_BYTES = 4 * 1024 * 1024
@@ -161,6 +163,7 @@ def default_runtime_config() -> dict[str, Any]:
             "auto_outline": "active",
             "cli_rewrites": "auto",
             "output_spool": "off",
+            "shell_edit_guard": "off",
         },
         "integrations": {
             "atlassian_twg": "off",
@@ -215,8 +218,8 @@ def load_runtime_config(config_path: Path | None = None) -> dict[str, Any]:
     if raw is None:
         return {**defaults, "config_path": str(eff_path)}
 
-    read_policy_raw = raw.get("read_confirm_policy", "strict")
-    if not isinstance(read_policy_raw, str) or read_policy_raw not in READ_CONFIRM_POLICIES:
+    read_policy = normalize_read_confirm_policy(raw.get("read_confirm_policy", "strict"), KNOWN_HARNESSES)
+    if read_policy is None:
         return {**defaults, "config_path": str(eff_path), "config_error": "invalid 'read_confirm_policy'"}
 
     opt_out = dict(defaults["optimizers"])
@@ -235,6 +238,11 @@ def load_runtime_config(config_path: Path | None = None) -> dict[str, Any]:
             if not isinstance(cval, str) or cval not in CLI_REWRITE_MODES:
                 return {**defaults, "config_path": str(eff_path), "config_error": "invalid 'optimizers.cli_rewrites'"}
             opt_out["cli_rewrites"] = cval
+        if "shell_edit_guard" in raw_opts:
+            sval = raw_opts["shell_edit_guard"]
+            if not isinstance(sval, str) or sval not in SHELL_EDIT_GUARD_MODES:
+                return {**defaults, "config_path": str(eff_path), "config_error": "invalid 'optimizers.shell_edit_guard'"}
+            opt_out["shell_edit_guard"] = sval
 
     int_out = dict(defaults["integrations"])
     raw_ints = raw.get("integrations")
@@ -289,7 +297,7 @@ def load_runtime_config(config_path: Path | None = None) -> dict[str, Any]:
         return {**defaults, "config_path": str(eff_path), "config_error": gov_err}
 
     out: dict[str, Any] = {
-        "read_confirm_policy": read_policy_raw,
+        "read_confirm_policy": read_policy,
         "optimizers": opt_out,
         "integrations": int_out,
         "regret_window_steps": regret_raw,

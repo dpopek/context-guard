@@ -6,13 +6,13 @@ import os
 import re
 
 from core.shell_lexer import (
-    first_pipeline_segment, first_statement, normalize_cmd_basename, split_leading_cd_prefix,
-    split_pipeline, split_shell_segments, strip_command_wrappers, tokenize_shell_segment, unquoted_text,
+    effective_cwd, first_pipeline_segment, first_statement, is_sed_in_place, normalize_cmd_basename,
+    resolve_shell_targets, rewrite_standard_cli_flags, split_leading_cd_prefix, split_pipeline,
+    split_shell_segments, strip_command_wrappers, tokenize_shell_segment, unquoted_text,
 )
 
 _SHELL_CHAIN_OPERATORS = (";", "&&", "||", "|", "\n", "`", "$(")
 _SHELL_REDIRECTION_OPERATORS = (">", "<")
-_SKIP_REDIR_TOKENS = frozenset({">", ">>", "1>", "1>>", "2>", "2>>", "&>", "&>>", "<", "<<", "<<-", "<<<", "0<", "0<<", "0<<<"})
 _SED_CLAUSE_LINE_RE = re.compile(r"^(\d+|\$)\s*p$")
 _SED_CLAUSE_RANGE_RE = re.compile(r"^(\d+)\s*,\s*(\d+)\s*p$")
 _SED_CLAUSE_PLUS_RE = re.compile(r"^(\d+)\s*,\s*\+\s*(\d+)\s*p$")
@@ -22,28 +22,6 @@ _SHELL_OUTLINE_CMD_RE = re.compile(
     r"^\s*(?:(?:[\w./:\\-]+[\\/])?python3?(?:\.\d+)?(?:\.exe)?\s+(?:-[a-zA-Z0-9]+\s+)*)?(?:[~$\w./:\\-]+[\\/])?(?:outline\.py|cg-outline(?:\.(?:exe|cmd|bat))?)\s+\S+",
     re.IGNORECASE,
 )
-_PYTEST_SINGLE_CMD_RE = re.compile(
-    r"^\s*(?:(?:poetry|uv|pipenv|pdm)\s+run\s+)?(?:(?:[\w./-]+/)?pytest|(?:[\w./-]+/)?python3?(?:\.\d+)?\s+-m\s+pytest)(?:\s+.*)?$"
-)
-_PYTEST_SHORT_VERBOSITY_RE = re.compile(r"-[a-zA-Z]*[qv][a-zA-Z]*")
-_CARGO_TEST_SINGLE_CMD_RE = re.compile(r"^\s*cargo\s+test(?:\s+.*)?$")
-_CARGO_TEST_EXISTING_FLAGS_RE = re.compile(r"(?:^|\s)(?:-q|--quiet|--nocapture)(?:\s|$)")
-_VITEST_SINGLE_CMD_RE = re.compile(r"^\s*(?:(?:npx|pnpm|yarn)\s+)?(?:[\w./-]+/)?vitest(?:\s+run)?(?:\s+.*)?$")
-_VITEST_EXISTING_FLAGS_RE = re.compile(r"(?:^|\s)(?:--silent|--reporter)(?:\s|$|=)")
-_GREP_EXCLUDED_DIRS = frozenset({".git", ".mypy_cache", ".pytest_cache", "__pycache__", "node_modules", "venv", ".venv", ".ruff_cache"})
-_GIT_STATUS_BARE_RE = re.compile(r"^\s*git\s+status\s*$")
-_GREP_CACHE_EXCLUDE_FLAGS = (
-    "-I --exclude-dir=.git --exclude-dir=.mypy_cache --exclude-dir=.pytest_cache "
-    "--exclude-dir=__pycache__ --exclude-dir=node_modules --exclude-dir=venv --exclude-dir=.venv --exclude-dir=.ruff_cache"
-)
-_GREP_FILE_EXCLUDE_FLAGS = (
-    "'--exclude=*.min.js' '--exclude=*.min.css' '--exclude=*.map' "
-    "'--exclude=package-lock.json' '--exclude=pnpm-lock.yaml' '--exclude=yarn.lock'"
-)
-_GREP_EXCLUDED_BASENAMES = frozenset({"package-lock.json", "pnpm-lock.yaml", "yarn.lock"})
-_GREP_EXCLUDED_SUFFIXES = (".min.js", ".min.css", ".map")
-_GREP_BIN_RE = re.compile(r"^((?:[\w./-]+/)?grep)\s+(.+)$", re.DOTALL)
-_GREP_RECURSIVE_FLAG_RE = re.compile(r"(?:^|\s)(?:-[a-zA-Z]*[rR][a-zA-Z]*|--recursive)(?:\s|$)")
 _SHELL_READER_BINS = frozenset({"cat", "head", "tail", "sed", "awk", "less", "bat", "nl"})
 _UNBOUNDED_SHELL_DUMP_BINS = frozenset({"cat", "less", "bat", "nl"})
 _RTK_UNBALANCED_RE = re.compile(r"^\s*(?:[A-Za-z_][A-Za-z0-9_]*=\S*\s+)*(?:env\s+)?(?:[^\s;|&()\"']*/)?rtk(?:\.exe)?(?:\s|$)")
@@ -51,60 +29,6 @@ _RTK_UNBALANCED_RE = re.compile(r"^\s*(?:[A-Za-z_][A-Za-z0-9_]*=\S*\s+)*(?:env\s
 
 def _split_tokens(text: str) -> list[str] | None:
     return tokenize_shell_segment(text, os_name=os.name)
-
-
-def _effective_cwd(cd_prefix: str, cwd: str | None) -> str | None:
-    if not cd_prefix:
-        return cwd
-    head = cd_prefix.rstrip()
-    head = head[:-2].strip() if head.endswith("&&") else (head[:-1].strip() if head.endswith(";") else head)
-    tokens = _split_tokens(head)
-    raw_dir = next((t for t in tokens[1:] if not t.startswith("-")), "") if tokens and tokens[0] == "cd" else ""
-    if not raw_dir:
-        return cwd
-    target_dir = os.path.expanduser(raw_dir)
-    return target_dir if (os.path.isabs(target_dir) or not cwd) else os.path.join(cwd, target_dir)
-
-
-def _resolve_shell_targets(tokens: list[str], eff_cwd: str | None) -> list[str]:
-    out: list[str] = []
-    seen: set[str] = set()
-    skip_next = False
-    for tok in tokens:
-        if skip_next:
-            skip_next = False
-        elif tok in _SKIP_REDIR_TOKENS:
-            skip_next = True
-        elif tok and not tok.startswith(("-", ">", "1>", "2>", "&>", "<", "0<")) and "\x00" not in tok:
-            expanded = os.path.expanduser(tok)
-            try:
-                canon = os.path.realpath(expanded if (os.path.isabs(expanded) or not eff_cwd) else os.path.join(eff_cwd, expanded))
-                if canon not in seen and os.path.isfile(canon):
-                    seen.add(canon)
-                    out.append(canon)
-            except (OSError, ValueError):
-                pass
-    return out
-
-
-def _is_sed_in_place(args: list[str]) -> bool:
-    expect_arg = False
-    for tok in args:
-        if expect_arg:
-            expect_arg = False
-        elif tok == "--":
-            break
-        elif tok == "--in-place" or tok.startswith("--in-place="):
-            return True
-        elif tok in ("-e", "-f", "--expression", "--file"):
-            expect_arg = True
-        elif tok.startswith("-") and not tok.startswith("--") and len(tok) > 1:
-            for ch in tok[1:]:
-                if ch in ("e", "f"):
-                    break
-                if ch in ("i", "I"):
-                    return True
-    return False
 
 
 def is_outline_pull(command_line: str) -> bool:
@@ -123,7 +47,7 @@ def extract_outline_pull_targets(command_line: str, cwd: str | None = None) -> l
     if not (tokens := _split_tokens(remainder)):
         return []
     idx = next((i for i, t in enumerate(tokens) if normalize_cmd_basename(t) in ("outline.py", "cg-outline")), -1)
-    return _resolve_shell_targets(tokens[idx + 1 :], _effective_cwd(cd_prefix, cwd)) if idx >= 0 else []
+    return resolve_shell_targets(tokens[idx + 1 :], effective_cwd(cd_prefix, cwd, os_mod=os), os_mod=os) if idx >= 0 else []
 
 
 def is_unbounded_shell_dump(command_line: str) -> bool:
@@ -138,9 +62,9 @@ def extract_shell_read_targets(command_line: str, cwd: str | None = None) -> lis
     if not (tokens := _split_tokens(first_pipeline_segment(remainder))):
         return []
     bin_name = normalize_cmd_basename(tokens[0])
-    if bin_name not in _SHELL_READER_BINS or (bin_name == "sed" and _is_sed_in_place(tokens[1:])):
+    if bin_name not in _SHELL_READER_BINS or (bin_name == "sed" and is_sed_in_place(tokens[1:])):
         return []
-    return _resolve_shell_targets(tokens[1:], _effective_cwd(cd_prefix, cwd))
+    return resolve_shell_targets(tokens[1:], effective_cwd(cd_prefix, cwd, os_mod=os), os_mod=os)
 
 
 def _parse_ht_spec(cmd: str, spec: str, is_bytes: bool, total_lines: int | None) -> int | None:
@@ -275,46 +199,9 @@ def is_bounded_shell_read(command_line: str, total_lines: int | None = None, max
     return bound is not None and 0 < bound <= max_lines
 
 
-def _pytest_has_verbosity_flags(command: str) -> bool:
-    tokens = _split_tokens(command)
-    return True if tokens is None else any(
-        t in ("--quiet", "--verbose") or t.startswith(("--tb", "--verbosity")) or bool(_PYTEST_SHORT_VERBOSITY_RE.fullmatch(t))
-        for t in tokens
-    )
-
-
-def _grep_should_inject_file_excludes(args_str: str) -> bool:
-    if (tokens := _split_tokens(args_str)) is None:
-        return False
-    after_dd = False
-    for tok in tokens:
-        if tok == "--":
-            after_dd = True
-            continue
-        if not after_dd and tok.startswith(("--exclude", "--include")):
-            return False
-        base = os.path.basename(tok).lower()
-        if base in _GREP_EXCLUDED_BASENAMES or base.endswith(_GREP_EXCLUDED_SUFFIXES):
-            return False
-    return True
-
-
-def _grep_targets_excluded_dir(args_str: str) -> bool:
-    tokens = _split_tokens(args_str)
-    return True if tokens is None else any(
-        _GREP_EXCLUDED_DIRS.intersection(t.replace("\\", "/").split("/"))
-        for t in [t for t in tokens if not t.startswith("-")][1:]
-    )
-
-
-def _has_double_dash_or_bad_quotes(command: str) -> bool:
-    tokens = _split_tokens(command)
-    return tokens is None or "--" in tokens
-
-
 def rewrite_quiet_cli_flags(command_line: str, *, enable_atlassian_twg: bool = False) -> str | None:
-    """Append output-trimming flags to single-statement test runners, bare git status, or recursive grep."""
-    cd_prefix, remainder = split_leading_cd_prefix(command_line.strip())
+    """Append output-trimming flags to single-statement test runners, CLI tools, git status, or recursive grep."""
+    _, remainder = split_leading_cd_prefix(command_line.strip())
     stripped = remainder.strip()
     if any(op in unquoted_text(stripped) for op in (*_SHELL_CHAIN_OPERATORS, "&", *_SHELL_REDIRECTION_OPERATORS)):
         return None
@@ -323,23 +210,7 @@ def rewrite_quiet_cli_flags(command_line: str, *, enable_atlassian_twg: bool = F
 
         if (twg_rewritten := rewrite_twg_cli_command(command_line)) is not None:
             return twg_rewritten
-    if any(op in stripped for op in ("\n", "`", "$(")):
-        return None
-    if (grep_match := _GREP_BIN_RE.match(stripped)):
-        raw_args = grep_match.group(2)
-        unquoted_args = f" {unquoted_text(raw_args)} "
-        if _GREP_RECURSIVE_FLAG_RE.search(unquoted_args) and "--exclude-dir" not in unquoted_args and not _grep_targets_excluded_dir(raw_args):
-            extra = f" {_GREP_FILE_EXCLUDE_FLAGS}" if _grep_should_inject_file_excludes(raw_args) else ""
-            return f"{cd_prefix}{grep_match.group(1)} {_GREP_CACHE_EXCLUDE_FLAGS}{extra} {raw_args}"
-    if _GIT_STATUS_BARE_RE.match(stripped):
-        return f"{cd_prefix}git status -sb"
-    if _PYTEST_SINGLE_CMD_RE.match(stripped) and not _pytest_has_verbosity_flags(stripped) and not _has_double_dash_or_bad_quotes(stripped):
-        return f"{cd_prefix}{stripped} -q --tb=short --no-header"
-    if _CARGO_TEST_SINGLE_CMD_RE.match(stripped) and not _CARGO_TEST_EXISTING_FLAGS_RE.search(stripped) and not _has_double_dash_or_bad_quotes(stripped):
-        return f"{cd_prefix}{stripped} -q"
-    if _VITEST_SINGLE_CMD_RE.match(stripped) and not _VITEST_EXISTING_FLAGS_RE.search(stripped) and not _has_double_dash_or_bad_quotes(stripped):
-        return f"{cd_prefix}{stripped} --reporter=dot"
-    return None
+    return rewrite_standard_cli_flags(command_line)
 
 
 def command_uses_rtk(command_line: str) -> bool:

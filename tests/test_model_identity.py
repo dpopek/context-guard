@@ -662,3 +662,55 @@ def test_detect_codex_model_prefers_tail_turn_context_over_head() -> None:
         encoding="utf-8",
     )
     assert mi.detect_codex_model("headfallback") == "gpt-5-codex"
+
+
+def test_core_antigravity_model_slug_and_step_metrics_folding(tmp_path: Path) -> None:
+    from core.contracts import (
+        AntigravityScanState,
+        fold_antigravity_step_metrics,
+        normalize_antigravity_model_slug,
+        parse_antigravity_step_metrics,
+        scan_antigravity_jsonl_delta,
+    )
+
+    assert normalize_antigravity_model_slug("gemini4carbonhigh") == "gemini-4-carbon-high"
+    assert normalize_antigravity_model_slug("gemini4carbonlow") == "gemini-4-carbon-low"
+    assert normalize_antigravity_model_slug("gemini4hydrogenhigh") == "gemini-4-hydrogen-high"
+    assert normalize_antigravity_model_slug("gemini4hydrogenlow") == "gemini-4-hydrogen-low"
+    assert normalize_antigravity_model_slug("orchestratorcarbon") == "orchestrator-carbon"
+    assert normalize_antigravity_model_slug("claudesonnet5.5") == "claude-sonnet-5-5"
+    assert normalize_antigravity_model_slug("claudeopus5.5") == "claude-opus-5-5"
+    assert normalize_antigravity_model_slug("claudehaiku5.5") == "claude-haiku-5-5"
+    assert normalize_antigravity_model_slug("claudefable5.2") == "claude-fable-5-2"
+    # Legacy/unrelated families remain untouched to preserve existing telemetry parity.
+    assert normalize_antigravity_model_slug("gemini4argonhigh") == "gemini4argonhigh"
+    assert normalize_antigravity_model_slug("gemini4carbonmedium") == "gemini4carbonmedium"
+    assert normalize_antigravity_model_slug("claudesonnet4.6") == "claudesonnet4.6"
+    assert normalize_antigravity_model_slug("gpt6.1/sol:x") == "gpt6.1/sol:x"
+
+    m1 = parse_antigravity_step_metrics({"step_index": 1, "type": "PLANNER_RESPONSE", "model": "gemini4carbonhigh", "input_tokens": 50000, "cache_read_tokens": 40000, "output_tokens": 1200})
+    m_plan = parse_antigravity_step_metrics({"step_index": 2, "type": "SYSTEM_MESSAGE", "content": "Plan mode is on"})
+    m_drop = parse_antigravity_step_metrics({"step_index": 3, "type": "PLANNER_RESPONSE", "input_tokens": 60000, "cache_read_tokens": 1000, "output_tokens": 100})
+    m_cp = parse_antigravity_step_metrics({"step_index": 4, "type": "CHECKPOINT"})
+    m_sub = parse_antigravity_step_metrics({"step_index": 0, "type": "USER_INPUT", "content": "<SYSTEM_MESSAGE>sub</SYSTEM_MESSAGE>"})
+    assert m1 is not None and m1.context_tokens == 90000 and m1.model == "gemini-4-carbon-high"
+    assert m_plan is not None and m_plan.plan_mode_marker == "on"
+    assert m_cp is not None and m_cp.is_checkpoint is True
+    assert m_sub is not None and m_sub.subagent_signal is True
+    assert m_drop is not None
+    folded = fold_antigravity_step_metrics([m1, m_plan, m_drop], [m1, m_plan, m_drop])
+    assert folded["plan_mode_loss_tokens"] == 60000
+    assert folded["plan_mode_transition"] == "plan_mode_on"
+    assert folded["latest_context_tokens"] == 61000
+    after_cp = fold_antigravity_step_metrics([m_cp], [m_cp], prev_cursor=folded)
+    assert after_cp["plan_mode_loss_tokens"] == 0 and after_cp["plan_mode_transition"] == ""
+
+    ag_log = tmp_path / "ag_delta.jsonl"
+    ag_log.write_text(
+        json.dumps({"step_index": 1, "type": "PLANNER_RESPONSE", "model": "gemini4carbonhigh", "input_tokens": 50000, "cache_read_tokens": 40000}) + "\n"
+        + json.dumps({"step_index": 2, "type": "CHECKPOINT"}) + "\n",
+        encoding="utf-8",
+    )
+    next_state, scanned = scan_antigravity_jsonl_delta(str(ag_log), AntigravityScanState(), collect_metrics=True)
+    assert next_state.last_cp_step == 2 and next_state.cp_end_offset == next_state.start_offset
+    assert len(scanned) == 2 and scanned[0].model == "gemini-4-carbon-high" and scanned[1].is_checkpoint is True

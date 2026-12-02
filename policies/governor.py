@@ -3,11 +3,12 @@
 from __future__ import annotations
 
 from contextlib import contextmanager
-from dataclasses import asdict
+from dataclasses import asdict, dataclass
 import hashlib, json, os, stat
 from pathlib import Path
 from typing import Any, Callable, Iterator, Mapping, TypeVar
 
+from core.contracts import resolve_read_confirm_policy
 from core.platform_io import (
     LOCK_EX, LOCK_UN, atomic_write_bytes, check_unsafe_link, flock, resolve_plugin_root, utc_now_iso_z, warn,
 )
@@ -22,8 +23,9 @@ from policies.api import (
 DEFAULT_GOVERNOR_STATE_FILENAME: str = "governor_state.json"
 GOVERNED_OPTIMIZERS: tuple[str, ...] = ("range_trim", "auto_outline", "cli_rewrites", "output_spool")
 GOVERNED_CAPABILITIES: tuple[str, ...] = (
-    "pre_tool_interception", "output_replacement", "native_fail_closed",
-    "content_verified_reads", "prompt_cache_telemetry", "dynamic_tool_mutation",
+    "pre_tool_interception", "output_replacement", "mcp_output_replacement",
+    "native_fail_closed", "content_verified_reads", "prompt_cache_telemetry",
+    "dynamic_tool_mutation",
 )
 OPTIMIZER_REQUIRED_CAPABILITIES: dict[str, tuple[str, ...]] = {
     "range_trim": ("pre_tool_interception", "content_verified_reads"),
@@ -80,9 +82,12 @@ def _static_ceiling(harness_id: str, capability_id: str) -> str:
     if caps is None:
         return "unsupported"
     flags = {
-        "pre_tool_interception": True, "output_replacement": caps.can_replace_tool_output,
+        "pre_tool_interception": True,
+        "output_replacement": caps.can_replace_tool_output,
+        "mcp_output_replacement": caps.can_replace_mcp_output,
         "native_fail_closed": caps.has_native_fail_closed_hook,
-        "content_verified_reads": caps.supports_content_verified_reads, "prompt_cache_telemetry": harness_id != "cursor",
+        "content_verified_reads": caps.supports_content_verified_reads,
+        "prompt_cache_telemetry": harness_id != "cursor",
     }
     return "harness_exposed" if flags.get(capability_id, False) else "unsupported"
 
@@ -518,16 +523,28 @@ def _resolve_gov_options(
     )
 
 
+@dataclass(frozen=True)
+class _OptimizerEvalContext:
+    harness_id: str
+    read_confirm_policy: str
+    payload_known: bool
+    require_runtime_verified: bool
+    evidence_gate_required: bool
+    evidence_gate_passed: bool
+
+
 def _decide_optimizer(
-    opt_id: str, configured_mode: str, *, read_confirm_policy: str, capabilities: Mapping[str, CapabilityContractV1],
-    breaker: CircuitBreakerStateV1, payload_known: bool, require_runtime_verified: bool,
-    evidence_gate_required: bool, evidence_gate_passed: bool,
+    opt_id: str, configured_mode: str, *, eval_ctx: _OptimizerEvalContext,
+    capabilities: Mapping[str, CapabilityContractV1], breaker: CircuitBreakerStateV1,
 ) -> OptimizerDecisionV1:
-    req_caps: tuple[str, ...] = (
-        ("pre_tool_interception",) if (opt_id == "range_trim" and read_confirm_policy == "bounded")
-        else OPTIMIZER_REQUIRED_CAPABILITIES.get(opt_id, ("pre_tool_interception",))
-    )
-    min_level = "runtime_verified" if (require_runtime_verified or opt_id == "dynamic_tool_mutation") else "harness_exposed"
+    caps = HARNESS_OUTPUT_CAPABILITIES.get(eval_ctx.harness_id)
+    if opt_id == "range_trim" and eval_ctx.read_confirm_policy == "bounded":
+        req_caps: tuple[str, ...] = ("pre_tool_interception",)
+    elif opt_id == "output_spool" and caps is not None and caps.can_replace_mcp_output and not caps.can_replace_tool_output:
+        req_caps = ("pre_tool_interception", "mcp_output_replacement")
+    else:
+        req_caps = OPTIMIZER_REQUIRED_CAPABILITIES.get(opt_id, ("pre_tool_interception",))
+    min_level = "runtime_verified" if (eval_ctx.require_runtime_verified or opt_id == "dynamic_tool_mutation") else "harness_exposed"
     min_rank = _CAP_RANK[min_level]
     obs_level = VALID_CAPABILITY_EVIDENCE_LEVELS[min(_CAP_RANK.get(capabilities[c]["evidence_level"], 0) for c in req_caps)] if req_caps else "unsupported"
     pre_ok = _CAP_RANK.get(capabilities["pre_tool_interception"]["evidence_level"], 0) >= _CAP_RANK["harness_exposed"]
@@ -541,7 +558,7 @@ def _decide_optimizer(
 
     if configured_mode in ("off", "passthrough"):
         return _dec("passthrough", "off", "configured_off", False)
-    if not payload_known:
+    if not eval_ctx.payload_known:
         return _dec("passthrough", "off", "unknown_payload", True)
     if breaker["tripped"] or breaker["state"] == "open":
         return _dec("passthrough", "off", f"circuit_breaker_open:{breaker['trip_reason'] or 'tripped'}", True)
@@ -557,7 +574,7 @@ def _decide_optimizer(
         is_prov = capabilities[first]["provider_only_rejected"] and capabilities[first]["evidence_level"] == "provider_supported"
         reason = f"provider_only_rejected:{first}" if is_prov else f"capability_unverified:{first}"
         return _dec(sel, "shadow" if sel == "shadow" else "off", reason, True)
-    if evidence_gate_required and not evidence_gate_passed and opt_id in ("output_spool", "dynamic_tool_mutation"):
+    if eval_ctx.evidence_gate_required and not eval_ctx.evidence_gate_passed and opt_id in ("output_spool", "dynamic_tool_mutation"):
         sel = "shadow" if pre_ok else "passthrough"
         return _dec(sel, "shadow" if sel == "shadow" else "off", "evidence_gate_not_passed", True)
     reason = "capabilities_verified" if obs_level == "runtime_verified" else "harness_capabilities_satisfied"
@@ -591,11 +608,15 @@ def evaluate_governor(
     ev_gate_passed = bool(isinstance(verdict, Mapping) and verdict.get("ok")) if isinstance(eff_report, Mapping) else (not eff_gate_req)
     raw_opts_val = runtime_cfg.get("optimizers") if isinstance(runtime_cfg, Mapping) else None
     raw_opts: Mapping[str, Any] = raw_opts_val if isinstance(raw_opts_val, Mapping) else {}
-    read_policy = str(runtime_cfg.get("read_confirm_policy") or "strict").strip().lower() if isinstance(runtime_cfg, Mapping) else "strict"
+    read_policy = resolve_read_confirm_policy(runtime_cfg.get("read_confirm_policy"), clean_harness) if isinstance(runtime_cfg, Mapping) else "strict"
     opt_ids = list(GOVERNED_OPTIMIZERS) + (["dynamic_tool_mutation"] if "dynamic_tool_mutation" in raw_opts else [])
     circuit_breakers: dict[str, CircuitBreakerStateV1] = {}
     decisions: dict[str, OptimizerDecisionV1] = {}
     effective_optimizers: dict[str, str] = {}
+    eval_ctx = _OptimizerEvalContext(
+        harness_id=clean_harness, read_confirm_policy=read_policy, payload_known=bool(payload_known),
+        require_runtime_verified=eff_req_rt, evidence_gate_required=eff_gate_req, evidence_gate_passed=ev_gate_passed,
+    )
     for opt_id in opt_ids:
         if opt_id in loaded_brk:
             brk = loaded_brk[opt_id]
@@ -604,11 +625,7 @@ def evaluate_governor(
         else:
             brk = _make_breaker(opt_id)
         cfg_mode = str(raw_opts.get(opt_id, _DEFAULT_MODES.get(opt_id, "off"))).strip().lower()
-        dec = _decide_optimizer(
-            opt_id, cfg_mode, read_confirm_policy=read_policy, capabilities=capabilities, breaker=brk,
-            payload_known=bool(payload_known), require_runtime_verified=eff_req_rt,
-            evidence_gate_required=eff_gate_req, evidence_gate_passed=ev_gate_passed,
-        )
+        dec = _decide_optimizer(opt_id, cfg_mode, eval_ctx=eval_ctx, capabilities=capabilities, breaker=brk)
         circuit_breakers[opt_id], decisions[opt_id], effective_optimizers[opt_id] = brk, dec, dec["effective_config_mode"]
     return GovernorContractV1(
         schema_version=GOVERNOR_SCHEMA_VERSION, evaluated_at=utc_now_iso_z(), harness_id=clean_harness,

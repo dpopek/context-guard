@@ -100,8 +100,9 @@ def test_policies_exports_and_governor_constants(tmp_path: Path, monkeypatch: py
     assert DEFAULT_GOVERNOR_STATE_FILENAME == "governor_state.json"
     assert GOVERNED_OPTIMIZERS == ("range_trim", "auto_outline", "cli_rewrites", "output_spool")
     assert GOVERNED_CAPABILITIES == (
-        "pre_tool_interception", "output_replacement", "native_fail_closed",
-        "content_verified_reads", "prompt_cache_telemetry", "dynamic_tool_mutation",
+        "pre_tool_interception", "output_replacement", "mcp_output_replacement",
+        "native_fail_closed", "content_verified_reads", "prompt_cache_telemetry",
+        "dynamic_tool_mutation",
     )
     assert set(OPTIMIZER_REQUIRED_CAPABILITIES) == {
         "range_trim", "auto_outline", "cli_rewrites", "output_spool", "dynamic_tool_mutation",
@@ -282,14 +283,19 @@ def test_governor_deterministic_mode_selection_and_evidence_gate(tmp_path: Path,
         assert dec["decisions"]["cli_rewrites"]["selected_mode"] == "active"
         assert dec["decisions"]["cli_rewrites"]["effective_config_mode"] == "auto"
 
-    # Antigravity with bounded read_confirm_policy retains range_trim="active"
+    # Antigravity with bounded read_confirm_policy retains range_trim="active"; per-harness dict applies selectively
     bounded_ag = evaluate_governor("antigravity", runtime_cfg={"read_confirm_policy": "bounded", "optimizers": {"range_trim": "active"}}, state_dir=empty_state)
     assert bounded_ag["decisions"]["range_trim"]["selected_mode"] == "active"
     assert bounded_ag["decisions"]["range_trim"]["downgraded"] is False
+    dict_policy = {"antigravity": "bounded", "default": "strict"}
+    assert evaluate_governor("antigravity", runtime_cfg={"read_confirm_policy": dict_policy, "optimizers": {"range_trim": "active"}}, state_dir=empty_state)["decisions"]["range_trim"]["selected_mode"] == "active"
+    assert evaluate_governor("codex", runtime_cfg={"read_confirm_policy": dict_policy, "optimizers": {"range_trim": "active"}}, state_dir=empty_state)["decisions"]["range_trim"]["selected_mode"] == "shadow"
 
-    # Cursor downgrades output_spool="active" -> "shadow" while Claude allows "active"
+    # Cursor retains output_spool="active" via mcp_output_replacement while non-Claude/non-Cursor downgrade
     cur_dec = evaluate_governor("cursor", runtime_cfg={"optimizers": {"output_spool": "active", "range_trim": "active"}}, state_dir=empty_state)
-    assert cur_dec["decisions"]["output_spool"]["selected_mode"] == "shadow"
+    assert cur_dec["decisions"]["output_spool"]["selected_mode"] == "active"
+    assert cur_dec["decisions"]["output_spool"]["downgraded"] is False
+    assert cur_dec["capabilities"]["mcp_output_replacement"]["evidence_level"] == "harness_exposed"
     assert cur_dec["decisions"]["range_trim"]["selected_mode"] == "active"
 
     cl_dec = evaluate_governor("claude", runtime_cfg={"optimizers": {"output_spool": "active", "cli_rewrites": "force"}}, state_dir=empty_state)
@@ -471,11 +477,11 @@ def test_replay_governor_decisions_passes_all_release_gates() -> None:
     assert all(item["passed"] is True for item in res_a["scenarios"])
 
     custom_ok = replay_governor_decisions([
-        {"id": "cursor_spool_shadow", "harness_id": "cursor", "runtime_cfg": {"optimizers": {"output_spool": "active"}}, "expected_modes": {"output_spool": "shadow"}},
+        {"id": "cursor_spool_active", "harness_id": "cursor", "runtime_cfg": {"optimizers": {"output_spool": "active"}}, "expected_modes": {"output_spool": "active"}},
     ])
     assert custom_ok["ok"] is True
     custom_fail = replay_governor_decisions([
-        {"id": "cursor_spool_cannot_activate", "harness_id": "cursor", "runtime_cfg": {"optimizers": {"output_spool": "active"}}, "expected_modes": {"output_spool": "active"}},
+        {"id": "ag_spool_cannot_activate", "harness_id": "antigravity", "runtime_cfg": {"optimizers": {"output_spool": "active"}}, "expected_modes": {"output_spool": "active"}},
     ])
     assert custom_fail["ok"] is False
 

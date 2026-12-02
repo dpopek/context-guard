@@ -778,3 +778,22 @@ def test_retry_to_proceed_denies_are_never_escalated(isolated_user_env: Path, tm
     for call in ("c1", "c2"):
         dec, _r, _n, _o = policy_engine.apply_policy_packs_with_records(dataclasses.replace(base, call_id=call), runtime_cfg, state_dir_path=state_dir)
         assert dec is not None and dec["reason"] == "READ_LOCAL_FIRST"
+
+
+def test_evaluate_shell_edit_guard_modes_and_remediation(tmp_path: Path) -> None:
+    from policies.api import PolicyContext
+    from policies.repeat_deny import evaluate_shell_edit_guard
+
+    (tmp_path / ".git").mkdir()
+    (tmp_path / "app.py").write_text("x = 1\n", encoding="utf-8")
+    def _ctx(cmd: str, snap: dict[str, Any] | None = None) -> PolicyContext:
+        return PolicyContext("claude", "c1", "run_command", {"CommandLine": cmd}, (), "Bash", {"command": cmd}, str(tmp_path), "s1", 1, str(tmp_path), {}, None, snap or {}, cmd)
+    assert evaluate_shell_edit_guard(_ctx("echo x > app.py"), "off") is None
+    assert evaluate_shell_edit_guard(_ctx("echo x > app.py # overwrite-ok"), "active") is None
+    assert evaluate_shell_edit_guard(_ctx("rm app.py"), "active") is None
+    d_act = evaluate_shell_edit_guard(_ctx("echo x > app.py"), "block")
+    d_trk = evaluate_shell_edit_guard(_ctx("echo x > new.py", {"tracked_files": ["new.py"]}), "active")
+    d_shd = evaluate_shell_edit_guard(_ctx("python3 -c \"open('b.py','w')\"", {"edit_bypass_candidates": ["b.py"]}), "warn")
+    assert d_act is not None and d_act.decision == "deny" and d_act.reason and "Read(file_path)" in d_act.reason and "# overwrite-ok" in d_act.reason
+    assert d_trk is not None and d_trk.decision == "deny"
+    assert d_shd is not None and d_shd.decision == "allow" and d_shd.metadata.get("shadow_warning") is True
