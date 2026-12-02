@@ -5,6 +5,11 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and [Sem
 
 ## [Unreleased]
 
+## [5.5.3] - 2026-12-02
+
+### Fixed
+- **Windows shell redirects (`core/shell_lexer.py`):** Preserve unquoted backslashes in drive and `nt` paths inside `_read_shell_word`.
+
 ## [5.5.2] - 2026-12-02
 
 ### Fixed
