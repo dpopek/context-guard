@@ -85,6 +85,7 @@ def test_retention_constants_and_rollback_keys() -> None:
         "folded_comp_use",
         "folded_ag_coverage",
         "folded_ag_cache",
+        "folded_cache_gaps",
         "folded_preamble",
         "last_total",
         "pending_parts",

@@ -14,7 +14,7 @@ from core.platform_io import (
 )
 from hooks.json_outliners import ANTIGRAVITY_FULL_TRANSCRIPT_GLOB
 from hooks.model_identity import UNKNOWN_MODEL, detect_codex_model, normalize_model_label, pinned_model
-from services import antigravity_cache
+from services import antigravity_cache, cache_gaps
 from services.call_correlation import TurnCostAccumulator, extract_codex_pending_call_id, normalise_recent_turn_costs
 from services.preamble_attribution import (
     CODEX_CLI_HARNESS, MalformedAttachment, accumulate_codex_preamble, attribute_record, cap_parts_to_measured,
@@ -74,6 +74,7 @@ def empty_usage_state() -> dict[str, Any]:
         "antigravity_coverage": {"planner": 0, "with_usage": 0},
         "antigravity_last_model": UNKNOWN_MODEL,
         "antigravity_cache": {},
+        "cache_gaps": {},
         "recent_turn_costs": {},
         "last_compaction": None,
         "skipped_lines": 0,
@@ -134,6 +135,7 @@ def _normalise_usage_raw(raw: dict[str, Any]) -> dict[str, Any]:
         if isinstance(vals, list)
     }
     state["antigravity_cache"] = antigravity_cache.normalise(state["antigravity_cache"])
+    state["cache_gaps"] = cache_gaps.normalise(state["cache_gaps"])
     state["preamble_parts"] = [row for row in state["preamble_parts"] if isinstance(row, dict)]
     state["codex_preamble_parts"] = [row for row in state["codex_preamble_parts"] if isinstance(row, dict)]
     state["recent_turn_costs"] = normalise_recent_turn_costs(raw.get("recent_turn_costs"))
@@ -426,6 +428,7 @@ def _reconcile_rewind(state: dict[str, Any], key: str, cursor: dict[str, Any], k
     if isinstance(folded_ag, dict) and isinstance(state.get("antigravity_coverage"), dict):
         _subtract_counts(state["antigravity_coverage"], folded_ag)
     antigravity_cache.rollback(state, cursor)
+    cache_gaps.rollback(state, cursor)
     old_ids = _id_list(state["seen_ids"].pop(key, None))
     known.subtract(old_ids)
     for mid in old_ids:
@@ -505,6 +508,8 @@ def fold_jsonl_file(
         if event is None:
             continue
         first_main = main_thread and not event.is_sidechain and not cursor.get("preamble_done")
+        copy = bool(event.message_id) and known[event.message_id] > 0
+        cache_gaps.fold_call(state, cursor, cache_gaps.Call(harness, event, record, main_thread, counted=not copy))
         if event.message_id:
             if known[event.message_id] > 0:
                 if event.message_id in seen:

@@ -5,6 +5,9 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and [Sem
 
 ## [Unreleased]
 
+### Added
+- **Cache-gap telemetry (`services/cache_gaps.py`):** `--usage` shows cache loss by idle gap per harness and thread, Claude writes by TTL.
+
 ## [5.5.3] - 2026-12-02
 
 ### Fixed

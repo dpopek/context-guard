@@ -124,6 +124,7 @@ Enforced by `tests/test_module_boundaries.py` and `tests/test_version_source.py`
 | `services/mcp_inventory.py` | Services | Passive 4-harness MCP inventory, overlaps, `--probe`. |
 | `services/budget_advisor.py` | Services | Preamble measurements, `session_profiles`, advice. |
 | `services/antigravity_cache.py` | Services | Antigravity cache-loss causes, context bands. |
+| `services/cache_gaps.py` | Services | Cache loss by idle gap. |
 | `services/token_usage.py` | Services | Incremental reader (`token_usage.json` v3, retention). |
 | `services/usage_retention.py` | Services | Seals old cursors and prunes stale `seen_ids`. |
 | `services/transcript_parsers.py` | Services | Stateless parsers, `call_ids`/`step_idx`, UTC norm. |
