@@ -26,7 +26,7 @@ def test_core_package_ast_invariants() -> None:
     """Enforce Layer 0 zero-dependency, zero-assert, zero-facade, and Py3.9+ AST rules on core/."""
     assert CORE_DIR.is_dir(), "core/ package directory must exist"
     py_files = sorted(CORE_DIR.glob("*.py"))
-    expected = {"__init__.py", "platform_io.py", "contracts.py", "scrub.py", "shell_lexer.py"}
+    expected = {"__init__.py", "platform_io.py", "contracts.py", "scrub.py", "shell_lexer.py", "cold_cache.py"}
     assert {p.name for p in py_files} == expected
 
     match_cls = getattr(ast, "Match", None)

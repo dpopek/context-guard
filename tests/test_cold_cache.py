@@ -18,7 +18,8 @@ from core.cold_cache import (
     parse_iso_ts,
     read_tail,
 )
-from hooks.pre_invocation import handle_user_prompt_submit
+from core.contracts import fold_antigravity_step_metrics, parse_antigravity_step_metrics
+from hooks.pre_invocation import HARD_CONTEXT_TOKENS, SOFT_CONTEXT_TOKENS, handle_pre_invocation, handle_user_prompt_submit
 from services.harness_status import is_cg_command
 from services.installer_service import format_hook_script_path, install_all, resolve_python_command, uninstall_all
 
@@ -141,3 +142,59 @@ def test_installer_registers_and_removes_claude_prompt_hint(tmp_path: Path) -> N
     assert is_cg_command(cmd) and not is_cg_command("python3 ./hooks/pre_invocation.py")
     uninstall_all(claude_cfg, cursor_cfg, codex_cfg, codex_toml)
     assert json.loads(claude_cfg.read_text(encoding="utf-8"))["hooks"]["UserPromptSubmit"] == [foreign]
+
+
+def _planner(step: int, ctx: int, created_at: str | None = None) -> str:
+    rec: dict[str, Any] = {"step_index": step, "type": "PLANNER_RESPONSE", "input_tokens": 1_000, "cache_read_tokens": ctx - 1_000}
+    if created_at:
+        rec["created_at"] = created_at
+    return json.dumps(rec)
+
+
+def _ag(tmp_path: Path, lines: list[str], now: float, steps: int = 10) -> dict[str, Any]:
+    state_dir, t = tmp_path / "state", tmp_path / "transcript.jsonl"
+    state_dir.mkdir(parents=True, exist_ok=True)
+    if not t.exists():
+        t.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    return handle_pre_invocation({"conversationId": "c", "initialNumSteps": steps, "transcriptPath": str(t)}, state_dir=str(state_dir), now=now)
+
+
+def _messages(out: dict[str, Any]) -> list[str]:
+    return [s["ephemeralMessage"] for s in out.get("injectSteps", [])]
+
+
+AG_TS = "2026-12-04T22:41:24Z"
+
+
+def test_step_metrics_carry_created_at_into_cursor() -> None:
+    m = parse_antigravity_step_metrics({"type": "PLANNER_RESPONSE", "step_index": 3, "input_tokens": 10, "created_at": AG_TS})
+    assert m is not None and m.created_at == parse_iso_ts(AG_TS)
+    assert fold_antigravity_step_metrics([m])["latest_call_ts"] == m.created_at
+    later = parse_antigravity_step_metrics({"type": "PLANNER_RESPONSE", "step_index": 4, "input_tokens": 10})
+    assert later is not None
+    assert fold_antigravity_step_metrics([later], (), {"latest_call_ts": m.created_at, "max_metric_step_idx": 3})["latest_call_ts"] is None
+
+
+def test_antigravity_cold_return_hints_once_per_call(tmp_path: Path) -> None:
+    base = parse_iso_ts(AG_TS) or 0.0
+    first = _ag(tmp_path, [_planner(5, 150_000, AG_TS)], base + 31 * 60)
+    assert [m[:25] for m in _messages(first)] == ["CONTEXT-GUARD COLD CACHE:"]
+    assert _ag(tmp_path, [], base + 32 * 60, steps=11) == {}  # Review Focus 5
+    assert _ag(tmp_path / "warm", [_planner(5, 150_000, AG_TS)], base + 29 * 60) == {}
+
+
+def test_antigravity_cold_hint_replaces_soft_reminder_but_not_hard_stop(tmp_path: Path) -> None:
+    base = parse_iso_ts(AG_TS) or 0.0
+    soft = _messages(_ag(tmp_path / "soft", [_planner(5, SOFT_CONTEXT_TOKENS, AG_TS)], base + 31 * 60))
+    assert len(soft) == 1 and soft[0].startswith("CONTEXT-GUARD COLD CACHE:")
+    hard = _messages(_ag(tmp_path / "hard", [_planner(5, HARD_CONTEXT_TOKENS, AG_TS)], base + 31 * 60))
+    assert len(hard) == 1 and "AUTO-COMPACT HARD STOP" in hard[0]
+
+
+def test_antigravity_no_hint_for_subagent_missing_timestamp_or_after_checkpoint(tmp_path: Path) -> None:
+    base = parse_iso_ts(AG_TS) or 0.0
+    sub_head = json.dumps({"step_index": 0, "type": "USER_INPUT", "content": "<SYSTEM_MESSAGE>delegated task</SYSTEM_MESSAGE>"})
+    assert _ag(tmp_path / "sub", [sub_head, _planner(5, 150_000, AG_TS)], base + 31 * 60) == {}
+    assert _ag(tmp_path / "nots", [_planner(5, 150_000, AG_TS), _planner(6, 150_000)], base + 31 * 60) == {}  # Review Focus 4
+    cp = json.dumps({"step_index": 6, "type": "CHECKPOINT"})
+    assert _ag(tmp_path / "cp", [_planner(5, 150_000, AG_TS), cp], base + 31 * 60) == {}

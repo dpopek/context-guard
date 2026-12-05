@@ -14,7 +14,7 @@ _PLUGIN_ROOT = str(Path(__file__).resolve().parent.parent)
 if _PLUGIN_ROOT not in sys.path:
     sys.path.insert(0, _PLUGIN_ROOT)
 
-from core.cold_cache import claude_last_call, cold_hint, read_tail
+from core.cold_cache import LastCall, claude_last_call, cold_hint, read_tail
 from core.contracts import (AntigravityScanState, AntigravityStepMetrics, fold_antigravity_step_metrics,
                             scan_antigravity_jsonl_delta)
 from core.platform_io import warn
@@ -95,7 +95,7 @@ def inspect_transcript_checkpoint(transcript_path: str | None, cursor: dict[str,
         return TranscriptScan(0, 0, None)
 
 
-def handle_pre_invocation(payload: dict[str, Any], state_dir: str | None = None) -> dict[str, Any]:
+def handle_pre_invocation(payload: dict[str, Any], state_dir: str | None = None, now: float | None = None) -> dict[str, Any]:
     """Evaluate PreInvocation payload, prune pre-checkpoint cache, and inject compact reminder."""
     if not isinstance(payload, dict): return {}
     try: initial_steps = int(payload.get("initialNumSteps") or 0)
@@ -109,6 +109,7 @@ def handle_pre_invocation(payload: dict[str, Any], state_dir: str | None = None)
     cache_loss_info: tuple[int, str] | None = None
     transition_snapshot: dict[str, Any] | None = None
     drift_notice: str | None = None
+    cold_msg: str | None = None
     try:
         with locked_state(state_dir_path) as txn:
             state, mutated = txn.state, False
@@ -142,6 +143,9 @@ def handle_pre_invocation(payload: dict[str, Any], state_dir: str | None = None)
                 lw = int(state.get("last_compact_warn_step") or 0)
                 if lw <= last_cp_step or lw == 0 or (initial_steps - lw) >= WARN_COOLDOWN_STEPS:
                     should_warn, state["last_compact_warn_step"], mutated = True, max(1, initial_steps), True
+            call_ts = c_dict.get("latest_call_ts")
+            if not is_subagent and isinstance(call_ts, (int, float)) and not isinstance(call_ts, bool) and call_ts != state.get("cold_hint_call_ts"):
+                if cold_msg := cold_hint("antigravity", LastCall(float(call_ts), effective_ctx), time.time() if now is None else now): state["cold_hint_call_ts"], mutated = call_ts, True
 
             loss_tokens, loss_trans = int(c_dict.get("plan_mode_loss_tokens") or 0), str(c_dict.get("plan_mode_transition") or "")
             if post_cp and loss_tokens >= PLAN_MODE_LOSS_WARN_TOKENS and state.get("last_cache_loss_sig") != (loss_sig := f"{max_m_step}:{loss_trans}"):
@@ -183,7 +187,9 @@ def handle_pre_invocation(payload: dict[str, Any], state_dir: str | None = None)
         kind, advice = (("Plan Mode", "Avoid toggling Plan Mode mid-session on large context.") if loss_trans.startswith("plan_mode_")
                         else ("Model Switch", "Keep one model per active session."))
         steps.append({"ephemeralMessage": f"CONTEXT-GUARD PROMPT CACHE LOSS ({kind}): {loss_trans} invalidated ~{loss_tok // 1000}k uncached input tokens. {advice}"})
-    if should_warn:
+    if cold_msg and not (should_warn and is_hard_stop):
+        steps.append({"ephemeralMessage": cold_msg})
+    elif should_warn:
         kb = max(1, bytes_since_cp // 1024)
         usage = f"{effective_ctx // 1000}k tokens ({steps_since_cp} steps, {kb} KB)" if effective_ctx > 0 else f"{steps_since_cp} steps ({kb} KB)"
         if is_subagent:

@@ -11,6 +11,7 @@ from pathlib import Path
 import re
 from typing import Any, Literal, Mapping
 
+from core.cold_cache import parse_iso_ts
 from core.platform_io import atomic_write_bytes, coerce_float, coerce_int
 
 VALID_CONFIRM_TIERS: tuple[int, ...] = (1, 2)
@@ -456,6 +457,7 @@ class AntigravityStepMetrics:
     is_checkpoint: bool = False
     plan_mode_marker: str | None = None
     subagent_signal: bool | None = None
+    created_at: float | None = None
 
 
 def normalize_read_confirm_policy(
@@ -625,6 +627,7 @@ def parse_antigravity_step_metrics(obj: Mapping[str, Any]) -> AntigravityStepMet
         return AntigravityStepMetrics(
             record_type=rtype, step_index=step_idx, input_tokens=inp, cache_read_tokens=cr,
             output_tokens=out, context_tokens=inp + cr, model=antigravity_model_from_record(obj),
+            created_at=parse_iso_ts(obj.get("created_at")),
         )
     if rtype == "USER_INPUT":
         content = str(obj.get("content") or "")
@@ -702,6 +705,8 @@ def fold_antigravity_step_metrics(
     latest_inp = max(0, coerce_int(c.get("latest_input_tokens"), 0))
     latest_cr = max(0, coerce_int(c.get("latest_cache_read_tokens"), 0))
     latest_model = str(c.get("latest_model") or "")
+    seed_ts = c.get("latest_call_ts")
+    latest_ts = float(seed_ts) if isinstance(seed_ts, (int, float)) and not isinstance(seed_ts, bool) else None
     pending_plan = c.get("pending_plan_mode") if isinstance(c.get("pending_plan_mode"), str) else None
     loss_tokens = max(0, coerce_int(c.get("plan_mode_loss_tokens"), 0))
     loss_transition = str(c.get("plan_mode_transition") or "")
@@ -731,7 +736,7 @@ def fold_antigravity_step_metrics(
             else:
                 loss_tokens, loss_transition = 0, ""
             pending_plan = None
-            latest_ctx, latest_inp, latest_cr = m.context_tokens, m.input_tokens, m.cache_read_tokens
+            latest_ctx, latest_inp, latest_cr, latest_ts = m.context_tokens, m.input_tokens, m.cache_read_tokens, m.created_at
             if cur_model:
                 latest_model = cur_model
             continue
@@ -754,6 +759,7 @@ def fold_antigravity_step_metrics(
         "latest_input_tokens": latest_inp,
         "latest_cache_read_tokens": latest_cr,
         "latest_model": latest_model,
+        "latest_call_ts": latest_ts,
         "pending_plan_mode": pending_plan,
         "plan_mode_loss_tokens": loss_tokens,
         "plan_mode_transition": loss_transition,
