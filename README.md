@@ -9,7 +9,7 @@ Python 3.9+ stdlib 8-layer DAG: `cg-outline` (21 exts, optional `tree-sitter-lan
 | Harness | Config | Hooks | Read Caps | Compaction | Status UI |
 |---|---|---|---|---|---|
 | **Google Antigravity** | `hooks.json` | `PreInvocation`, `PreToolUse`, `PostToolUse` | `800` L (`45 KB`) | `O(delta)` `PreInvocation` (`200k`/`350k` tok) | IDE Bar & Panel |
-| **Claude Code** | `~/.claude/settings.json` | `PreToolUse`, `PostToolUse`, `PostToolUseFailure`, `PostToolBatch`, `PreCompact`, `SessionEnd`, `statusLine` | `2,000` L (`80 KB`) | `autoCompactWindow` + `PreCompact` | `statusLine` HUD |
+| **Claude Code** | `~/.claude/settings.json` | `PreToolUse`, `PostToolUse`, `PostToolUseFailure`, `PostToolBatch`, `PreCompact`, `SessionEnd`, `UserPromptSubmit`, `statusLine` | `2,000` L (`80 KB`) | `autoCompactWindow` + `PreCompact` | `statusLine` HUD |
 | **Cursor IDE** | `~/.cursor/hooks.json` | `preToolUse` (`cursor_pre_matcher`), `postToolUse`, `postToolUseFailure`, `preCompact` | `2,000` L (`80 KB`) | Native + `preCompact` | IDE Bar & Panel |
 | **OpenAI Codex** | `~/.codex/hooks.json`, `config.toml` | `PreToolUse`, `PostToolUse`, `PreCompact` | `Bash` / `exec_command` | `model_auto_compact_token_limit` + `PreCompact` | `cg_status.py` |
 
@@ -93,7 +93,7 @@ Enforced by `tests/test_module_boundaries.py` and `tests/test_version_source.py`
 | `integrations/atlassian_twg.py` | Integration | Opt-in CLI rewriter & JSON summarizer (`"atlassian_twg"`). |
 | `hooks/policy_engine.py` | Hooks | Pack evaluation, canonical Pass-2 fallbacks, hooks. |
 | `hooks/pre_tool_use.py` | Hooks | Policy passes, `range_trim`, CLI rewrites, regret. |
-| `hooks/pre_invocation.py` | Hooks | Antigravity `O(delta)` scan, compact sensor, probes. |
+| `hooks/pre_invocation.py` | Hooks | Antigravity `O(delta)` scan, compact sensor, probes; Claude cold-cache hint. |
 | `hooks/pre_compact.py` | Hooks | `PreCompact` read-cache, `shadow_spools`, policy reset. |
 | `hooks/post_tool_use.py` | Hooks | `PostToolUse`/`PostToolBatch` spooling, confirm, outcomes. |
 | `hooks/session_end.py` | Hooks | Clears `pending_reads`, closes windows, unlocked end. |

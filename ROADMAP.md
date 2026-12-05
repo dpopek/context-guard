@@ -431,7 +431,7 @@ Boolean capability flags in `PlatformMatrixContractV1` derive directly from `HAR
 | Dimension | Claude Code (`claude`) | Cursor (`cursor`) | OpenAI Codex (`codex`) | Google Antigravity (`antigravity`) |
 | :--- | :--- | :--- | :--- | :--- |
 | **Config & hook surfaces** | `~/.claude/settings.json`, `statusLine` HUD | `~/.cursor/hooks.json`, `~/.cursor/mcp.json`, VS Code statusbar ext | `~/.codex/hooks.json`, `~/.codex/config.toml` (`[features].hooks = true`) | `plugin.json`, `hooks.json`, IDE statusbar ext |
-| **Lifecycle hooks wired** | `PreToolUse`, `PostToolUse`, `PostToolUseFailure`, `PostToolBatch`, `PreCompact`, `SessionEnd` | `preToolUse`, `postToolUse`, `preCompact` | `PreToolUse`, `PostToolUse`, `PreCompact` | `PreInvocation`, `PreToolUse`, `PostToolUse` |
+| **Lifecycle hooks wired** | `PreToolUse`, `PostToolUse`, `PostToolUseFailure`, `PostToolBatch`, `PreCompact`, `SessionEnd`, `UserPromptSubmit` | `preToolUse`, `postToolUse`, `preCompact` | `PreToolUse`, `PostToolUse`, `PreCompact` | `PreInvocation`, `PreToolUse`, `PostToolUse` |
 | **`can_replace_tool_output`** | `True` (`PostToolUse` payload replacement) | `False` | `False` | `False` |
 | **`has_native_fail_closed_hook`** | `True` (`"onFailure": "block"` on CLI `>= 2.1.295`; `False` below `2.1.295`) | `True` (`"failClosed": true`) | `False` (blocks via `PreToolUse` `deny` / `exit 2`) | `False` (blocks via `PreToolUse` `decision="deny"` / `exit 2`) |
 | **`supports_apply_patch_block`** | `True` | `True` | `False` (built-in `apply_patch` bypasses `PreToolUse`) | `True` |

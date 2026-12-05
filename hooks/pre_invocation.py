@@ -6,6 +6,7 @@ import copy
 import json
 import os
 import sys
+import time
 from pathlib import Path
 from typing import Any, NamedTuple
 
@@ -13,6 +14,7 @@ _PLUGIN_ROOT = str(Path(__file__).resolve().parent.parent)
 if _PLUGIN_ROOT not in sys.path:
     sys.path.insert(0, _PLUGIN_ROOT)
 
+from core.cold_cache import claude_last_call, cold_hint, read_tail
 from core.contracts import (AntigravityScanState, AntigravityStepMetrics, fold_antigravity_step_metrics,
                             scan_antigravity_jsonl_delta)
 from core.platform_io import warn
@@ -197,13 +199,20 @@ def handle_pre_invocation(payload: dict[str, Any], state_dir: str | None = None)
     return {"injectSteps": steps} if steps else {}
 
 
+def handle_user_prompt_submit(payload: Any, now: float | None = None) -> dict[str, Any]:
+    """Claude Code UserPromptSubmit: add the cold-cache `/compact` hint as additionalContext; never blocks."""
+    path = payload.get("transcript_path") if isinstance(payload, dict) else None
+    hint = cold_hint("claude", claude_last_call(read_tail(path)), time.time() if now is None else now) if isinstance(path, str) and path else None
+    return {"hookSpecificOutput": {"hookEventName": "UserPromptSubmit", "additionalContext": hint}} if hint else {}
+
+
 def main() -> int:
     out_obj: dict[str, Any] = {}
     try:
         raw_input = sys.stdin.read()
         if raw_input.strip():
             payload = json.loads(raw_input)
-            out_obj = handle_pre_invocation(payload)
+            out_obj = handle_user_prompt_submit(payload) if sys.argv[1:3] == ["--harness", "claude"] else handle_pre_invocation(payload)
     except Exception as exc:  # noqa: BLE001 - hook CLI must fail open
         warn(f"pre_invocation main failed: {type(exc).__name__}: {exc}")
         out_obj = {}

@@ -1,7 +1,9 @@
 from __future__ import annotations
 
 import json
-from datetime import datetime, timezone
+import subprocess
+import sys
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
 
@@ -16,6 +18,9 @@ from core.cold_cache import (
     parse_iso_ts,
     read_tail,
 )
+from hooks.pre_invocation import handle_user_prompt_submit
+from services.harness_status import is_cg_command
+from services.installer_service import format_hook_script_path, install_all, resolve_python_command, uninstall_all
 
 BASE = datetime(2026, 12, 4, 10, 0, 0, tzinfo=timezone.utc).timestamp()
 
@@ -90,3 +95,49 @@ def test_read_tail_drops_partial_first_line_and_fails_quiet(tmp_path: Path) -> N
     big = tmp_path / "big.jsonl"  # Review Focus 3: the call record is cut, only tool output follows
     big.write_text(_assistant("2026-12-04T09:00:00.000Z", 150_000) + "\n" + json.dumps({"type": "user", "x": "y" * 5000}) + "\n", encoding="utf-8")
     assert claude_last_call(read_tail(str(big), max_bytes=4000)) is None
+
+
+def test_user_prompt_submit_adds_context_only_when_cold(tmp_path: Path) -> None:
+    t = tmp_path / "s.jsonl"
+    t.write_text(_assistant("2026-12-04T09:00:00.000Z", 150_000) + "\n", encoding="utf-8")
+    base = parse_iso_ts("2026-12-04T09:00:00.000Z") or 0.0
+    out = handle_user_prompt_submit({"transcript_path": str(t), "hook_event_name": "UserPromptSubmit"}, now=base + 61 * 60)
+    assert out["hookSpecificOutput"]["hookEventName"] == "UserPromptSubmit"
+    assert out["hookSpecificOutput"]["additionalContext"].startswith("CONTEXT-GUARD COLD CACHE:")
+    assert handle_user_prompt_submit({"transcript_path": str(t)}, now=base + 10 * 60) == {}
+    assert handle_user_prompt_submit({"transcript_path": str(tmp_path / "missing.jsonl")}, now=base + 61 * 60) == {}
+    assert handle_user_prompt_submit("not a dict", now=base) == {}
+
+
+def test_user_prompt_submit_cli_dispatches_on_harness_flag_and_exits_zero(tmp_path: Path) -> None:
+    script = Path(__file__).resolve().parent.parent / "hooks" / "pre_invocation.py"
+    t = tmp_path / "s.jsonl"
+    two_hours_ago = (datetime.now(timezone.utc) - timedelta(hours=2)).isoformat()
+    t.write_text(_assistant(two_hours_ago, 150_000) + "\n", encoding="utf-8")
+
+    def run(stdin: str) -> subprocess.CompletedProcess[str]:
+        return subprocess.run([sys.executable, str(script), "--harness", "claude"], input=stdin, text=True, capture_output=True, check=False)
+
+    cold = run(json.dumps({"transcript_path": str(t)}))
+    assert cold.returncode == 0 and "COLD CACHE" in json.loads(cold.stdout)["hookSpecificOutput"]["additionalContext"]
+    for stdin in ("{bad json", json.dumps({"transcript_path": str(tmp_path / "none.jsonl")})):
+        proc = run(stdin)
+        assert proc.returncode == 0 and json.loads(proc.stdout) == {}
+
+
+def test_installer_registers_and_removes_claude_prompt_hint(tmp_path: Path) -> None:
+    claude_cfg, cursor_cfg, codex_cfg, codex_toml = (tmp_path / n for n in ("claude.json", "cursor.json", "codex.json", "config.toml"))
+    foreign = {"hooks": [{"type": "command", "command": "echo foreign"}]}
+    claude_cfg.write_text(json.dumps({"hooks": {"UserPromptSubmit": [foreign]}}), encoding="utf-8")
+    for cfg in (cursor_cfg, codex_cfg):
+        cfg.write_text("{}", encoding="utf-8")
+    codex_toml.write_text('model = "gpt-6.1-sol"\n', encoding="utf-8")
+    plugin_root = Path(__file__).resolve().parent.parent
+    cmd = f"{resolve_python_command()} {format_hook_script_path(plugin_root / 'hooks' / 'pre_invocation.py')} --harness claude"
+    expected = {"hooks": [{"type": "command", "command": cmd, "timeout": 5}]}
+    install_all(plugin_root, claude_cfg, cursor_cfg, codex_cfg, codex_toml)
+    install_all(plugin_root, claude_cfg, cursor_cfg, codex_cfg, codex_toml)
+    assert json.loads(claude_cfg.read_text(encoding="utf-8"))["hooks"]["UserPromptSubmit"] == [foreign, expected]
+    assert is_cg_command(cmd) and not is_cg_command("python3 ./hooks/pre_invocation.py")
+    uninstall_all(claude_cfg, cursor_cfg, codex_cfg, codex_toml)
+    assert json.loads(claude_cfg.read_text(encoding="utf-8"))["hooks"]["UserPromptSubmit"] == [foreign]

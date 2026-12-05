@@ -38,10 +38,12 @@ CG_HOOK_SCRIPTS = (
     "/hooks/pre_compact.py",
     "/hooks/post_tool_use.py",
     "/hooks/session_end.py",
+    "/hooks/pre_invocation.py",
     "\\hooks\\pre_tool_use.py",
     "\\hooks\\pre_compact.py",
     "\\hooks\\post_tool_use.py",
     "\\hooks\\session_end.py",
+    "\\hooks\\pre_invocation.py",
 )
 
 

@@ -197,7 +197,7 @@ def _update_nested_hooks_json(
 
     events_to_clean = (
         "PreToolUse", "PreCompact", "PostToolUse", "PostToolUseFailure", "PostToolBatch",
-        "SessionStart", "SessionEnd", "Stop", *sorted(managed_events | {s.event_name for s in extra_hooks}),
+        "SessionStart", "SessionEnd", "Stop", "UserPromptSubmit", *sorted(managed_events | {s.event_name for s in extra_hooks}),
     )
     for evt_key in dict.fromkeys(events_to_clean):
         if isinstance((existing := hooks_root.get(evt_key)), list):
@@ -479,6 +479,7 @@ def install_all(
         status_script = format_hook_script_path(Path(plugin_root) / "bin" / "cg_status.py")
         post_script = format_hook_script_path(Path(plugin_root) / "hooks" / "post_tool_use.py")
         session_end_script = format_hook_script_path(Path(plugin_root) / "hooks" / "session_end.py")
+        pre_invocation_script = format_hook_script_path(Path(plugin_root) / "hooks" / "pre_invocation.py")
 
         pack_matchers, pack_hooks, managed_cmds, managed_frags, managed_events = _collect_pack_contributions(py_cmd, workspace_root=workspace_root)
         runtime_cfg = load_runtime_config()
@@ -500,7 +501,10 @@ def install_all(
             statusline_cmd=f"{py_cmd} {status_script} --claude-hud", manage_statusline=True,
             post_events=("PostToolUse", "PostToolUseFailure"), post_groups=claude_post_groups,
             unmatchered_events=(("PostToolBatch", f"{claude_post_cmd} --event PostToolBatch"), ("SessionEnd", f"{py_cmd} {session_end_script} --harness claude")),
-            extra_hooks=pack_hooks.get("claude", ()), managed_cmds=managed_cmds, managed_frags=managed_frags,
+            extra_hooks=(*pack_hooks.get("claude", ()), InstallerHookSpec(
+                harness="claude", event_name="UserPromptSubmit", command=f"{py_cmd} {pre_invocation_script} --harness claude", timeout=5,
+            )),
+            managed_cmds=managed_cmds, managed_frags=managed_frags,
             managed_events=managed_events, pre_handler_extra=claude_pre_extra, journal=j_arg,
         )
         cursor_post_matcher_val = cursor_post_matcher(opt_mode)

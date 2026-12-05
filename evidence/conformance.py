@@ -150,7 +150,7 @@ _HARNESS_SPECS: dict[str, dict[str, Any]] = {
     ),
     "claude": _hspec(
         "Claude Code", ["~/.claude/settings.json", "~/.claude/CLAUDE.md"],
-        ["PreToolUse", "PostToolUse", "PostToolUseFailure", "PostToolBatch", "PreCompact", "SessionEnd"],
+        ["PreToolUse", "PostToolUse", "PostToolUseFailure", "PostToolBatch", "PreCompact", "SessionEnd", "UserPromptSubmit"],
         "strict (tier-2 content-verified reads)", "native_post_tool_replacement_and_cg_spool_cli",
         "auto_approved_permission_modes_only (bypassPermissions, dontAsk, auto)",
         "transcript_cache_read_and_cache_creation_tokens", "transcript_derived",
