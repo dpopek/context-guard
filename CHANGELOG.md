@@ -9,6 +9,9 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and [Sem
 - **Cache-gap telemetry (`services/cache_gaps.py`):** `--usage` shows cache loss by idle gap per harness and thread, Claude writes by TTL.
 - **Cold-cache hint (`core/cold_cache.py`):** after a 60/30 min idle gap on >= 100k tokens, Claude Code and Antigravity suggest `/compact`.
 
+### Changed
+- **Docs:** module inventory moved from `README.md` to `ARCHITECTURE.md`; README is about half its former size.
+
 ## [5.5.3] - 2026-12-02
 
 ### Fixed

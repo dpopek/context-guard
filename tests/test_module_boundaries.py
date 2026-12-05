@@ -449,7 +449,7 @@ def test_outline_loc_ceiling_and_zero_hardcoded_user_paths() -> None:
                 f"Forbidden personal/company token '{leak}' found in {src_file.relative_to(ROOT)}"
             )
     extra_prod_files = [
-        *(ROOT / rel for rel in ("README.md", "AGENTS.md", "CHANGELOG.md", "plugin.json", "hooks.json", "LICENSE", "pyproject.toml")),
+        *(ROOT / rel for rel in ("README.md", "ARCHITECTURE.md", "AGENTS.md", "CHANGELOG.md", "plugin.json", "hooks.json", "LICENSE", "pyproject.toml")),
         *(p for p in sorted((ROOT / ".githooks").glob("*")) if p.is_file()),
         *sorted((ROOT / ".github" / "workflows").glob("*.yml")),
         *_iter_project_svg_files(ROOT),

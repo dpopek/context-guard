@@ -66,14 +66,16 @@ def test_no_version_literal_outside_the_manifests() -> None:
 def test_readme_version_modules_flags_and_config_stay_in_sync() -> None:
     version = _manifest_version(ROOT / "plugin.json")
     readme = (ROOT / "README.md").read_text(encoding="utf-8")
+    architecture = (ROOT / "ARCHITECTURE.md").read_text(encoding="utf-8")
     ext_readme = (ROOT / "vscode-extension" / "README.md").read_text(encoding="utf-8")
 
     assert f"# Context-Guard (v{version})" in readme
     assert f"advox.context-guard-statusbar-{version}" in readme
     assert f"context-guard-v{version}.zip" in readme
+    assert "](ARCHITECTURE.md)" in readme, "README.md must link to the module inventory in ARCHITECTURE.md"
 
     production_modules = sorted(
-        path.name
+        path.relative_to(ROOT).as_posix()
         for pattern in (
             "core/*.py",
             "policies/*.py",
@@ -88,8 +90,8 @@ def test_readme_version_modules_flags_and_config_stay_in_sync() -> None:
         for path in ROOT.glob(pattern)
         if path.name != "__init__.py"
     )
-    missing_modules = [mod for mod in production_modules if mod not in readme]
-    assert missing_modules == [], f"Undocumented modules in README.md: {missing_modules}"
+    missing_modules = [mod for mod in production_modules if f"`{mod}`" not in architecture]
+    assert missing_modules == [], f"Undocumented modules in ARCHITECTURE.md: {missing_modules}"
 
     for script in (ROOT / "bin" / "cg_status.py", ROOT / "bin" / "install_harnesses.py"):
         missing_flags = [flag for flag in _extract_cli_flags(script) if flag not in readme]

@@ -1,8 +1,6 @@
 # Context-Guard (v5.5.3)
 
-Zero-prompt Policy API v1 platform, Read Ledger v2 (`range_trim`), reversible spooler, artifact unwrapper, budget advisor, Evidence Engine, Governor, OTel exporter for **Antigravity**, **Claude Code**, **Cursor IDE**, **OpenAI Codex** (`macOS`, `Linux`, `Windows`).
-
-Python 3.9+ stdlib 8-layer DAG: `cg-outline` (21 exts, optional `tree-sitter-language-pack`), `policy_packs`, `cg-spool`, Outcomes v4, `cg doctor`, `cg budget`, `cg eval`, `cg explain`, `cg export --otel`.
+Zero-prompt token and context optimizer for **Antigravity**, **Claude Code**, **Cursor IDE** and **OpenAI Codex** on macOS, Linux and Windows: guarded reads, outlines, reversible output spooling, compaction hints, cost telemetry. Pure Python 3.9+ stdlib.
 
 ## Multi-Harness Support Matrix
 
@@ -15,7 +13,7 @@ Python 3.9+ stdlib 8-layer DAG: `cg-outline` (21 exts, optional `tree-sitter-lan
 
 ## Machine-Artifact `AUTO-OUTLINE` & Unwrap (`PreToolUse`)
 
-Code/Markdown reads never block; `cg-outline <path>` covers 21 exts; `AUTO-OUTLINE` unwraps bloated artifacts:
+Code/Markdown reads never block; `cg-outline <path>` covers 21 exts (optional `tree-sitter-language-pack`); `AUTO-OUTLINE` unwraps bloated artifacts:
 
 | Target | Trigger | Action |
 |---|---|---|
@@ -53,7 +51,7 @@ Trims test/grep boilerplate unless verbosity flags (`-v`/`--verbose`/`--tb=long`
 
 ### 4. Auto-Compact Sensor & Preamble Attribution
 - Scans `transcript*.jsonl` (`O(delta)`): `AUTO-COMPACT SENSOR` (`>= 200k` tok), `HARD STOP` (`>= 350k` tok; `512`/`1024 KB` fallback), Plan-Mode cache loss (`>= 30k`), `COLD CACHE` (`>= 100k` tok, `60`/`30` min idle).
-- Splits `claude`/`codex` `(cli)`/`(desktop)` (`mcp:ccd_*`), scores `Recent (10)`, computes 30d `sunset_verdict`, prunes old cursors (`usage_retention.py`).
+- Splits `claude`/`codex` `(cli)`/`(desktop)` (`mcp:ccd_*`), scores `Recent (10)`, computes 30d `sunset_verdict`, prunes old cursors.
 - **Budget Advisor (`cg budget`):** Audits preambles & MCPs read-only (`measured`/`estimated`/`unavailable`); `--probe` runs opt-in stdio `tools/list`.
 
 ### 5. Reversible Output Spooling & Regret (`spool/`)
@@ -61,99 +59,15 @@ Trims test/grep boilerplate unless verbosity flags (`-v`/`--verbose`/`--tb=long`
 - **Recovery & GC:** Stores `sp_<12hex>.txt` (`source_sha256`, `blob_sha256`, `24h`/`64`/`32 MB` GC) across `available`/`evicting`/`evicted`/`corrupt`; checks fd SHA-256 off-lock.
 - **Scoped Access & Spans:** `cg-spool`/MCP (`--workspace-root`) enforce `samefile()`; `spool/spans.py` tracks grep spans, source digests, verified turns, `ContextReceiptV1`.
 
-### 6. Evidence, Governor, Hardening & Conformance (`evidence/`, `services/`, `bin/`)
-- **Outcomes & 2026 Tariffs:** Joins costs by `call_id`/`step_idx` + `1/k` (`call_correlation.py`) with 2026 tariffs & aliases (`tariffs.py`, `cost_insights.js`).
-- **Ledger, Pilot & Governor:** Deduplicates `evidence_events.json`, verifies `evidence_report.json` gates (`--readiness`, `--save-gate`), enforces breakers.
-- **Explain, OTel & Hardening:** `cg explain <event-id>` inspects `ExplainContractV1`; `cg export --otel` emits OTLP/HTTP (`partialSuccess`); `--hardening-check` runs 8 gates.
-- **Platform & Conformance:** Freezes `POLICY_API_VERSION = 1` + 17 `CORE_SCHEMA_VERSIONS`; `--contracts`, `--conformance`, `--platform-matrix` check 10 gates (`offline_benchmarks_included`, `adapter_contract_only`).
+### 6. Evidence, Governor, Hardening & Conformance
+- **Outcomes & 2026 Tariffs:** Joins costs by `call_id`/`step_idx` + `1/k` with tariffs & Antigravity aliases.
+- **Ledger, Pilot & Governor:** Deduplicates `evidence_events.json`, verifies `evidence_report.json` gates, enforces breakers.
+- **Explain, OTel & Hardening:** `cg explain <event-id>` inspects `ExplainContractV1`; `cg export --otel` emits OTLP/HTTP (`partialSuccess`); `cg eval --hardening-check` runs the hardening gates.
+- **Platform & Conformance:** Freezes `POLICY_API_VERSION = 1` + 17 `CORE_SCHEMA_VERSIONS`; checked by `cg doctor --contracts` / `cg eval --conformance` (`offline_benchmarks_included`, `adapter_contract_only`).
 
-## Architecture & Module Inventory
+## Architecture
 
-Enforced by `tests/test_module_boundaries.py` and `tests/test_version_source.py`:
-- **8-Layer DAG:** `Tarjan File/Package SCC == 0` (`core` -> `policies` -> `spool`/`integrations` -> `hooks` -> `services` -> `evidence` -> `bin`).
-- **Hygiene & Ceilings:** `0` prod `assert`s/`X as X`, `.py <= 800` LOC (`bin/* <= 350`), `hooks/*.py < 6,800` LOC, independent locks + `os.replace`.
-
-| Module | Layer | Responsibility |
-|---|---|---|
-| `core/platform_io.py` | Core | Cross-OS `flock`, atomic I/O, quarantine, `warn`. |
-| `core/contracts.py` | Core | `HARNESS_CAPABILITIES`, `PendingRead`, `PlannerMeta`, `SpoolDecision`. |
-| `core/cold_cache.py` | Core | Cold-cache `/compact` hint: idle gap, context size, message. |
-| `core/scrub.py` | Core | Canonical PII, path, domain, artifact scrubber. |
-| `core/shell_lexer.py` | Core | Shell prep, segmentation, tokenization, unwrapping. |
-| `policies/api.py` | Policy | `POLICY_API_VERSION = 1`, `CORE_SCHEMA_VERSIONS`, contracts. |
-| `policies/governor.py` | Policy | Governor modes, ceilings, persisted gate, breakers. |
-| `policies/loader.py` | Policy | Verified pack loader (`file_hashes`, `tree_sha256`). |
-| `policies/repeat_deny.py` | Policy | Session-scoped repeat-deny escalation note (fail-open). |
-| `spool/receipts.py` | Spool | Workspace `samefile`, link checks, `receipts.jsonl`. |
-| `spool/store.py` | Spool | Write-once blobs, UTF-8/byte guard, fd-safe GC, inspect. |
-| `spool/gc.py` | Spool | Dedup blob verification, epoch/inode GC, orphan staging. |
-| `spool/spans.py` | Spool | Grep span metrics, raw source digests, verified turn keys. |
-| `spool/classifier.py` | Spool | Command signatures, verbose overrides, follow-ups. |
-| `spool/mcp_server.py` | Spool | Dual-framed stdio MCP and `.cursor/mcp.json` sync. |
-| `integrations/atlassian_twg.py` | Integration | Opt-in CLI rewriter & JSON summarizer (`"atlassian_twg"`). |
-| `hooks/policy_engine.py` | Hooks | Pack evaluation, canonical Pass-2 fallbacks, hooks. |
-| `hooks/pre_tool_use.py` | Hooks | Policy passes, `range_trim`, CLI rewrites, regret. |
-| `hooks/pre_invocation.py` | Hooks | Antigravity `O(delta)` scan, compact sensor, probes; Claude cold-cache hint. |
-| `hooks/pre_compact.py` | Hooks | `PreCompact` read-cache, `shadow_spools`, policy reset. |
-| `hooks/post_tool_use.py` | Hooks | `PostToolUse`/`PostToolBatch` spooling, confirm, outcomes. |
-| `hooks/session_end.py` | Hooks | Clears `pending_reads`, closes windows, unlocked end. |
-| `hooks/harness_adapter.py` | Hooks | 4-harness payload & spool normalization (`delete_file`). |
-| `hooks/read_planner.py` | Hooks | Pure `decide_file_read`, TOCTOU commits, unwrap plan. |
-| `hooks/shell_parser.py` | Hooks | Quiet CLI rewriter, `cg-outline` detector, read parser. |
-| `hooks/session_lifecycle.py` | Hooks | Checkpoint compaction & rewind state pruning. |
-| `hooks/state_store.py` | Hooks | State dir, subagents, `StatePersistenceError`, RO. |
-| `hooks/file_io.py` | Hooks | Streaming 64 KB `SHA-256` (`10 MB`), lines, `tail -n`. |
-| `hooks/config.py` | Hooks | Pure stat-keyed `config.json` loader & path resolver. |
-| `hooks/drift_probe.py` | Hooks | Claude CLI probe & security drift/corruption checks. |
-| `hooks/outline.py` | Outliners | AST/regex/tree-sitter outliner across 21 exts (`<= 2 MB`). |
-| `hooks/markup_outliners.py` | Outliners | Outliners for `.phtml`/`.vue`/`.xml`/`.md`/`.diff`/`.json`/`.yaml`. |
-| `hooks/json_outliners.py` | Outliners | Unwrappers for MCP JSON envelopes, rows, transcripts. |
-| `hooks/telemetry_core.py` | Telemetry | Pure core for stats, daily rollups, `shadow` state. |
-| `hooks/telemetry.py` | Telemetry | Locked shell for `stats.json`, `shadow.json`, slice caps. |
-| `hooks/outcomes.py` | Telemetry | `O(1)` Outcomes v4 (`outcomes.json`), `WindowAction`. |
-| `hooks/shell_output.py` | Telemetry | Shell stdout/stderr extraction & `stats.json` updates. |
-| `hooks/model_identity.py` | Telemetry | Canonical model slugs (AG/Claude/Codex) & labels. |
-| `services/installer_service.py` | Services | 4-harness installer/uninstaller with `RollbackJournal`. |
-| `services/migration_guard.py` | Services | `StagedPackTransaction`, rollback journal, preflight. |
-| `services/harness_status.py` | Services | Cycle-free status verifier & matcher merger. |
-| `services/codex_toml.py` | Services | Lexical TOML scanner for `~/.codex/config.toml`. |
-| `services/instruction_block.py` | Services | `cg*` PATH shims & managed instruction rule blocks. |
-| `services/status_service.py` | Services | Status line, Claude HUD, Markdown/JSON, doctor. |
-| `services/explain_service.py` | Services | Scrubbed intervention explainer (`ExplainContractV1`). |
-| `services/export_service.py` | Services | Off-hot-path stdlib OTLP/JSON & NDJSON exporter. |
-| `services/replay_benchmark.py` | Services | `--replay`, `--benchmark`, Schema v4 totals, hygiene. |
-| `services/mcp_inventory.py` | Services | Passive 4-harness MCP inventory, overlaps, `--probe`. |
-| `services/budget_advisor.py` | Services | Preamble measurements, `session_profiles`, advice. |
-| `services/antigravity_cache.py` | Services | Antigravity cache-loss causes, context bands. |
-| `services/cache_gaps.py` | Services | Cache loss by idle gap. |
-| `services/token_usage.py` | Services | Incremental reader (`token_usage.json` v3, retention). |
-| `services/usage_retention.py` | Services | Seals old cursors & prunes stale `seen_ids`. |
-| `services/transcript_parsers.py` | Services | Stateless parsers, `call_ids`/`step_idx`, UTC norm. |
-| `services/call_correlation.py` | Services | Per-`call_id`/`step_idx` turn cost index and join. |
-| `services/preamble_attribution.py` | Services | Instruction sizing, CLI/Desktop split, `sunset_verdict`. |
-| `services/usage_report.py` | Services | Formats token usage, cache share, preambles, sunset. |
-| `services/outcomes_report.py` | Services | Outcomes v4 & call/step-weighted cost attribution. |
-| `services/tariffs.py` | Services | 2026 tariffs, Antigravity aliases (`TARIFF_EFFECTIVE_DATE`). |
-| `evidence/ledger.py` | Evidence | Deduplicated `evidence_events.json`, static ceilings. |
-| `evidence/metrics.py` | Evidence | `Cost per Passed Run`, noise guard, CIs, matrix plan. |
-| `evidence/runner.py` | Evidence | Campaign controls, isolated executor, 8-gate check. |
-| `evidence/pilot_runner.py` | Evidence | Pilot readiness, plans, `evidence_report.json` gate. |
-| `evidence/conformance.py` | Evidence | 4-harness matrix, `replay_governor_decisions`, 10 gates. |
-| `bin/cg.py` | CLI | Unified `cg` (`doctor`, `eval`, `explain`, `export`, `budget`, `status`, `spool`, `outline`, `help`). |
-| `bin/cg_eval.py` | CLI | Evidence CLI (`--conformance`, `--readiness`, `--save-gate`). |
-| `bin/cg_explain.py` | CLI | Thin CLI for `cg explain <event-id>`. |
-| `bin/cg_export.py` | CLI | Thin CLI for `cg export --otel`, `--ndjson`, `--endpoint`. |
-| `bin/cg_budget.py` | CLI | Budget CLI (`--preamble`, `--mcp`, `--recommendations`, `--probe`). |
-| `bin/cg_status.py` | CLI | Status CLI (`--short`, `--claude-hud`, `--outcomes`, `--usage`, `--doctor`, `--replay`, `--benchmark`, `--public-json`). |
-| `bin/cg_spool.py` | CLI | Spool CLI/MCP (`slice`, `grep`, `list`, `gc`, `mcp`). |
-| `bin/install_harnesses.py` | CLI | Installer CLI (`--install`, `--uninstall`, `--status`, `--dry-run`, `--pack-source`). |
-| `bin/outline.py` | CLI | CLI wrapper around `hooks/outline.py` (`cg-outline`). |
-| `bin/update_check.py` | CLI | Non-blocking `origin` tag checker (`update.json`). |
-| `vscode-extension/extension.js` | IDE | Status pill, 4s pulse, report panel, `update.lock` backoff. |
-| `vscode-extension/view_model.js` | IDE | Normalization, `outputs_spooled`/`reliability_failures`, CSP. |
-| `vscode-extension/updater.js` | IDE | Self-updater, dirty precheck, `git reset --keep`. |
-| `vscode-extension/renderers.js` | IDE | Escaped tooltip Markdown, SVG donut HTML, reports. |
-| `vscode-extension/cost_insights.js` | IDE | Non-counterfactual costs, 2026 tariffs & aliases. |
+8-layer acyclic DAG with independent locks + `os.replace`. Module inventory and layer rules: [ARCHITECTURE.md](ARCHITECTURE.md).
 
 ## Installation & Multi-Harness Setup
 
@@ -207,4 +121,4 @@ pytest tests/ -q
 
 ## Roadmap & License
 
-See [ROADMAP.md](ROADMAP.md) (Part III–V) for Policy API v1, 8-layer DAG, 4-harness matrix, release contracts. [MIT License](LICENSE).
+[ROADMAP.md](ROADMAP.md) · [MIT License](LICENSE).
