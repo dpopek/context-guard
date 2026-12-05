@@ -10,9 +10,11 @@ from typing import Any
 import pytest
 
 from core.cold_cache import (
+    CLAUDE_IDLE_COMPACT_MIN_TOKENS,
     COLD_GAP_MINUTES,
     MIN_CONTEXT_TOKENS,
     LastCall,
+    claude_idle_compact_min_tokens,
     claude_last_call,
     cold_hint,
     parse_iso_ts,
@@ -95,6 +97,41 @@ def test_claude_last_call_keeps_records_with_unicode_line_separators_whole() -> 
     last = claude_last_call(older + "\n" + newest + "\n")
     assert last is not None and last.ts == parse_iso_ts("2026-12-04T10:00:05.000Z")
 
+
+def _cached_call(ctx: int, five_min: int = 0, one_hour: int = 0, ts: str = "2026-12-04T09:00:00.000Z") -> str:
+    usage = {"input_tokens": 2, "cache_read_input_tokens": ctx - 2 - five_min - one_hour,
+             "cache_creation_input_tokens": five_min + one_hour,
+             "cache_creation": {"ephemeral_5m_input_tokens": five_min, "ephemeral_1h_input_tokens": one_hour}}
+    return json.dumps({"type": "assistant", "isSidechain": False, "timestamp": ts, "message": {"usage": usage}})
+
+
+def test_claude_last_call_flags_calls_that_wrote_only_five_minute_cache() -> None:
+    assert claude_last_call(_cached_call(215_000, five_min=900)) == LastCall(BASE - 3600, 215_000, short_ttl=True)
+    assert claude_last_call(_cached_call(215_000, one_hour=900)) == LastCall(BASE - 3600, 215_000, short_ttl=False)
+    assert claude_last_call(_cached_call(215_000)) == LastCall(BASE - 3600, 215_000, short_ttl=False)
+    assert claude_last_call(_assistant("2026-12-04T09:00:00.000Z", 215_000)) == LastCall(BASE - 3600, 215_000)
+
+
+def test_claude_idle_compact_threshold_follows_documented_default_floor_and_env() -> None:
+    key = "CLAUDE_CODE_IDLE_COMPACT_MIN_TOKENS"
+    assert CLAUDE_IDLE_COMPACT_MIN_TOKENS == 200_000
+    assert claude_idle_compact_min_tokens({}, []) == 200_000
+    assert claude_idle_compact_min_tokens({key: "150000"}, []) == 150_000
+    assert claude_idle_compact_min_tokens({key: "50000"}, []) == 100_000  # raised to the 100k floor
+    for bad in ("", "abc", "0", "-5", "1.5"):
+        assert claude_idle_compact_min_tokens({key: bad}, []) == 200_000
+    assert claude_idle_compact_min_tokens({}, [{"env": {key: "120000"}}]) == 120_000
+
+
+def test_claude_idle_compact_threshold_is_none_when_settings_or_env_turn_it_off() -> None:
+    assert claude_idle_compact_min_tokens({"DISABLE_AUTO_COMPACT": "1"}, []) is None
+    assert claude_idle_compact_min_tokens({"DISABLE_AUTO_COMPACT": "0"}, []) == 200_000
+    assert claude_idle_compact_min_tokens({}, [{"env": {"DISABLE_AUTO_COMPACT": "true"}}]) is None
+    assert claude_idle_compact_min_tokens({}, [{"idleCompaction": False}]) is None
+    assert claude_idle_compact_min_tokens({}, [{"autoCompactEnabled": False}]) is None
+    assert claude_idle_compact_min_tokens({}, [{"idleCompaction": False}, {"idleCompaction": True}]) == 200_000
+    assert claude_idle_compact_min_tokens({}, [{"idleCompaction": "false"}]) == 200_000  # not a boolean: ignored
+
 def test_read_tail_drops_partial_first_line_and_fails_quiet(tmp_path: Path) -> None:
     p = tmp_path / "t.jsonl"
     p.write_text("A" * 100 + "\n" + "second\n", encoding="utf-8")
@@ -117,6 +154,46 @@ def test_user_prompt_submit_adds_context_only_when_cold(tmp_path: Path) -> None:
     assert handle_user_prompt_submit({"transcript_path": str(t)}, now=base + 10 * 60) == {}
     assert handle_user_prompt_submit({"transcript_path": str(tmp_path / "missing.jsonl")}, now=base + 61 * 60) == {}
     assert handle_user_prompt_submit("not a dict", now=base) == {}
+
+
+@pytest.fixture
+def claude_home(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
+    home = tmp_path / "home"
+    monkeypatch.setenv("HOME", str(home))
+    for var in ("CLAUDE_CODE_IDLE_COMPACT_MIN_TOKENS", "DISABLE_AUTO_COMPACT"):
+        monkeypatch.delenv(var, raising=False)
+    return home
+
+
+def _write_settings(path: Path, data: dict[str, Any]) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps(data), encoding="utf-8")
+
+
+def _prompt_after_87_min(tmp_path: Path, record: str, cwd: Path | None = None) -> dict[str, Any]:
+    t = tmp_path / "s.jsonl"
+    t.write_text(record + "\n", encoding="utf-8")
+    payload: dict[str, Any] = {"transcript_path": str(t), **({"cwd": str(cwd)} if cwd else {})}
+    return handle_user_prompt_submit(payload, now=BASE - 3600 + 87 * 60)
+
+
+def test_user_prompt_submit_defers_to_native_idle_compaction_at_its_threshold(tmp_path: Path, claude_home: Path) -> None:
+    assert _prompt_after_87_min(tmp_path, _cached_call(215_000, one_hour=900)) == {}
+    assert _prompt_after_87_min(tmp_path, _cached_call(199_999, one_hour=900)) != {}
+    assert _prompt_after_87_min(tmp_path, _cached_call(215_000, five_min=900)) != {}  # 5-min TTL: no idle compaction
+
+
+def test_user_prompt_submit_hints_above_threshold_when_idle_compaction_is_off(tmp_path: Path, claude_home: Path) -> None:
+    project = tmp_path / "project"
+    _write_settings(project / ".claude" / "settings.local.json", {"idleCompaction": False})
+    assert _prompt_after_87_min(tmp_path, _cached_call(215_000, one_hour=900), cwd=project) != {}
+    _write_settings(project / ".claude" / "settings.local.json", {"idleCompaction": True})
+    _write_settings(project / ".claude" / "settings.json", {"idleCompaction": False})
+    assert _prompt_after_87_min(tmp_path, _cached_call(215_000, one_hour=900), cwd=project) == {}  # local wins
+    _write_settings(claude_home / ".claude" / "settings.json", {"autoCompactEnabled": False})
+    assert _prompt_after_87_min(tmp_path, _cached_call(215_000, one_hour=900)) != {}
+    (claude_home / ".claude" / "settings.json").write_text("{broken", encoding="utf-8")
+    assert _prompt_after_87_min(tmp_path, _cached_call(215_000, one_hour=900)) == {}
 
 
 def test_user_prompt_submit_cli_dispatches_on_harness_flag_and_exits_zero(tmp_path: Path) -> None:

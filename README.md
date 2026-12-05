@@ -51,6 +51,7 @@ Trims test/grep boilerplate unless verbosity flags (`-v`/`--verbose`/`--tb=long`
 
 ### 4. Auto-Compact Sensor & Preamble Attribution
 - Scans `transcript*.jsonl` (`O(delta)`): `AUTO-COMPACT SENSOR` (`>= 200k` tok), `HARD STOP` (`>= 350k` tok; `512`/`1024 KB` fallback), Plan-Mode cache loss (`>= 30k`), `COLD CACHE` (`>= 100k` tok, `60`/`30` min idle).
+- **Cold Cache vs `idleCompaction`:** Claude skips the hint at or above its native idle-compaction threshold (`CLAUDE_CODE_IDLE_COMPACT_MIN_TOKENS`, default `200k`) unless that is turned off.
 - Splits `claude`/`codex` `(cli)`/`(desktop)` (`mcp:ccd_*`), scores `Recent (10)`, computes 30d `sunset_verdict`, prunes old cursors.
 - **Budget Advisor (`cg budget`):** Audits preambles & MCPs read-only (`measured`/`estimated`/`unavailable`); `--probe` runs opt-in stdio `tools/list`.
 

@@ -5,23 +5,33 @@ from __future__ import annotations
 from dataclasses import dataclass
 from datetime import datetime, timezone
 import json
+from pathlib import Path
 import re
-from typing import Any
+from typing import Any, Mapping, Sequence
 
 COLD_GAP_MINUTES: dict[str, int] = {"claude": 60, "antigravity": 30}
 MIN_CONTEXT_TOKENS = 100_000
 TAIL_BYTES = 256 * 1024
+# Claude Code's native idle compaction (`idleCompaction`, settings reference): default and floor
+# of `CLAUDE_CODE_IDLE_COMPACT_MIN_TOKENS`. It applies its summary only after the user's next
+# prompt, so a UserPromptSubmit hook cannot see its compact_boundary yet.
+CLAUDE_IDLE_COMPACT_MIN_TOKENS = 200_000
+CLAUDE_IDLE_COMPACT_FLOOR_TOKENS = 100_000
 
 _FRACTION_RE = re.compile(r"\.(\d+)")
+_DIGITS_RE = re.compile(r"\s*\d+\s*")
 _USAGE_KEYS = ("input_tokens", "cache_read_input_tokens", "cache_creation_input_tokens")
+_TRUTHY = ("1", "true", "yes", "on")
 
 
 @dataclass(frozen=True)
 class LastCall:
-    """The last main-thread model call: epoch seconds and context size in tokens."""
+    """The last main-thread model call: epoch seconds, context size in tokens, and whether it
+    wrote prompt cache only with the 5-minute TTL (native idle compaction needs the 1-hour TTL)."""
 
     ts: float
     context_tokens: int
+    short_ttl: bool = False
 
 
 def parse_iso_ts(value: Any) -> float | None:
@@ -39,13 +49,19 @@ def parse_iso_ts(value: Any) -> float | None:
     return parsed.timestamp()
 
 
+def _count(value: Any) -> int:
+    return value if isinstance(value, int) and not isinstance(value, bool) and value >= 0 else 0
+
+
 def _context_tokens(usage: dict[str, Any]) -> int:
-    total = 0
-    for key in _USAGE_KEYS:
-        val = usage.get(key)
-        if isinstance(val, int) and not isinstance(val, bool) and val >= 0:
-            total += val
-    return total
+    return sum(_count(usage.get(key)) for key in _USAGE_KEYS)
+
+
+def _short_ttl_only(usage: dict[str, Any]) -> bool:
+    created = usage.get("cache_creation")
+    if not isinstance(created, dict):
+        return False
+    return _count(created.get("ephemeral_5m_input_tokens")) > 0 and _count(created.get("ephemeral_1h_input_tokens")) == 0
 
 
 def claude_last_call(tail: str) -> LastCall | None:
@@ -69,8 +85,57 @@ def claude_last_call(tail: str) -> LastCall | None:
         if ctx <= 0:
             continue
         ts = parse_iso_ts(obj.get("timestamp"))
-        return None if ts is None else LastCall(ts, ctx)
+        return None if ts is None else LastCall(ts, ctx, _short_ttl_only(usage))
     return None
+
+
+def claude_idle_compact_min_tokens(env: Mapping[str, str], settings: Sequence[Mapping[str, Any]]) -> int | None:
+    """Claude Code's native idle-compaction threshold in tokens, or None when env or settings turn it off.
+
+    `settings` holds the user, project and local settings objects in increasing precedence; their
+    `env` blocks override the process environment, as Claude Code applies them.
+    """
+    merged_env = dict(env)
+    flags: dict[str, bool] = {}
+    for layer in settings:
+        layer_env = layer.get("env")
+        if isinstance(layer_env, Mapping):
+            merged_env.update((k, v) for k, v in layer_env.items() if isinstance(k, str) and isinstance(v, str))
+        for key in ("idleCompaction", "autoCompactEnabled"):
+            if isinstance(layer.get(key), bool):
+                flags[key] = layer[key]
+    if merged_env.get("DISABLE_AUTO_COMPACT", "").strip().lower() in _TRUTHY or False in flags.values():
+        return None
+    raw = merged_env.get("CLAUDE_CODE_IDLE_COMPACT_MIN_TOKENS", "")
+    if _DIGITS_RE.fullmatch(raw) and int(raw) > 0:
+        return max(CLAUDE_IDLE_COMPACT_FLOOR_TOKENS, int(raw))
+    return CLAUDE_IDLE_COMPACT_MIN_TOKENS
+
+
+def read_claude_settings(home: Path, cwd: str | None) -> list[dict[str, Any]]:
+    """User, project and local Claude Code settings objects in increasing precedence; unreadable files are skipped."""
+    paths = [home / ".claude" / "settings.json"]
+    if cwd:
+        paths += [Path(cwd) / ".claude" / "settings.json", Path(cwd) / ".claude" / "settings.local.json"]
+    layers: list[dict[str, Any]] = []
+    for path in paths:
+        try:
+            data = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            continue
+        if isinstance(data, dict):
+            layers.append(data)
+    return layers
+
+
+def claude_cold_hint(transcript_path: str, cwd: str | None, now: float, env: Mapping[str, str], home: Path) -> str | None:
+    """Claude's cold-cache hint, or None when native idle compaction already replaced the context."""
+    last = claude_last_call(read_tail(transcript_path))
+    hint = cold_hint("claude", last, now)
+    if hint is None or last is None or last.short_ttl:
+        return hint
+    native_min = claude_idle_compact_min_tokens(env, read_claude_settings(home, cwd))
+    return None if native_min is not None and last.context_tokens >= native_min else hint
 
 
 def read_tail(path: str, max_bytes: int = TAIL_BYTES) -> str:

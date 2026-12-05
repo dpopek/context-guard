@@ -14,7 +14,7 @@ _PLUGIN_ROOT = str(Path(__file__).resolve().parent.parent)
 if _PLUGIN_ROOT not in sys.path:
     sys.path.insert(0, _PLUGIN_ROOT)
 
-from core.cold_cache import LastCall, claude_last_call, cold_hint, read_tail
+from core.cold_cache import LastCall, claude_cold_hint, cold_hint
 from core.contracts import (AntigravityScanState, AntigravityStepMetrics, fold_antigravity_step_metrics,
                             scan_antigravity_jsonl_delta)
 from core.platform_io import warn
@@ -207,8 +207,8 @@ def handle_pre_invocation(payload: dict[str, Any], state_dir: str | None = None,
 
 def handle_user_prompt_submit(payload: Any, now: float | None = None) -> dict[str, Any]:
     """Claude Code UserPromptSubmit: add the cold-cache `/compact` hint as additionalContext; never blocks."""
-    path = payload.get("transcript_path") if isinstance(payload, dict) else None
-    hint = cold_hint("claude", claude_last_call(read_tail(path)), time.time() if now is None else now) if isinstance(path, str) and path else None
+    path, cwd = (payload.get("transcript_path"), payload.get("cwd")) if isinstance(payload, dict) else (None, None)
+    hint = claude_cold_hint(path, cwd if isinstance(cwd, str) else None, time.time() if now is None else now, os.environ, Path.home()) if isinstance(path, str) and path else None
     return {"hookSpecificOutput": {"hookEventName": "UserPromptSubmit", "additionalContext": hint}} if hint else {}
 
 

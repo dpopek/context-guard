@@ -8,7 +8,7 @@ Production code is an 8-layer acyclic import DAG: `core` -> `policies` -> `spool
 |---|---|
 | `core/platform_io.py` | Cross-OS `flock`, atomic I/O, quarantine, `warn`. |
 | `core/contracts.py` | `HARNESS_CAPABILITIES`, `PendingRead`, `PlannerMeta`, `SpoolDecision`. |
-| `core/cold_cache.py` | Cold-cache `/compact` hint: idle gap, context size, message. |
+| `core/cold_cache.py` | Cold-cache `/compact` hint: idle gap, context size, message; defers to Claude's native `idleCompaction`. |
 | `core/scrub.py` | Canonical PII, path, domain, artifact scrubber. |
 | `core/shell_lexer.py` | Shell prep, segmentation, tokenization, unwrapping. |
 
