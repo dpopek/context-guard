@@ -50,7 +50,7 @@ def _context_tokens(usage: dict[str, Any]) -> int:
 
 def claude_last_call(tail: str) -> LastCall | None:
     """Return the newest main-thread Claude call in a transcript tail, or None if none is usable."""
-    for line in reversed(tail.splitlines()):
+    for line in reversed(tail.split("\n")):  # not splitlines(): JSON may hold raw U+2028/U+0085
         try:
             obj = json.loads(line)
         except ValueError:

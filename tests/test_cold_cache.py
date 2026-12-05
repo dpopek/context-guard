@@ -86,6 +86,14 @@ def test_claude_last_call_skips_zero_usage_records() -> None:
     assert last is not None and last.ts == parse_iso_ts("2026-12-04T09:00:00.000Z")
 
 
+def test_claude_last_call_keeps_records_with_unicode_line_separators_whole() -> None:
+    older = _assistant("2026-12-04T08:00:00.000Z", 150_000)
+    newest = json.dumps({"type": "assistant", "isSidechain": False, "timestamp": "2026-12-04T10:00:05.000Z",
+                         "message": {"content": "a\u2028b\u2029c\x85d",
+                                     "usage": {"input_tokens": 2, "cache_read_input_tokens": 149_998}}}, ensure_ascii=False)
+    last = claude_last_call(older + "\n" + newest + "\n")
+    assert last is not None and last.ts == parse_iso_ts("2026-12-04T10:00:05.000Z")
+
 def test_read_tail_drops_partial_first_line_and_fails_quiet(tmp_path: Path) -> None:
     p = tmp_path / "t.jsonl"
     p.write_text("A" * 100 + "\n" + "second\n", encoding="utf-8")
