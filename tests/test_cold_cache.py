@@ -21,6 +21,7 @@ from core.cold_cache import (
 from core.contracts import fold_antigravity_step_metrics, parse_antigravity_step_metrics
 from hooks.pre_invocation import HARD_CONTEXT_TOKENS, SOFT_CONTEXT_TOKENS, handle_pre_invocation, handle_user_prompt_submit
 from services.harness_status import is_cg_command
+from tests.helpers import read_session_state
 from services.installer_service import format_hook_script_path, install_all, resolve_python_command, uninstall_all
 
 BASE = datetime(2026, 12, 4, 10, 0, 0, tzinfo=timezone.utc).timestamp()
@@ -206,3 +207,13 @@ def test_antigravity_no_hint_for_subagent_missing_timestamp_or_after_checkpoint(
     assert _ag(tmp_path / "nots", [_planner(5, 150_000, AG_TS), _planner(6, 150_000)], base + 31 * 60) == {}  # Review Focus 4
     cp = json.dumps({"step_index": 6, "type": "CHECKPOINT"})
     assert _ag(tmp_path / "cp", [_planner(5, 150_000, AG_TS), cp], base + 31 * 60) == {}
+
+
+def test_antigravity_cold_hint_records_soft_cooldown_only_when_it_replaces_the_reminder(tmp_path: Path) -> None:
+    base = parse_iso_ts(AG_TS) or 0.0
+    soft = _messages(_ag(tmp_path / "soft", [_planner(5, SOFT_CONTEXT_TOKENS, AG_TS)], base + 31 * 60, steps=12))
+    assert len(soft) == 1 and soft[0].startswith("CONTEXT-GUARD COLD CACHE:")
+    assert read_session_state(tmp_path / "soft" / "state")["last_compact_warn_step"] == 12
+    alone = _messages(_ag(tmp_path / "alone", [_planner(5, 150_000, AG_TS)], base + 31 * 60, steps=12))
+    assert len(alone) == 1 and alone[0].startswith("CONTEXT-GUARD COLD CACHE:")
+    assert int(read_session_state(tmp_path / "alone" / "state").get("last_compact_warn_step") or 0) == 0
