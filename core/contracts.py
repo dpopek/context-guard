@@ -710,6 +710,9 @@ def fold_antigravity_step_metrics(
     pending_plan = c.get("pending_plan_mode") if isinstance(c.get("pending_plan_mode"), str) else None
     loss_tokens = max(0, coerce_int(c.get("plan_mode_loss_tokens"), 0))
     loss_transition = str(c.get("plan_mode_transition") or "")
+    raw_models = c.get("post_cp_models")
+    post_cp_models = [x for x in raw_models if isinstance(x, str) and x][:8] if isinstance(raw_models, list) else []
+    post_cp_churn = bool(c.get("post_cp_model_churn", False))
     has_canon_planner = any(m.record_type == "PLANNER_RESPONSE" for m in canon_metrics)
     raw_events = (
         list(canon_metrics) + list(full_metrics)
@@ -731,7 +734,7 @@ def fold_antigravity_step_metrics(
             cur_model = m.model or latest_model
             if latest_ctx >= ANTIGRAVITY_LOSS_MIN_PREV_CTX and m.cache_read_tokens < ANTIGRAVITY_LOSS_RATIO * latest_ctx:
                 if pending_plan or (latest_model and cur_model and latest_model != cur_model):
-                    loss_tokens = m.input_tokens
+                    loss_tokens, post_cp_churn = m.input_tokens, True
                     loss_transition = f"plan_mode_{pending_plan}" if pending_plan else f"{latest_model}->{cur_model}"
             else:
                 loss_tokens, loss_transition = 0, ""
@@ -739,6 +742,8 @@ def fold_antigravity_step_metrics(
             latest_ctx, latest_inp, latest_cr, latest_ts = m.context_tokens, m.input_tokens, m.cache_read_tokens, m.created_at
             if cur_model:
                 latest_model = cur_model
+                if cur_model not in post_cp_models and len(post_cp_models) < 8:
+                    post_cp_models.append(cur_model)
             continue
         if m.step_index is not None:
             ctrl_key = (m.step_index, m.record_type)
@@ -747,11 +752,13 @@ def fold_antigravity_step_metrics(
             seen_ctrl.add(ctrl_key)
             max_ctrl_step = max(max_ctrl_step, m.step_index)
         if m.is_checkpoint:
-            pending_plan, loss_tokens, loss_transition = None, 0, ""
+            pending_plan, loss_tokens, loss_transition, post_cp_models, post_cp_churn = None, 0, "", [], False
         elif m.plan_mode_marker is not None:
             pending_plan = m.plan_mode_marker
         elif m.record_type in ("USER_INPUT", "assistant") and m.model:
             latest_model = m.model
+            if m.record_type == "assistant" and m.model not in post_cp_models and len(post_cp_models) < 8:
+                post_cp_models.append(m.model)
     return {
         "max_metric_step_idx": max_step,
         "max_ctrl_step_idx": max_ctrl_step,
@@ -763,4 +770,6 @@ def fold_antigravity_step_metrics(
         "pending_plan_mode": pending_plan,
         "plan_mode_loss_tokens": loss_tokens,
         "plan_mode_transition": loss_transition,
+        "post_cp_models": post_cp_models,
+        "post_cp_model_churn": post_cp_churn,
     }

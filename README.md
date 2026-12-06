@@ -6,7 +6,7 @@ Zero-prompt token and context optimizer for **Antigravity**, **Claude Code**, **
 
 | Harness | Config | Hooks | Read Caps | Compaction | Status UI |
 |---|---|---|---|---|---|
-| **Google Antigravity** | `hooks.json` | `PreInvocation`, `PreToolUse`, `PostToolUse` | `800` L (`45 KB`) | `O(delta)` `PreInvocation` (`200k`/`350k` tok) | IDE Bar & Panel |
+| **Google Antigravity** | `hooks.json` | `PreInvocation`, `PreToolUse`, `PostToolUse` | `800` L (`45 KB`) | `O(delta)` `PreInvocation` (`140k-260k`/`175k-400k`) | IDE Bar & Panel |
 | **Claude Code** | `~/.claude/settings.json` | `PreToolUse`, `PostToolUse`, `PostToolUseFailure`, `PostToolBatch`, `PreCompact`, `SessionEnd`, `UserPromptSubmit`, `statusLine` | `2,000` L (`80 KB`) | `autoCompactWindow` + `PreCompact` | `statusLine` HUD |
 | **Cursor IDE** | `~/.cursor/hooks.json` | `preToolUse` (`cursor_pre_matcher`), `postToolUse`, `postToolUseFailure`, `preCompact` | `2,000` L (`80 KB`) | Native + `preCompact` | IDE Bar & Panel |
 | **OpenAI Codex** | `~/.codex/hooks.json`, `config.toml` | `PreToolUse`, `PostToolUse`, `PreCompact` | `Bash` / `exec_command` | `model_auto_compact_token_limit` + `PreCompact` | `cg_status.py` |
@@ -50,7 +50,7 @@ Trims test/grep boilerplate unless verbosity flags (`-v`/`--verbose`/`--tb=long`
 | Integrations | Opt-in rewriters via `integrations.*` | Off by default (`"atlassian_twg": "off"`, `"cursor_spool_mcp": "off"`). |
 
 ### 4. Auto-Compact Sensor & Preamble Attribution
-- Scans `transcript*.jsonl` (`O(delta)`): `AUTO-COMPACT SENSOR` (`>= 200k` tok), `HARD STOP` (`>= 350k` tok; `512`/`1024 KB` fallback), Plan-Mode cache loss (`>= 30k`), `COLD CACHE` (`>= 100k` tok, `60`/`30` min idle).
+- Scans `transcript*.jsonl` (`O(delta)`): `SENSOR` (`140k`/`180k`/`200k`/`260k`, `-25%` churn), `HARD STOP` (`175k`/`350k`/`400k`; `512`/`1024 KB`), Plan (`30k`), `COLD CACHE` (`80k`/`100k`/`150k`, `60`/`30` m).
 - **Cold Cache vs `idleCompaction`:** Claude skips the hint at or above its native idle-compaction threshold (`CLAUDE_CODE_IDLE_COMPACT_MIN_TOKENS`, default `200k`) unless that is turned off.
 - Splits `claude`/`codex` `(cli)`/`(desktop)` (`mcp:ccd_*`), scores `Recent (10)`, computes 30d `sunset_verdict`, prunes old cursors.
 - **Budget Advisor (`cg budget`):** Audits preambles, MCPs and Claude cost drivers read-only (`measured`/`estimated`/`unavailable`); `--probe` runs opt-in stdio `tools/list`.

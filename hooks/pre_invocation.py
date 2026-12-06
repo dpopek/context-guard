@@ -14,10 +14,9 @@ _PLUGIN_ROOT = str(Path(__file__).resolve().parent.parent)
 if _PLUGIN_ROOT not in sys.path:
     sys.path.insert(0, _PLUGIN_ROOT)
 
-from core.cold_cache import LastCall, claude_cold_hint, cold_hint
+from core.cold_cache import HARD_CONTEXT_TOKENS, SOFT_CONTEXT_TOKENS, LastCall, claude_cold_hint, cold_hint, resolve_session_compaction_profile
 from core.concise_rules import session_start_output
-from core.contracts import (AntigravityScanState, AntigravityStepMetrics, fold_antigravity_step_metrics,
-                            scan_antigravity_jsonl_delta)
+from core.contracts import AntigravityScanState, AntigravityStepMetrics, fold_antigravity_step_metrics, scan_antigravity_jsonl_delta
 from core.platform_io import warn
 from hooks.config import load_runtime_config
 from hooks.drift_probe import inspect_native_security_drift
@@ -28,8 +27,6 @@ from hooks.session_lifecycle import apply_compaction_boundary, prune_state_on_re
 from hooks.state_store import emit_json_and_sanitize_stdio, locked_state, resolve_state_dir
 from hooks.telemetry import DEFAULT_SHADOW_PATH, invalidate_shadow_ledger, shadow_path_for
 
-SOFT_CONTEXT_TOKENS = 200_000
-HARD_CONTEXT_TOKENS = 350_000
 BYTES_THRESHOLD = 512 * 1024  # 512 KB post-checkpoint fallback
 HARD_BYTES_THRESHOLD = 1024 * 1024  # 1024 KB hard compact fallback
 WARN_COOLDOWN_STEPS = 20
@@ -43,9 +40,7 @@ class TranscriptScan(NamedTuple):
     cursor: dict[str, Any] | None
 
 
-def scan_jsonl_incremental(
-    file_path: str, start_offset: int, last_cp_step: int, cp_end_offset: int, is_subagent: bool = False,
-) -> tuple[int, int, int, bool]:
+def scan_jsonl_incremental(file_path: str, start_offset: int, last_cp_step: int, cp_end_offset: int, is_subagent: bool = False) -> tuple[int, int, int, bool]:
     """Scan JSONL delta from start_offset and return (new_offset, last_cp_step, cp_end_offset, is_subagent)."""
     st, _ = scan_antigravity_jsonl_delta(file_path, AntigravityScanState(start_offset, last_cp_step, cp_end_offset, is_subagent), collect_metrics=False)
     return (st.start_offset, st.last_cp_step, st.cp_end_offset, st.is_subagent)
@@ -107,6 +102,7 @@ def handle_pre_invocation(payload: dict[str, Any], state_dir: str | None = None,
     sp, op = shadow_path_for(state_dir), ledger_path_for(state_dir)
     should_warn = is_hard_stop = is_subagent = is_rewind = is_compact = needs_drift_probe = lock1_ok = False
     steps_since_cp = bytes_since_cp = effective_ctx = last_cp_step = 0
+    hard_tok = HARD_CONTEXT_TOKENS
     cache_loss_info: tuple[int, str] | None = None
     transition_snapshot: dict[str, Any] | None = None
     drift_notice: str | None = None
@@ -137,16 +133,18 @@ def handle_pre_invocation(payload: dict[str, Any], state_dir: str | None = None,
             needs_drift_probe = not bool(state.get("drift_warned"))
             max_m_step = int(c_dict["max_metric_step_idx"]) if c_dict.get("max_metric_step_idx") is not None else -1
             latest_ctx, post_cp = int(c_dict.get("latest_context_tokens") or 0), (last_cp_step == 0 or max_m_step > last_cp_step)
-            effective_ctx = latest_ctx if (latest_ctx > 0 and post_cp) else 0
-            is_hard_stop = effective_ctx >= HARD_CONTEXT_TOKENS if effective_ctx > 0 else bytes_since_cp >= HARD_BYTES_THRESHOLD
-            soft_crossed = effective_ctx >= SOFT_CONTEXT_TOKENS if effective_ctx > 0 else bytes_since_cp >= BYTES_THRESHOLD
+            latest_model = str(c_dict.get("latest_model") or "")
+            prof = resolve_session_compaction_profile(c_dict.get("post_cp_models") if post_cp else (), fallback_model=latest_model, model_churn=bool(c_dict.get("post_cp_model_churn")) and post_cp)
+            effective_ctx, hard_tok = (latest_ctx if (latest_ctx > 0 and post_cp) else 0), prof.hard_tokens
+            is_hard_stop = effective_ctx >= hard_tok if effective_ctx > 0 else bytes_since_cp >= HARD_BYTES_THRESHOLD
+            soft_crossed = effective_ctx >= prof.soft_tokens if effective_ctx > 0 else bytes_since_cp >= BYTES_THRESHOLD
             if is_hard_stop or (not is_subagent and soft_crossed):
                 lw = int(state.get("last_compact_warn_step") or 0)
                 if lw <= last_cp_step or lw == 0 or (initial_steps - lw) >= WARN_COOLDOWN_STEPS:
                     should_warn, state["last_compact_warn_step"], mutated = True, max(1, initial_steps), True
             call_ts = c_dict.get("latest_call_ts")
             if not is_subagent and isinstance(call_ts, (int, float)) and not isinstance(call_ts, bool) and call_ts != state.get("cold_hint_call_ts"):
-                if cold_msg := cold_hint("antigravity", LastCall(float(call_ts), effective_ctx), time.time() if now is None else now): state["cold_hint_call_ts"], mutated = call_ts, True
+                if cold_msg := cold_hint("antigravity", LastCall(float(call_ts), effective_ctx, model=latest_model if post_cp else ""), time.time() if now is None else now): state["cold_hint_call_ts"], mutated = call_ts, True
 
             loss_tokens, loss_trans = int(c_dict.get("plan_mode_loss_tokens") or 0), str(c_dict.get("plan_mode_transition") or "")
             if post_cp and loss_tokens >= PLAN_MODE_LOSS_WARN_TOKENS and state.get("last_cache_loss_sig") != (loss_sig := f"{max_m_step}:{loss_trans}"):
@@ -197,9 +195,8 @@ def handle_pre_invocation(payload: dict[str, Any], state_dir: str | None = None,
             msg = f"CONTEXT-GUARD SUBAGENT CONTEXT CEILING: Subagent trajectory has reached {usage}. Subagents cannot run `/compact`. Finish your current atomic step, synthesize your findings into a concise summary (<40 lines), and immediately return your response to the parent agent via `send_message`."
         elif is_hard_stop:
             msg = (f"CONTEXT-GUARD AUTO-COMPACT HARD STOP: Active context since last checkpoint has reached {usage}, exceeding the hard ceiling "
-                   f"({HARD_CONTEXT_TOKENS // 1000}k tokens / {HARD_BYTES_THRESHOLD // 1024} KB). MANDATORY HARD STOP: Finish ONLY your current atomic step "
-                   "(if running `/executing-plans`, update the progress ledger and DO NOT start the next plan task). "
-                   "Do NOT start any new multi-step exploration or implementation phase — immediately yield the turn and ask the user to run `/compact` before continuing.")
+                   f"({hard_tok // 1000}k tokens / {HARD_BYTES_THRESHOLD // 1024} KB). MANDATORY HARD STOP: Finish ONLY your current atomic step "
+                   "(if running `/executing-plans`, update the progress ledger and DO NOT start the next plan task). Do NOT start any new multi-step exploration or implementation phase — immediately yield the turn and ask the user to run `/compact` before continuing.")
         else:
             msg = f"CONTEXT-GUARD AUTO-COMPACT SENSOR: Active context since last checkpoint has reached {usage}. At the end of your current response, display a prominent reminder recommending that the user run `/compact` before starting the next phase."
         steps.append({"ephemeralMessage": msg})

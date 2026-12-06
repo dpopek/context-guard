@@ -12,16 +12,27 @@ import pytest
 from core.cold_cache import (
     CLAUDE_IDLE_COMPACT_MIN_TOKENS,
     COLD_GAP_MINUTES,
+    COMPACTION_PROFILES,
     MIN_CONTEXT_TOKENS,
+    CompactionProfile,
     LastCall,
+    classify_compaction_tier,
     claude_idle_compact_min_tokens,
     claude_last_call,
     cold_hint,
     parse_iso_ts,
     read_tail,
+    resolve_compaction_profile,
+    resolve_session_compaction_profile,
 )
 from core.contracts import fold_antigravity_step_metrics, parse_antigravity_step_metrics
-from hooks.pre_invocation import HARD_CONTEXT_TOKENS, SOFT_CONTEXT_TOKENS, handle_pre_invocation, handle_user_prompt_submit
+from hooks.pre_invocation import (
+    HARD_CONTEXT_TOKENS,
+    PLAN_MODE_LOSS_WARN_TOKENS,
+    SOFT_CONTEXT_TOKENS,
+    handle_pre_invocation,
+    handle_user_prompt_submit,
+)
 from services.harness_status import is_cg_command
 from tests.helpers import read_session_state
 from services.installer_service import format_hook_script_path, install_all, resolve_python_command, uninstall_all
@@ -294,3 +305,120 @@ def test_antigravity_cold_hint_records_soft_cooldown_only_when_it_replaces_the_r
     alone = _messages(_ag(tmp_path / "alone", [_planner(5, 150_000, AG_TS)], base + 31 * 60, steps=12))
     assert len(alone) == 1 and alone[0].startswith("CONTEXT-GUARD COLD CACHE:")
     assert int(read_session_state(tmp_path / "alone" / "state").get("last_compact_warn_step") or 0) == 0
+
+
+def test_compaction_tier_classification_and_profiles() -> None:
+    expected = {
+        "window_200k": CompactionProfile("window_200k", 140_000, 175_000, 80_000),
+        "frontier_1m": CompactionProfile("frontier_1m", 180_000, 350_000, 80_000),
+        "standard_1m": CompactionProfile("standard_1m", 200_000, 350_000, 100_000),
+        "fast_1m": CompactionProfile("fast_1m", 260_000, 400_000, 150_000),
+    }
+    assert COMPACTION_PROFILES == expected
+
+    samples = {
+        "window_200k": (
+            "claude-sonnet-4-6", "claudesonnet4.6", "claude-opus-4-6",
+            "claude-haiku-4-5-20251001", "claude-3-5-haiku", "gpt-4o",
+            "gpt-4o-mini", "o3", "o4-mini", "qwen-agent", "bonsai-27b",
+        ),
+        "frontier_1m": (
+            "gemini-4-neon-xhigh", "gemini4neonxhigh", "gemini-pro-orchestrator-neon",
+            "claude-opus-5-5", "claudeopus5.5", "claude-opus-4-8",
+            "claude-fable-5-2", "claudefable5.2", "gpt-6-astra", "gpt-6.2-astra",
+            "claude-opus-4-6[1m]", "claude-opus-4-6-1m",
+        ),
+        "standard_1m": (
+            None, "", "unknown", "<synthetic>", "auto",
+            "gemini-4-hydrogen-xhigh", "gemini4carbonhigh", "gemini-4-argon-high",
+            "orchestratorcarbon", "gemini-3.1-pro", "gemini-3-pro",
+            "claude-sonnet-5-5", "claudesonnet5.5", "claude-sonnet-4-6[1m]",
+            "gpt-6.1-sol", "gpt-5.4", "gpt-4.1",
+        ),
+        "fast_1m": (
+            "gemini-3.8-flash", "gemini-flash-worker-agy", "claude-haiku-5-5",
+            "claudehaiku5.5", "claude-haiku-4-5[1m]", "gpt-6-luna",
+            "gpt-5-mini", "gpt-4.1-mini",
+        ),
+    }
+    for tier, models in samples.items():
+        for model in models:
+            assert classify_compaction_tier(model) == tier
+            assert resolve_compaction_profile(model) == expected[tier]
+            churned = resolve_compaction_profile(model, model_churn=True)
+            assert churned.tier == tier
+            assert churned.soft_tokens == (expected[tier].soft_tokens * 3) // 4
+            assert churned.hard_tokens == expected[tier].hard_tokens
+            assert churned.cold_min_tokens == expected[tier].cold_min_tokens
+
+    mixed_1m = resolve_session_compaction_profile(["gemini-4-neon-xhigh", "gemini-flash-worker-agy"], model_churn=True)
+    assert mixed_1m == CompactionProfile("frontier_1m", 135_000, 350_000, 80_000)
+
+    mixed_win = resolve_session_compaction_profile(["gemini-4-hydrogen-xhigh", "claude-sonnet-4-6"])
+    assert mixed_win == CompactionProfile("window_200k", 140_000, 175_000, 80_000)
+
+
+def test_claude_last_call_and_cold_hint_use_model_thresholds(tmp_path: Path, claude_home: Path) -> None:
+    def _cached_model(ctx: int, model: str, one_hour: int = 0) -> str:
+        usage: dict[str, Any] = {"input_tokens": 2, "cache_read_input_tokens": ctx - 2 - one_hour, "cache_creation_input_tokens": one_hour}
+        if one_hour:
+            usage["cache_creation"] = {"ephemeral_5m_input_tokens": 0, "ephemeral_1h_input_tokens": one_hour}
+        return json.dumps({"type": "assistant", "isSidechain": False, "timestamp": "2026-12-04T09:00:00.000Z",
+                           "message": {"model": model, "usage": usage}})
+
+    parsed = claude_last_call(_cached_model(85_000, "claude-opus-5-5"))
+    assert parsed is not None and parsed.model == "claude-opus-5-5"
+    assert _prompt_after_87_min(tmp_path, _cached_model(85_000, "claude-opus-5-5")) != {}
+    assert _prompt_after_87_min(tmp_path, _cached_model(79_000, "claude-opus-5-5")) == {}
+    assert _prompt_after_87_min(tmp_path, _cached_model(210_000, "claude-opus-5-5", one_hour=900)) == {}
+    assert _prompt_after_87_min(tmp_path, _cached_model(120_000, "claude-haiku-5-5")) == {}
+    assert _prompt_after_87_min(tmp_path, _cached_model(155_000, "claude-haiku-5-5")) != {}
+
+
+def test_pre_invocation_profiles_200k_fast_1m_and_model_churn(tmp_path: Path) -> None:
+    def _m_planner(step: int, ctx: int, model: str, created_at: str | None = None, inp: int = 1_000) -> str:
+        rec: dict[str, Any] = {"step_index": step, "type": "PLANNER_RESPONSE", "model": model, "input_tokens": inp, "cache_read_tokens": max(0, ctx - inp)}
+        if created_at:
+            rec["created_at"] = created_at
+        return json.dumps(rec)
+
+    base = parse_iso_ts(AG_TS) or 0.0
+    for d in ("w200_soft", "w200_hard", "w200_sub", "fast_warm", "fast_cold", "fast_soft", "fast_hard", "churn"):
+        (tmp_path / d).mkdir()
+
+    # window_200k: soft at 145k, hard at 180k (175k ceiling), subagent ceiling at 180k
+    w_soft = _messages(_ag(tmp_path / "w200_soft", [_m_planner(1, 145_000, "claude-sonnet-4-6")], base))
+    assert len(w_soft) == 1 and "AUTO-COMPACT SENSOR" in w_soft[0]
+    w_hard = _messages(_ag(tmp_path / "w200_hard", [_m_planner(1, 180_000, "claude-sonnet-4-6")], base))
+    assert len(w_hard) == 1 and "AUTO-COMPACT HARD STOP" in w_hard[0] and "(175k tokens / 1024 KB)" in w_hard[0]
+    sub_head = json.dumps({"step_index": 0, "type": "USER_INPUT", "content": "<SYSTEM_MESSAGE>task</SYSTEM_MESSAGE>"})
+    w_sub = _messages(_ag(tmp_path / "w200_sub", [sub_head, _m_planner(1, 180_000, "claude-sonnet-4-6")], base))
+    assert len(w_sub) == 1 and "SUBAGENT CONTEXT CEILING" in w_sub[0]
+
+    # fast_1m: quiet at 220k warm and 120k cold, soft at 265k, hard at 405k (400k ceiling)
+    assert _ag(tmp_path / "fast_warm", [_m_planner(1, 220_000, "gemini-flash-worker-agy", AG_TS)], base + 60) == {}
+    assert _ag(tmp_path / "fast_cold", [_m_planner(1, 120_000, "gemini-flash-worker-agy", AG_TS)], base + 31 * 60) == {}
+    f_soft = _messages(_ag(tmp_path / "fast_soft", [_m_planner(1, 265_000, "gemini-flash-worker-agy", AG_TS)], base + 60))
+    assert len(f_soft) == 1 and "AUTO-COMPACT SENSOR" in f_soft[0]
+    f_hard = _messages(_ag(tmp_path / "fast_hard", [_m_planner(1, 405_000, "gemini-flash-worker-agy", AG_TS)], base + 60))
+    assert len(f_hard) == 1 and "AUTO-COMPACT HARD STOP" in f_hard[0] and "(400k tokens / 1024 KB)" in f_hard[0]
+
+    # model_churn persists at 150k soft until CHECKPOINT resets post_cp_models and post_cp_model_churn
+    churn_tr = tmp_path / "churn" / "transcript.jsonl"
+    churn_sd = tmp_path / "churn" / "state"
+    churn_sd.mkdir()
+    churn_tr.write_text("\n".join([
+        _m_planner(1, 90_000, "gemini-4-hydrogen-xhigh"),
+        _m_planner(2, PLAN_MODE_LOSS_WARN_TOKENS + 5_000, "gemini-4-carbon-high", inp=PLAN_MODE_LOSS_WARN_TOKENS + 5_000),
+    ]) + "\n", encoding="utf-8")
+    r_loss = handle_pre_invocation({"conversationId": "ch", "initialNumSteps": 3, "transcriptPath": str(churn_tr)}, state_dir=str(churn_sd), now=base)
+    assert any("PROMPT CACHE LOSS (Model Switch)" in m for m in _messages(r_loss))
+    with open(churn_tr, "a", encoding="utf-8") as fh:
+        fh.write(_m_planner(4, 155_000, "gemini-4-carbon-high") + "\n")
+    r_churn_soft = handle_pre_invocation({"conversationId": "ch", "initialNumSteps": 5, "transcriptPath": str(churn_tr)}, state_dir=str(churn_sd), now=base)
+    assert any("AUTO-COMPACT SENSOR" in m for m in _messages(r_churn_soft))
+    with open(churn_tr, "a", encoding="utf-8") as fh:
+        fh.write(json.dumps({"step_index": 6, "type": "CHECKPOINT"}) + "\n")
+        fh.write(_m_planner(7, 220_000, "gemini-flash-worker-agy") + "\n")
+    r_after_cp = handle_pre_invocation({"conversationId": "ch", "initialNumSteps": 8, "transcriptPath": str(churn_tr)}, state_dir=str(churn_sd), now=base)
+    assert r_after_cp == {}

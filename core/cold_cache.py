@@ -11,6 +11,8 @@ from typing import Any, Mapping, Sequence
 
 COLD_GAP_MINUTES: dict[str, int] = {"claude": 60, "antigravity": 30}
 MIN_CONTEXT_TOKENS = 100_000
+SOFT_CONTEXT_TOKENS = 200_000
+HARD_CONTEXT_TOKENS = 350_000
 TAIL_BYTES = 256 * 1024
 # Claude Code's native idle compaction (`idleCompaction`, settings reference): default and floor
 # of `CLAUDE_CODE_IDLE_COMPACT_MIN_TOKENS`. It applies its summary only after the user's next
@@ -22,16 +24,99 @@ _FRACTION_RE = re.compile(r"\.(\d+)")
 _DIGITS_RE = re.compile(r"\s*\d+\s*")
 _USAGE_KEYS = ("input_tokens", "cache_read_input_tokens", "cache_creation_input_tokens")
 _TRUTHY = ("1", "true", "yes", "on")
+_PROVIDER_PREFIXES = ("models/", "anthropic/", "openai/", "google/")
+_EXPLICIT_1M_RE = re.compile(r"(?:^|[-_.:/\[])1m(?:$|[-_.:/\]])")
+_CLAUDE_1M_GEN_RE = re.compile(r"^claude[-_.]?(?:opus|sonnet|haiku|fable)[-_.]?(?:4[-_.]8|[5-9])(?:$|[-_.:/\[0-9a-z])")
+_WINDOW_200K_PREFIXES = ("gpt-4o", "gpt-4-turbo", "gpt-3.5", "o1", "o3", "o4", "qwen", "bonsai", "llama", "deepseek", "mistral")
+
+
+@dataclass(frozen=True)
+class CompactionProfile:
+    """Model-tiered auto-compact and cold-cache token thresholds."""
+
+    tier: str
+    soft_tokens: int
+    hard_tokens: int
+    cold_min_tokens: int
+
+
+COMPACTION_PROFILES: dict[str, CompactionProfile] = {
+    "window_200k": CompactionProfile("window_200k", 140_000, 175_000, 80_000),
+    "frontier_1m": CompactionProfile("frontier_1m", 180_000, 350_000, 80_000),
+    "standard_1m": CompactionProfile("standard_1m", SOFT_CONTEXT_TOKENS, HARD_CONTEXT_TOKENS, MIN_CONTEXT_TOKENS),
+    "fast_1m": CompactionProfile("fast_1m", 260_000, 400_000, 150_000),
+}
 
 
 @dataclass(frozen=True)
 class LastCall:
-    """The last main-thread model call: epoch seconds, context size in tokens, and whether it
-    wrote prompt cache only with the 5-minute TTL (native idle compaction needs the 1-hour TTL)."""
+    """The last main-thread model call: epoch seconds, context size in tokens, whether it wrote
+    prompt cache only with the 5-minute TTL (native idle compaction needs 1-hour TTL), and model."""
 
     ts: float
     context_tokens: int
     short_ttl: bool = False
+    model: str = ""
+
+
+def classify_compaction_tier(model: str | None) -> str:
+    """Map a raw or normalized model slug to `window_200k`, `frontier_1m`, `standard_1m`, or `fast_1m`."""
+    if not isinstance(model, str):
+        return "standard_1m"
+    raw = model.strip().lower()
+    for pfx in _PROVIDER_PREFIXES:
+        if raw.startswith(pfx):
+            raw = raw[len(pfx):]
+            break
+    if not raw or raw.startswith("<") or raw in ("unknown", "auto"):
+        return "standard_1m"
+    has_1m = bool(_EXPLICIT_1M_RE.search(raw))
+    if raw.startswith(("gemini", "orchestrator")):
+        return "fast_1m" if "flash" in raw else ("frontier_1m" if "neon" in raw else "standard_1m")
+    if "claude" in raw:
+        if not (has_1m or _CLAUDE_1M_GEN_RE.match(raw)):
+            return "window_200k"
+        if "haiku" in raw:
+            return "fast_1m"
+        return "frontier_1m" if ("opus" in raw or "fable" in raw) else "standard_1m"
+    if not has_1m and raw.startswith(_WINDOW_200K_PREFIXES):
+        return "window_200k"
+    if raw.startswith("gpt-"):
+        if "astra" in raw:
+            return "frontier_1m"
+        if any(tok in raw for tok in ("mini", "nano", "luna")):
+            return "fast_1m"
+    return "standard_1m"
+
+
+def resolve_compaction_profile(model: str | None = None, *, model_churn: bool = False) -> CompactionProfile:
+    """Return the compaction profile for `model`, dampening soft threshold by 25% under model churn."""
+    base = COMPACTION_PROFILES[classify_compaction_tier(model)]
+    if not model_churn:
+        return base
+    return CompactionProfile(base.tier, (base.soft_tokens * 3) // 4, base.hard_tokens, base.cold_min_tokens)
+
+
+def resolve_session_compaction_profile(
+    models: Any = (), *, fallback_model: str | None = None, model_churn: bool = False
+) -> CompactionProfile:
+    """Resolve the most conservative profile across active phase models, avoiding Plan/Execute oscillation."""
+    candidates = (
+        [m for m in models if isinstance(m, str) and m.strip()]
+        if isinstance(models, Sequence) and not isinstance(models, (str, bytes))
+        else []
+    )
+    if not candidates and isinstance(fallback_model, str) and fallback_model.strip():
+        candidates = [fallback_model]
+    profiles = [resolve_compaction_profile(m) for m in candidates] or [COMPACTION_PROFILES["standard_1m"]]
+    tightest = min(profiles, key=lambda p: (p.hard_tokens, p.soft_tokens, p.cold_min_tokens))
+    soft = min(p.soft_tokens for p in profiles)
+    return CompactionProfile(
+        tier=tightest.tier,
+        soft_tokens=(soft * 3) // 4 if model_churn else soft,
+        hard_tokens=min(p.hard_tokens for p in profiles),
+        cold_min_tokens=min(p.cold_min_tokens for p in profiles),
+    )
 
 
 def parse_iso_ts(value: Any) -> float | None:
@@ -85,7 +170,10 @@ def claude_last_call(tail: str) -> LastCall | None:
         if ctx <= 0:
             continue
         ts = parse_iso_ts(obj.get("timestamp"))
-        return None if ts is None else LastCall(ts, ctx, _short_ttl_only(usage))
+        raw_model = message.get("model") if isinstance(message, dict) else None
+        stripped_model = raw_model.strip() if isinstance(raw_model, str) else ""
+        model = stripped_model if stripped_model and not stripped_model.startswith("<") else ""
+        return None if ts is None else LastCall(ts, ctx, _short_ttl_only(usage), model)
     return None
 
 
@@ -161,7 +249,8 @@ def cold_hint(harness: str, last: LastCall | None, now: float) -> str | None:
     if last is None or harness not in COLD_GAP_MINUTES:
         return None
     gap_seconds = now - last.ts
-    if gap_seconds < COLD_GAP_MINUTES[harness] * 60 or last.context_tokens < MIN_CONTEXT_TOKENS:
+    min_tokens = resolve_compaction_profile(last.model).cold_min_tokens
+    if gap_seconds < COLD_GAP_MINUTES[harness] * 60 or last.context_tokens < min_tokens:
         return None
     minutes = int(gap_seconds // 60)
     gap = f"{minutes} min" if minutes < 120 else f"{minutes // 60} h"
