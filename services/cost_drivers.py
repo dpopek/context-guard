@@ -3,7 +3,10 @@
 Rows are flat per-day counters, like the other ledger sections, so rewind reconciliation can subtract
 them: `all.<calls|tokens|cost_uusd>` for every counted Claude call, and `trig.<trigger>.<turns|calls|
 tokens|cost_uusd>` for main-thread calls, keyed by the record that started the turn (a typed prompt, a
-message from another session, a subagent or task report, a scheduled task). Costs are list-price
+message from another session, a subagent or task report, a scheduled task). `eff.<level>.<calls|output|
+thinking>` follow the effort of the file's last `api-request`. Session recaps (`recap.*`, `recap_reused.*`
+when idle compaction reused one) and idle compactions (`idle_compact.*`, `idle_compact_reuse.n`) have no
+usage record, so they are estimated as a cache write of the last main-thread context. Costs are list-price
 estimates in micro-dollars. Only the last WINDOW_DAYS days, counted back from the newest day, are kept.
 """
 
@@ -24,6 +27,10 @@ WINDOW_DAYS = 30
 TRIGGERS = (
     "typed", "other_session", "subagent_report", "task_notification", "scheduled", "own_session_report", "other",
 )
+EFFORTS = ("low", "medium", "high", "xhigh", "max")
+REUSE_MARK = "Compacted using a summary written while you were away"
+OWN_MARK = "Compacted while idle"
+_IDLE_SETTING = "idleCompaction"
 _MIRROR = "folded_cost_drivers"
 _CTX = "cost_ctx"
 
@@ -86,9 +93,57 @@ def _ctx(cursor: dict[str, Any]) -> dict[str, Any]:
     return ctx
 
 
+def _effort(record: dict[str, Any]) -> str:
+    params = record.get("params")
+    config = params.get("output_config") if isinstance(params, dict) else None
+    value = config.get("effort") if isinstance(config, dict) else None
+    if value in EFFORTS:
+        return str(value)
+    return "other" if isinstance(value, str) else "unset"
+
+
+def _estimate(ctx: dict[str, Any]) -> dict[str, int]:
+    """A request with no usage record of its own, priced as a cache write of the last main-thread context."""
+    tokens = nonneg_int(ctx.get("ctx"))
+    model = ctx.get("model")
+    cost = compute_turn_tariff_cost_usd(model, cache_write_tokens=tokens) if isinstance(model, str) else None
+    return {"n": 1, "tokens": tokens, "cost_uusd": round((cost or 0.0) * 1_000_000)}
+
+
+def _note_system(state: dict[str, Any], cursor: dict[str, Any], record: dict[str, Any]) -> None:
+    """Count a recap or an idle compaction once the file has a counted call, so copied history is skipped."""
+    ctx = _ctx(cursor)
+    day = parse_utc_day(record.get("timestamp"))
+    if ctx.get("live") is not True or not day:
+        return
+    subtype, content = record.get("subtype"), record.get("content")
+    if subtype == "away_summary":
+        recap = _estimate(ctx)
+        ctx["recap"] = {"day": day, "tokens": recap["tokens"], "cost": recap["cost_uusd"]}
+        _add(state, cursor, day, {f"recap.{key}": value for key, value in recap.items()})
+    if subtype != "informational" or not isinstance(content, str) or _IDLE_SETTING not in content:
+        return
+    if REUSE_MARK in content:
+        _add(state, cursor, day, {"idle_compact_reuse.n": 1})
+        pending = ctx.pop("recap", None)
+        recap_day = pending.get("day") if isinstance(pending, dict) else None
+        if isinstance(pending, dict) and isinstance(recap_day, str) and parse_utc_day(recap_day) == recap_day:
+            reused = {"n": 1, "tokens": nonneg_int(pending.get("tokens")), "cost_uusd": nonneg_int(pending.get("cost"))}
+            _add(state, cursor, recap_day, {f"recap_reused.{key}": value for key, value in reused.items()})
+    if OWN_MARK in content:
+        _add(state, cursor, day, {f"idle_compact.{key}": value for key, value in _estimate(ctx).items()})
+
+
 def note_record(state: dict[str, Any], cursor: dict[str, Any], record: dict[str, Any], path: Path) -> None:
-    """Open a turn on the cursor when a main-thread record starts one; subagent files have no turns."""
+    """Track the effort level, and on main-thread files the turn's trigger, recaps and idle compactions."""
+    kind = record.get("type")
+    if kind == "api-request":
+        _ctx(cursor)["effort"] = _effort(record)
+        return
     if "subagents" in path.parts:
+        return
+    if kind == "system":
+        _note_system(state, cursor, record)
         return
     trigger = classify_trigger(record)
     if trigger is not None:
@@ -123,6 +178,13 @@ def _add(state: dict[str, Any], cursor: dict[str, Any], day: str, delta: dict[st
                 del target[old]
 
 
+def _thinking(record: dict[str, Any]) -> int:
+    message = record.get("message")
+    usage = message.get("usage") if isinstance(message, dict) else None
+    details = usage.get("output_tokens_details") if isinstance(usage, dict) else None
+    return nonneg_int(details.get("thinking_tokens")) if isinstance(details, dict) else 0
+
+
 def fold_call(state: dict[str, Any], cursor: dict[str, Any], call: Call) -> None:
     """Track the main thread's model and context; when counted, add the call to its day and its turn's trigger."""
     event = call.event
@@ -147,6 +209,11 @@ def fold_call(state: dict[str, Any], cursor: dict[str, Any], call: Call) -> None
         "cost_uusd": round((cost or 0.0) * 1_000_000),
     }
     delta = {f"all.{key}": value for key, value in figures.items()}
+    raw_level = ctx.get("effort")
+    level = raw_level if raw_level in (*EFFORTS, "other") else "unset"
+    delta.update({
+        f"eff.{level}.calls": 1, f"eff.{level}.output": event.output, f"eff.{level}.thinking": _thinking(call.record),
+    })
     if main:
         trigger = ctx.get("trigger")
         name = trigger if trigger in TRIGGERS else "other"

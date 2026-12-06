@@ -10,11 +10,15 @@ import pytest
 
 from services import token_usage
 from services.cost_drivers import classify_trigger
+from services.tariffs import compute_turn_tariff_cost_usd
 from services.token_usage import ingest_transcripts, restore_usage_state
 from services.usage_retention import ROLLBACK_CURSOR_KEYS, compact_usage_state
 
 DAY = "2026-12-01"
 SID = "sess-1"
+REUSE = "Compacted using a summary written while you were away"
+OWN = "Compacted while idle, before the prompt cache expired"
+IDLE_OFF = '"idleCompaction": false'
 
 
 def roots_in(tmp_path: Path) -> dict[str, Path]:
@@ -65,6 +69,14 @@ def call(mid: str, ts: str, out: int = 100, model: str = "claude-opus-5-5", day:
         usage["output_tokens_details"] = {"thinking_tokens": thinking}
     return {"type": "assistant", "sessionId": SID, "timestamp": f"{day}T{ts}.000Z", "isSidechain": False,
             "message": {"id": mid, "model": model, "usage": usage}}
+
+
+def api(effort: Any) -> dict[str, Any]:
+    return {"type": "api-request", "params": {"output_config": {"effort": effort}}}
+
+
+def system(ts: str, subtype: str, content: Any = None) -> dict[str, Any]:
+    return {"type": "system", "subtype": subtype, "timestamp": f"{DAY}T{ts}.000Z", "content": content}
 
 
 def tool_result(ts: str) -> dict[str, Any]:
@@ -181,3 +193,60 @@ def test_sealed_cursor_drops_cost_state(tmp_path: Path) -> None:
     compact_usage_state(state, now_ts=time.time() + 30 * 86400)
     assert all("cost_ctx" not in c and "folded_cost_drivers" not in c for c in state["cursors"].values())
     assert merged(state)["all.calls"] == 1
+
+
+def test_effort_applies_until_next_request(tmp_path: Path) -> None:
+    roots = roots_in(tmp_path)
+    write(main_file(roots), [
+        call("m0", "10:00:00"), api("high"), call("m1", "10:00:05", thinking=40), api("low"), call("m2", "10:00:10"),
+        api("turbo"), call("m3", "10:00:15"),
+    ])
+    m = merged(fold(roots))
+    assert (m["eff.unset.calls"], m["eff.high.calls"], m["eff.high.thinking"], m["eff.high.output"]) == (1, 1, 40, 100)
+    assert (m["eff.low.calls"], m["eff.other.calls"]) == (1, 1)
+
+
+def test_recap_cost_is_estimated_from_last_context(tmp_path: Path) -> None:
+    roots = roots_in(tmp_path)
+    write(main_file(roots), [prompt("10:00:00"), call("m1", "10:00:05"), system("10:30:00", "away_summary", "r")])
+    m = merged(fold(roots))
+    usd = compute_turn_tariff_cost_usd("claude-opus-5-5", input_tokens=0, cache_write_tokens=1_510,
+                                       cache_read_tokens=0, output_tokens=0)
+    assert usd
+    assert (m["recap.n"], m["recap.tokens"], m["recap.cost_uusd"]) == (1, 1_510, round(usd * 1_000_000))
+
+
+def test_recap_reused_by_idle_compaction(tmp_path: Path) -> None:
+    roots = roots_in(tmp_path)
+    write(main_file(roots), [
+        prompt("10:00:00"), call("m1", "10:00:05"), system("10:30:00", "away_summary", "r"),
+        system("11:30:00", "informational", f"{REUSE} ({IDLE_OFF} turns this off)"),
+    ])
+    m = merged(fold(roots))
+    assert (m["recap.n"], m["recap_reused.n"], m["recap_reused.tokens"], m["idle_compact_reuse.n"]) == (1, 1, 1_510, 1)
+    assert "idle_compact.n" not in m
+
+
+def test_idle_compaction_own_request_is_estimated(tmp_path: Path) -> None:
+    roots = roots_in(tmp_path)
+    write(main_file(roots), [call("m1", "10:00:05"), system("11:30:00", "informational", f"{OWN} ({IDLE_OFF})")])
+    m = merged(fold(roots))
+    assert (m["idle_compact.n"], m["idle_compact.tokens"]) == (1, 1_510)
+    assert "recap.n" not in m
+
+
+def test_markers_in_copied_history_not_counted(tmp_path: Path) -> None:
+    roots = roots_in(tmp_path)
+    head = [prompt("10:00:00"), call("m1", "10:00:05"), system("10:30:00", "away_summary", "r")]
+    write(main_file(roots, "a"), head)
+    write(main_file(roots, "b"), [*head, prompt("11:00:00"), call("m2", "11:00:05")])
+    assert merged(fold(roots))["recap.n"] == 1
+
+
+def test_unrelated_system_records_ignored(tmp_path: Path) -> None:
+    roots = roots_in(tmp_path)
+    write(main_file(roots), [
+        prompt("10:00:00"), call("m1", "10:00:05"), system("10:10:00", "informational", "Model switched"),
+        system("10:20:00", "x", f"{OWN} ({IDLE_OFF})"), system("10:30:00", "informational", OWN),
+    ])
+    assert not any(key.startswith(("recap", "idle_compact")) for key in merged(fold(roots)))
