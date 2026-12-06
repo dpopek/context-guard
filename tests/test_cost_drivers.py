@@ -1,0 +1,183 @@
+"""Claude cost drivers folded per day from Claude Code transcripts."""
+from __future__ import annotations
+
+import json
+from pathlib import Path
+import time
+from typing import Any
+
+import pytest
+
+from services import token_usage
+from services.cost_drivers import classify_trigger
+from services.token_usage import ingest_transcripts, restore_usage_state
+from services.usage_retention import ROLLBACK_CURSOR_KEYS, compact_usage_state
+
+DAY = "2026-12-01"
+SID = "sess-1"
+
+
+def roots_in(tmp_path: Path) -> dict[str, Path]:
+    return {name: tmp_path / "t" / name for name in ("antigravity", "claude", "codex", "cursor")}
+
+
+def write(path: Path, records: list[dict[str, Any]]) -> Path:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text("".join(json.dumps(r) + "\n" for r in records), encoding="utf-8")
+    return path
+
+
+def main_file(roots: dict[str, Path], name: str = "s") -> Path:
+    return roots["claude"] / "p" / f"{name}.jsonl"
+
+
+def sub_file(roots: dict[str, Path], agent_id: str = "a1") -> Path:
+    return roots["claude"] / "p" / "s" / "subagents" / f"agent-{agent_id}.jsonl"
+
+
+def fold(roots: dict[str, Path], state: dict[str, Any] | None = None) -> dict[str, Any]:
+    state = state if state is not None else token_usage.empty_usage_state()
+    ingest_transcripts(state, roots)
+    return state
+
+
+def merged(state: dict[str, Any]) -> dict[str, int]:
+    total: dict[str, int] = {}
+    for row in state["cost_drivers"].values():
+        for key, value in row.items():
+            total[key] = total.get(key, 0) + value
+    return total
+
+
+def prompt(ts: str, text: Any = "q", origin: Any = None, day: str = DAY) -> dict[str, Any]:
+    record: dict[str, Any] = {"type": "user", "sessionId": SID, "timestamp": f"{day}T{ts}.000Z", "isMeta": False,
+                              "message": {"role": "user", "content": text}}
+    if origin is not None:
+        record["origin"] = origin
+    return record
+
+
+def call(mid: str, ts: str, out: int = 100, model: str = "claude-opus-5-5", day: str = DAY,
+         thinking: int | None = None) -> dict[str, Any]:
+    usage: dict[str, Any] = {"input_tokens": 10, "output_tokens": out, "cache_read_input_tokens": 1_000,
+                             "cache_creation_input_tokens": 500}
+    if thinking is not None:
+        usage["output_tokens_details"] = {"thinking_tokens": thinking}
+    return {"type": "assistant", "sessionId": SID, "timestamp": f"{day}T{ts}.000Z", "isSidechain": False,
+            "message": {"id": mid, "model": model, "usage": usage}}
+
+
+def tool_result(ts: str) -> dict[str, Any]:
+    return {"type": "user", "sessionId": SID, "timestamp": f"{DAY}T{ts}.000Z",
+            "message": {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "t1", "content": "ok"}]}}
+
+
+@pytest.mark.parametrize(("record", "expected"), [
+    (prompt("t"), "typed"),
+    (prompt("t", origin={"kind": "human"}), "typed"),
+    (prompt("t", "<bash-input>ls</bash-input>", origin={"kind": "human"}), "other"),
+    (prompt("t", origin={"kind": "peer", "from": "local_ab12"}), "other_session"),
+    (prompt("t", origin={"kind": "peer", "from": "a1b2c3"}), "subagent_report"),
+    (prompt("t", "<task-notification>x", origin={"kind": "task-notification"}), "task_notification"),
+    (prompt("t", '<scheduled-task name="x">go</scheduled-task>'), "scheduled"),
+    (prompt("t", "<system-reminder>Session you started (local_ab12) reported"), "own_session_report"),
+    (prompt("t", "<system-reminder>something else"), "other"),
+    (prompt("t", origin="peer"), "typed"),
+    (prompt("t", [{"type": "text", "text": "q"}, {"type": "image"}]), "typed"),
+    (tool_result("t"), None),
+    ({**prompt("t"), "isMeta": True}, None),
+    ({**prompt("t"), "isCompactSummary": True}, None),
+])
+def test_classify_trigger_markers(record: dict[str, Any], expected: str | None) -> None:
+    assert classify_trigger(record) == expected
+
+
+def test_calls_fold_by_turn_trigger(tmp_path: Path) -> None:
+    roots = roots_in(tmp_path)
+    write(main_file(roots), [
+        prompt("10:00:00"), call("m1", "10:00:05"), tool_result("10:00:06"), call("m2", "10:00:10"),
+        prompt("10:05:00", origin={"kind": "peer", "from": "local_x"}), call("m3", "10:05:05"),
+    ])
+    m = merged(fold(roots))
+    assert (m["trig.typed.turns"], m["trig.typed.calls"], m["trig.typed.tokens"]) == (1, 2, 3_220)
+    assert (m["trig.other_session.turns"], m["trig.other_session.calls"]) == (1, 1)
+    assert (m["all.calls"], m["all.tokens"]) == (3, 4_830)
+    assert m["all.cost_uusd"] > 0
+
+
+def test_copied_calls_count_once(tmp_path: Path) -> None:
+    roots = roots_in(tmp_path)
+    for name in ("a", "b"):
+        write(main_file(roots, name), [prompt("10:00:00"), call("m1", "10:00:05")])
+    m = merged(fold(roots))
+    assert (m["all.calls"], m["trig.typed.turns"]) == (1, 1)
+
+
+def test_trigger_survives_incremental_read(tmp_path: Path) -> None:
+    roots = roots_in(tmp_path)
+    path = write(main_file(roots), [prompt("10:00:00", '<scheduled-task name="x">go</scheduled-task>'),
+                                    call("m1", "10:00:05")])
+    state = fold(roots)
+    with path.open("a", encoding="utf-8") as handle:
+        handle.write(json.dumps(call("m2", "10:00:10")) + "\n")
+    m = merged(fold(roots, state))
+    assert (m["trig.scheduled.calls"], m["trig.scheduled.turns"]) == (2, 1)
+
+
+def test_rewind_matches_fresh_fold(tmp_path: Path) -> None:
+    records = [prompt("10:00:00"), call("m1", "10:00:05"),
+               prompt("10:05:00", origin={"kind": "peer", "from": "local_x"}), call("m2", "10:05:05")]
+    roots = roots_in(tmp_path / "rewound")
+    path = write(main_file(roots), records)
+    state = fold(roots)
+    write(path, records[:2])
+    fold(roots, state)
+    fresh = roots_in(tmp_path / "fresh")
+    write(main_file(fresh), records[:2])
+    assert state["cost_drivers"] == fold(fresh)["cost_drivers"]
+
+
+def test_old_days_pruned_and_skipped(tmp_path: Path) -> None:
+    roots = roots_in(tmp_path)
+    write(main_file(roots, "a"), [call("m0", "10:00:00", day="2026-10-01"), call("m1", "10:00:00")])
+    state = fold(roots)
+    assert set(state["cost_drivers"]) == {DAY}
+    write(main_file(roots, "b"), [call("m2", "10:00:00", day="2026-10-15")])
+    fold(roots, state)
+    assert set(state["cost_drivers"]) == {DAY}
+
+
+def test_section_restores_and_rollback_key_is_listed(tmp_path: Path) -> None:
+    assert "folded_cost_drivers" in ROLLBACK_CURSOR_KEYS
+    raw = {"cost_drivers": {DAY: {"all.calls": -2, "x": "y"}, "bad": {"a": 1}, "2026-12-02": "junk"}}
+    ledger = tmp_path / "usage.json"
+    ledger.write_text(json.dumps(raw), encoding="utf-8")
+    assert restore_usage_state(ledger)["cost_drivers"] == {DAY: {"all.calls": 0, "x": 0}}
+
+
+def test_unknown_shapes_do_not_raise(tmp_path: Path) -> None:
+    roots = roots_in(tmp_path)
+    write(main_file(roots), [
+        {"type": "user", "origin": "peer", "message": {"content": 5}}, {"type": "user"},
+        {"type": "assistant", "message": "x"}, {"type": "system"}, {"type": "api-request", "params": [1]},
+        call("m1", "10:00:05"),
+    ])
+    assert merged(fold(roots))["all.calls"] == 1
+
+
+def test_subagent_calls_skip_triggers(tmp_path: Path) -> None:
+    roots = roots_in(tmp_path)
+    write(sub_file(roots), [prompt("10:00:00"), call("m9", "10:00:05")])
+    m = merged(fold(roots))
+    assert m["all.calls"] == 1
+    assert not any(key.startswith("trig.") for key in m)
+
+
+def test_sealed_cursor_drops_cost_state(tmp_path: Path) -> None:
+    roots = roots_in(tmp_path)
+    write(main_file(roots), [prompt("10:00:00"), call("m1", "10:00:05")])
+    state = fold(roots)
+    assert any("cost_ctx" in c for c in state["cursors"].values())
+    compact_usage_state(state, now_ts=time.time() + 30 * 86400)
+    assert all("cost_ctx" not in c and "folded_cost_drivers" not in c for c in state["cursors"].values())
+    assert merged(state)["all.calls"] == 1

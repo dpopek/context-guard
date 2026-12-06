@@ -13,6 +13,7 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and [Sem
 - The usage ledger folds one concise-rules A/B row per Claude session: main calls, typed prompts, output tokens and list-price cost.
 - The concise-rules control arm gets a one-line marker: Claude records a `SessionStart` hook only when it returns context.
 - `cg status --usage` compares the concise-rules A/B arms; verdict only at 338 sessions per arm, prompts guard above its noise.
+- **Cost drivers (`services/cost_drivers.py`):** the usage ledger folds Claude calls per day by turn trigger, for `cg budget`.
 
 ### Changed
 - **Docs:** module inventory moved from `README.md` to `ARCHITECTURE.md`; README is about half its former size.

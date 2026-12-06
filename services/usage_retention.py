@@ -23,6 +23,7 @@ ROLLBACK_CURSOR_KEYS: tuple[str, ...] = (
     "folded_ag_coverage",
     "folded_ag_cache",
     "folded_cache_gaps",
+    "folded_cost_drivers",
     "folded_preamble",
     "last_total",
     "pending_parts",
@@ -76,7 +77,7 @@ def _is_subagent_key(key: str) -> bool:
 
 def _strip_rollback_keys(cursor: dict[str, Any]) -> bool:
     stripped = False
-    for rkey in (*ROLLBACK_CURSOR_KEYS, "codex_pending_call_ids", "last_msg_cost"):
+    for rkey in (*ROLLBACK_CURSOR_KEYS, "codex_pending_call_ids", "last_msg_cost", "cost_ctx"):
         if rkey in cursor:
             cursor.pop(rkey, None)
             stripped = True
