@@ -6,13 +6,16 @@ tokens|cost_uusd>` for main-thread calls, keyed by the record that started the t
 message from another session, a subagent or task report, a scheduled task). `eff.<level>.<calls|output|
 thinking>` follow the effort of the file's last `api-request`. Session recaps (`recap.*`, `recap_reused.*`
 when idle compaction reused one) and idle compactions (`idle_compact.*`, `idle_compact_reuse.n`) have no
-usage record, so they are estimated as a cache write of the last main-thread context. Costs are list-price
-estimates in micro-dollars. Only the last WINDOW_DAYS days, counted back from the newest day, are kept.
+usage record, so they are estimated as a cache write of the last main-thread context. Subagent calls add
+`sub.<agent>|<model>|<source>.*`, with the type and launch source read once from the file's `.meta.json`.
+Costs are list-price estimates in micro-dollars. Only the last WINDOW_DAYS days, counted back from the
+newest day, are kept.
 """
 
 from __future__ import annotations
 
 from datetime import date, timedelta
+import json
 from pathlib import Path
 from typing import Any
 
@@ -20,7 +23,7 @@ from hooks.model_identity import UNKNOWN_MODEL
 from services.cache_gaps import Call
 from services.concise_ab import NOTICE_PREFIXES, SHELL_PREFIXES
 from services.tariffs import compute_turn_tariff_cost_usd
-from services.transcript_parsers import nonneg_int, parse_utc_day
+from services.transcript_parsers import UsageEvent, nonneg_int, parse_utc_day
 
 SECTION = "cost_drivers"
 WINDOW_DAYS = 30
@@ -134,13 +137,29 @@ def _note_system(state: dict[str, Any], cursor: dict[str, Any], record: dict[str
         _add(state, cursor, day, {f"idle_compact.{key}": value for key, value in _estimate(ctx).items()})
 
 
+def read_agent_meta(path: Path) -> tuple[str, str]:
+    """`(agent_type, source)` from a subagent transcript's sibling `.meta.json`; source is `explicit` with a model."""
+    raw: Any = None
+    try:
+        raw = json.loads(path.with_name(path.stem + ".meta.json").read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        raw = None
+    meta: dict[str, Any] = raw if isinstance(raw, dict) else {}
+    agent_type, model = meta.get("agentType"), meta.get("model")
+    name = agent_type.replace("|", "/") if isinstance(agent_type, str) and agent_type else "unknown"
+    return name, "explicit" if isinstance(model, str) and model else "default"
+
+
 def note_record(state: dict[str, Any], cursor: dict[str, Any], record: dict[str, Any], path: Path) -> None:
-    """Track the effort level, and on main-thread files the turn's trigger, recaps and idle compactions."""
+    """Track the effort level, a subagent file's type, and on main-thread files the turn's trigger and markers."""
     kind = record.get("type")
     if kind == "api-request":
         _ctx(cursor)["effort"] = _effort(record)
         return
     if "subagents" in path.parts:
+        ctx = _ctx(cursor)
+        if "agent" not in ctx:
+            ctx["agent"] = list(read_agent_meta(path))
         return
     if kind == "system":
         _note_system(state, cursor, record)
@@ -185,6 +204,20 @@ def _thinking(record: dict[str, Any]) -> int:
     return nonneg_int(details.get("thinking_tokens")) if isinstance(details, dict) else 0
 
 
+def _sub_delta(ctx: dict[str, Any], event: UsageEvent, figures: dict[str, int]) -> dict[str, int]:
+    """`sub.<agent>|<model>|<source>.*` for a subagent call; the file's first counted call opens its run."""
+    agent = ctx.get("agent")
+    valid = isinstance(agent, list) and len(agent) == 2 and all(isinstance(part, str) for part in agent)
+    agent_type, source = (agent[0], agent[1]) if valid and isinstance(agent, list) else ("unknown", "default")
+    base = f"sub.{agent_type}|{event.model}|{source}"
+    delta = {f"{base}.{key}": value for key, value in figures.items()}
+    delta.update({f"{base}.cache_write": event.cache_write, f"{base}.output": event.output})
+    if ctx.get("run") is not True:
+        delta[f"{base}.runs"] = 1
+        ctx["run"] = True
+    return delta
+
+
 def fold_call(state: dict[str, Any], cursor: dict[str, Any], call: Call) -> None:
     """Track the main thread's model and context; when counted, add the call to its day and its turn's trigger."""
     event = call.event
@@ -214,6 +247,8 @@ def fold_call(state: dict[str, Any], cursor: dict[str, Any], call: Call) -> None
     delta.update({
         f"eff.{level}.calls": 1, f"eff.{level}.output": event.output, f"eff.{level}.thinking": _thinking(call.record),
     })
+    if not call.main_thread:
+        delta.update(_sub_delta(ctx, event, figures))
     if main:
         trigger = ctx.get("trigger")
         name = trigger if trigger in TRIGGERS else "other"

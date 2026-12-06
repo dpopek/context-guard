@@ -9,7 +9,7 @@ from typing import Any
 import pytest
 
 from services import token_usage
-from services.cost_drivers import classify_trigger
+from services.cost_drivers import classify_trigger, read_agent_meta
 from services.tariffs import compute_turn_tariff_cost_usd
 from services.token_usage import ingest_transcripts, restore_usage_state
 from services.usage_retention import ROLLBACK_CURSOR_KEYS, compact_usage_state
@@ -37,6 +37,13 @@ def main_file(roots: dict[str, Path], name: str = "s") -> Path:
 
 def sub_file(roots: dict[str, Path], agent_id: str = "a1") -> Path:
     return roots["claude"] / "p" / "s" / "subagents" / f"agent-{agent_id}.jsonl"
+
+
+def with_meta(path: Path, meta: Any) -> Path:
+    meta_path = path.with_name(path.stem + ".meta.json")
+    meta_path.parent.mkdir(parents=True, exist_ok=True)
+    meta_path.write_text(meta if isinstance(meta, str) else json.dumps(meta), encoding="utf-8")
+    return path
 
 
 def fold(roots: dict[str, Path], state: dict[str, Any] | None = None) -> dict[str, Any]:
@@ -250,3 +257,52 @@ def test_unrelated_system_records_ignored(tmp_path: Path) -> None:
         system("10:20:00", "x", f"{OWN} ({IDLE_OFF})"), system("10:30:00", "informational", OWN),
     ])
     assert not any(key.startswith(("recap", "idle_compact")) for key in merged(fold(roots)))
+
+
+SONNET = "claude-sonnet-5-5"
+EXPLORE = {"agentType": "Explore", "isBuiltIn": True}
+
+
+def test_subagent_run_keyed_by_type_model_source(tmp_path: Path) -> None:
+    roots = roots_in(tmp_path)
+    write(with_meta(sub_file(roots), EXPLORE), [call("s1", "10:00:00", model=SONNET), call("s2", "10:00:05", model=SONNET)])
+    m = merged(fold(roots))
+    base = f"sub.Explore|{SONNET}|default"
+    assert (m[f"{base}.runs"], m[f"{base}.calls"], m[f"{base}.cache_write"], m[f"{base}.output"]) == (1, 2, 1_000, 200)
+    assert m[f"{base}.tokens"] == 3_220
+    assert m[f"{base}.cost_uusd"] > 0
+
+
+def test_meta_model_marks_explicit(tmp_path: Path) -> None:
+    roots = roots_in(tmp_path)
+    write(with_meta(sub_file(roots), {**EXPLORE, "model": "sonnet"}), [call("s1", "10:00:00", model=SONNET)])
+    m = merged(fold(roots))
+    assert any(key.startswith(f"sub.Explore|{SONNET}|explicit.") for key in m)
+
+
+def test_missing_or_broken_meta_is_unknown_default(tmp_path: Path) -> None:
+    roots = roots_in(tmp_path)
+    write(sub_file(roots, "a1"), [call("s1", "10:00:00", model=SONNET)])
+    write(with_meta(sub_file(roots, "a2"), "not json"), [call("s2", "10:00:00", model=SONNET)])
+    m = merged(fold(roots))
+    subs = [key for key in m if key.startswith("sub.")]
+    assert m[f"sub.unknown|{SONNET}|default.runs"] == 2
+    assert all(key.startswith("sub.unknown|") and "|default." in key for key in subs)
+
+
+def test_meta_read_once_per_file(tmp_path: Path) -> None:
+    roots = roots_in(tmp_path)
+    path = write(with_meta(sub_file(roots), EXPLORE), [call("s1", "10:00:00", model=SONNET)])
+    state = fold(roots)
+    path.with_name(path.stem + ".meta.json").unlink()
+    with path.open("a", encoding="utf-8") as handle:
+        handle.write(json.dumps(call("s2", "10:00:05", model=SONNET)) + "\n")
+    m = merged(fold(roots, state))
+    assert m[f"sub.Explore|{SONNET}|default.calls"] == 2
+    assert m[f"sub.Explore|{SONNET}|default.runs"] == 1
+
+
+def test_read_agent_meta_sanitises_type(tmp_path: Path) -> None:
+    assert read_agent_meta(with_meta(tmp_path / "agent-x.jsonl", {"agentType": "a|b", "model": ""})) == ("a/b", "default")
+    assert read_agent_meta(with_meta(tmp_path / "agent-y.jsonl", {"agentType": 5, "model": "opus"})) == ("unknown", "explicit")
+    assert read_agent_meta(tmp_path / "agent-z.jsonl") == ("unknown", "default")
