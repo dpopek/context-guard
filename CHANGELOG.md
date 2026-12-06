@@ -9,7 +9,7 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and [Sem
 - **Cache-gap telemetry (`services/cache_gaps.py`):** `--usage` shows cache loss by idle gap per harness and thread, Claude writes by TTL.
 - **Cold-cache hint (`core/cold_cache.py`):** after a 60/30 min idle gap on >= 100k tokens, Claude Code and Antigravity suggest `/compact`.
 - **Cold-cache hint vs `idleCompaction`:** Claude stays silent at or above the native idle-compaction threshold (default 200k).
-- **Concise rules (`core/concise_rules.py`):** opt-in response-discipline text; Claude `SessionStart` injects it in one A/B arm.
+- **Concise rules (`core/concise_rules.py`):** opt-in response discipline as a marker-owned instruction block or a Claude A/B arm.
 
 ### Changed
 - **Docs:** module inventory moved from `README.md` to `ARCHITECTURE.md`; README is about half its former size.

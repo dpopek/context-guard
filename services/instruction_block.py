@@ -1,4 +1,4 @@
-"""Outline-pull discoverability: the `cg-outline` PATH shim and a marked rule block in instruction files.
+"""Outline-pull discoverability (`cg-outline` PATH shim, rule block) and the opt-in concise-rules block.
 
 Both are owned by markers: the installer never edits text outside its block and never replaces
 or removes a `cg-outline` it did not write.
@@ -9,9 +9,12 @@ import os
 import shlex
 import shutil
 import sys
+from dataclasses import dataclass
+from functools import partial
 from pathlib import Path
 from typing import Callable, Sequence
 
+from core.concise_rules import RULES_TEXT
 from core.platform_io import atomic_write_bytes
 
 BLOCK_START = "<!-- context-guard:outline-pull:start -->"
@@ -20,7 +23,25 @@ BLOCK_BODY = (
     "Before reading a source file longer than ~400 lines, run `cg-outline <path>` "
     "(symbols with `L<start>-L<end>` ranges), then read only the ranges you need."
 )
-_BLOCK = f"{BLOCK_START}\n{BLOCK_BODY}\n{BLOCK_END}\n"
+
+
+@dataclass(frozen=True)
+class MarkerBlock:
+    """A managed text block owned by its start/end markers."""
+
+    start: str
+    end: str
+    body: str
+
+    @property
+    def text(self) -> str:
+        return f"{self.start}\n{self.body}\n{self.end}\n"
+
+
+OUTLINE_BLOCK = MarkerBlock(BLOCK_START, BLOCK_END, BLOCK_BODY)
+CONCISE_BLOCK_START = "<!-- context-guard:concise-rules:start -->"
+CONCISE_BLOCK_END = "<!-- context-guard:concise-rules:end -->"
+CONCISE_BLOCK = MarkerBlock(CONCISE_BLOCK_START, CONCISE_BLOCK_END, RULES_TEXT)
 
 SHIM_NAME = "cg-outline"
 SHIM_MARKER = "# context-guard:cg-outline"
@@ -68,33 +89,33 @@ def _resolved(path: Path) -> Path:
     return Path(os.path.realpath(str(path)))
 
 
-def _block_span(text: str) -> tuple[int, int] | None:
+def _block_span(text: str, block: MarkerBlock) -> tuple[int, int] | None:
     """`(start, end)` of the block including its trailing newline; `(start, -1)` when unterminated."""
-    start = text.find(BLOCK_START)
+    start = text.find(block.start)
     if start < 0:
         return None
-    end = text.find(BLOCK_END, start)
+    end = text.find(block.end, start)
     if end < 0:
         return start, -1
-    end += len(BLOCK_END)
+    end += len(block.end)
     if text[end : end + 2] == "\r\n":
         return start, end + 2
     return start, end + 1 if text[end : end + 1] == "\n" else end
 
 
-def upsert_block(path: Path, dry_run: bool = False) -> str:
+def upsert_block(path: Path, dry_run: bool = False, block: MarkerBlock = OUTLINE_BLOCK) -> str:
     """Ensure exactly one canonical block: `created`, `updated`, `unchanged` or a `skipped (...)` reason."""
     path = _resolved(path)
     existed = path.exists()
     text = _read(path) if existed else ""
-    span = _block_span(text)
+    span = _block_span(text, block)
     if span is None:
         gap = "" if not text else ("\n" if text.endswith("\n") else "\n\n")
-        new_text = text + gap + _BLOCK
+        new_text = text + gap + block.text
     elif span[1] < 0:
         return "skipped (unterminated block)"
     else:
-        new_text = text[: span[0]] + _BLOCK + text[span[1] :]
+        new_text = text[: span[0]] + block.text + text[span[1] :]
     if new_text == text:
         return "unchanged"
     if not dry_run:
@@ -102,13 +123,13 @@ def upsert_block(path: Path, dry_run: bool = False) -> str:
     return "updated" if existed else "created"
 
 
-def remove_block(path: Path, dry_run: bool = False) -> bool:
+def remove_block(path: Path, dry_run: bool = False, block: MarkerBlock = OUTLINE_BLOCK) -> bool:
     """Remove the block and the blank line that separated it; True when the file held one."""
     path = _resolved(path)
     if not path.exists():
         return False
     text = _read(path)
-    span = _block_span(text)
+    span = _block_span(text, block)
     if span is None or span[1] < 0:
         return False
     head = text[: span[0]]
@@ -192,10 +213,10 @@ def _guarded(step: Callable[[], str]) -> str:
         return f"error ({type(exc).__name__})"
 
 
-def _upsert_status(path: Path, dry_run: bool) -> str:
+def _upsert_status(path: Path, dry_run: bool, block: MarkerBlock = OUTLINE_BLOCK) -> str:
     if not path.parent.is_dir():
         return "skipped (no harness directory)"
-    return _guarded(lambda: upsert_block(path, dry_run=dry_run))
+    return _guarded(lambda: upsert_block(path, dry_run=dry_run, block=block))
 
 
 def _install_one_shim(
@@ -270,3 +291,28 @@ def uninstall_outline_pull(
         for path in instruction_files or ()
     ]
     return {"cg_outline_shim": shim_status, **extra_statuses, "instruction_block": ", ".join(blocks) or _NOT_REQUESTED}
+
+
+def _requested_files(use_defaults: bool, instruction_files: Sequence[Path] | None) -> Sequence[Path]:
+    return DEFAULT_INSTRUCTION_FILES if use_defaults and instruction_files is None else (instruction_files or ())
+
+
+def install_concise_rules(
+    mode: str, use_defaults: bool, instruction_files: Sequence[Path] | None, dry_run: bool
+) -> dict[str, str]:
+    """Mode "file" writes the concise-rules block into the instruction files; any other mode removes it."""
+    if mode != "file":
+        return uninstall_concise_rules(use_defaults, instruction_files, dry_run)
+    statuses = [_upsert_status(path, dry_run, CONCISE_BLOCK) for path in _requested_files(use_defaults, instruction_files)]
+    return {"concise_rules_block": ", ".join(statuses) or _NOT_REQUESTED}
+
+
+def uninstall_concise_rules(
+    use_defaults: bool, instruction_files: Sequence[Path] | None, dry_run: bool
+) -> dict[str, str]:
+    """Remove the concise-rules block this installer wrote."""
+    statuses = [
+        _removal_status(partial(remove_block, path, dry_run, CONCISE_BLOCK))
+        for path in _requested_files(use_defaults, instruction_files)
+    ]
+    return {"concise_rules_block": ", ".join(statuses) or _NOT_REQUESTED}
