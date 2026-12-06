@@ -33,7 +33,7 @@ Code/Markdown reads never block; `cg-outline <path>` covers 21 exts (optional `t
 ### 2. Verified Policy API v1 & Security (`policies/api.py`, `policies/loader.py`)
 - Normalizes MCP calls across Antigravity (`mcp_<server>_<tool>`), Claude/Codex (`mcp__<server>__<tool>`), Cursor (`MCP:<tool>`), `call_mcp_tool`.
 - Loads verified packs from memory (`file_hashes` + `tree_sha256`) with Stage-2 scoped canonicalized fallbacks and `verify_security_policies_post_transform`.
-- **Repeat-Block & Edit-Loop Guard (`policies/repeat_deny.py`):** 2nd same-rule deny in 600 s warns to stop; optional `shell_edit_guard` checks failed/pending `Edit`/`ApplyPatch`.
+- **Repeat-Block & Edit-Loop Guard (`policies/repeat_deny.py`):** 2nd same-rule deny in 600 s warns to stop; optional `shell_edit_guard` skips `.gitignore`/scratch paths unless `Edit` failed.
 - **Fail-Closed:** Claude `>= 2.1.295` `"onFailure": "block"`; Cursor `"failClosed": true` (`NATIVE_FAIL_CLOSED_DRIFT`); Antigravity `exit 2`; Codex `[features].hooks = true`.
 
 ### 3. Guardrailed Quiet CLI Rewrites (`PreToolUse`)

@@ -17,6 +17,9 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and [Sem
 ### Changed
 - **Docs:** module inventory moved from `README.md` to `ARCHITECTURE.md`; README is about half its former size.
 
+### Fixed
+- **`shell_edit_guard` (`policies/repeat_deny.py`):** Skip `.gitignore`, `.superpowers`, and scratch targets unless `Edit` failed.
+
 ## [5.5.3] - 2026-12-02
 
 ### Fixed

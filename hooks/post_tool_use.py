@@ -22,6 +22,7 @@ from hooks.telemetry import (record_credit_reversal, record_shell_output,  # noq
                              record_telemetry_byte_delta, record_telemetry_event)
 from policies.api import PolicyPostContext  # noqa: E402 -- sys.path setup precedes local imports
 from policies.governor import apply_runtime_governor  # noqa: E402 -- sys.path setup precedes local imports
+from policies.repeat_deny import is_ignored_repo_path  # noqa: E402 -- sys.path setup precedes local imports
 from spool import receipts as spool_receipts, spans as spool_spans, store as spool_store  # noqa: E402 -- sys.path setup precedes local imports
 
 _SHELL_TOOLS = {
@@ -368,8 +369,7 @@ def _track_shell_writes_locked(state: dict[str, Any], w_targets: tuple[str, ...]
 def _apply_shell_post_telemetry(ctx: _PostCtx, item: dict[str, Any], sc: ShellCall, *, has_pending_cli: bool) -> None:
     item_cid, has_state = _extract_item_call_id(item), state_store.state_file_in(ctx.sdir).is_file()
     item_cwd = _clean_cwd(item.get("cwd")) or (ctx.ws_roots[0] if ctx.ws_roots else None)
-    w_pairs = (() if sc.outcome == "fail" or not sc.command
-               else extract_shell_write_targets(sc.command, cwd=item_cwd, workspace_roots=ctx.ws_roots))
+    w_pairs = () if sc.outcome == "fail" or not sc.command else extract_shell_write_targets(sc.command, cwd=item_cwd, workspace_roots=ctx.ws_roots)
     w_targets = tuple(dict.fromkeys(p for p, _ in w_pairs))
     popped: dict[str, Any] | None = None
     tracked_set: set[str] = set()
@@ -389,7 +389,7 @@ def _apply_shell_post_telemetry(ctx: _PostCtx, item: dict[str, Any], sc: ShellCa
     if not w_targets: return
     if (ctx.sh_path or telemetry.DEFAULT_SHADOW_PATH).is_file():
         for wt in w_targets: telemetry.invalidate_shadow_ledger(raw_path=wt, shadow_path=ctx.sh_path)
-    inline_w = {p for p, k in w_pairs if k == "inline_or_redir"}
+    inline_w = {p for p, k in w_pairs if k == "inline_or_redir" and not is_ignored_repo_path(p)}
     if any(wt in tracked_set or os.path.realpath(wt) in tracked_set for wt in inline_w):
         record_telemetry_event(ctx.harness, "shell_edit_bypasses", 0, 0, stats_path=ctx.sp, event_id=item_cid or None)
     bypass_ts = [wt for wt in w_targets if wt in edit_cands or os.path.realpath(wt) in edit_cands]

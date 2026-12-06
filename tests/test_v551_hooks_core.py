@@ -17,7 +17,7 @@ from core.contracts import (
 from core.shell_lexer import extract_shell_write_targets
 from hooks import config, outcomes, post_tool_use, pre_compact, pre_tool_use, session_end, state_store, telemetry, telemetry_core
 from policies.api import PolicyContext
-from policies.repeat_deny import evaluate_shell_edit_guard
+from policies.repeat_deny import evaluate_shell_edit_guard, is_ignored_repo_path
 from tests.helpers import claude_read, read_outcomes_ledger, read_session_state
 
 
@@ -241,3 +241,119 @@ def test_shell_lexer_preserves_windows_backslashes_and_posix_escapes(monkeypatch
         assert extract_shell_write_targets("echo x > sub\\edit_target.py") == (("sub\\edit_target.py", "inline_or_redir"),)
         mp.setattr(os, "name", "posix")
         assert extract_shell_write_targets("echo x > foo\\ bar.py") == (("foo bar.py", "inline_or_redir"),)
+
+
+def test_shell_edit_guard_skips_gitignored_and_scratch_unless_edit_failed(tmp_path: Path) -> None:
+    repo = tmp_path / "repo"
+    (repo / ".git" / "info").mkdir(parents=True)
+    (repo / ".gitignore").write_text("telemetry/\n*.log\n/root_only.tmp\n", encoding="utf-8")
+    (repo / ".git" / "info" / "exclude").write_text("local_notes/\n", encoding="utf-8")
+
+    sdd_dir = repo / ".superpowers" / "sdd" / "2026-12-06-cg-budget-cost-drivers"
+    sdd_prog = sdd_dir / "progress.md"
+    sdd_green = sdd_dir / "t5-green.txt"
+    telem_nested = repo / "telemetry" / "nested"
+    custom_dir = repo / "custom_scratch"
+    local_notes = repo / "local_notes"
+    ledgers = repo / "ledgers"
+    src_dir = repo / "src"
+    for d in (sdd_dir, telem_nested, custom_dir, local_notes, ledgers, src_dir):
+        d.mkdir(parents=True, exist_ok=True)
+    (custom_dir / ".gitignore").write_text("*\n", encoding="utf-8")
+    (telem_nested / ".gitignore").write_text("!important.json\n", encoding="utf-8")
+    (ledgers / ".gitignore").write_text("*\n!progress.md\n", encoding="utf-8")
+
+    files = [
+        sdd_prog,
+        sdd_green,
+        repo / "telemetry" / "run.json",
+        telem_nested / "important.json",
+        custom_dir / "note.txt",
+        local_notes / "todo.md",
+        src_dir / "debug.log",
+        repo / "root_only.tmp",
+        src_dir / "root_only.tmp",
+        ledgers / "progress.md",
+        ledgers / "other.md",
+    ]
+    for f in files:
+        f.write_text("x\n", encoding="utf-8")
+
+    ext_scratch = tmp_path / "ext_tmp" / "scratch.md"
+    ext_scratch.parent.mkdir(parents=True, exist_ok=True)
+    ext_scratch.write_text("scratch\n", encoding="utf-8")
+
+    def _ctx(cmd: str, snap: dict[str, Any] | None = None) -> PolicyContext:
+        return PolicyContext(
+            "claude", "c1", "run_command", {"CommandLine": cmd}, (),
+            "Bash", {"command": cmd}, str(repo), "s1", 1, str(repo), {}, None, snap or {}, cmd,
+        )
+
+    assert is_ignored_repo_path(str(sdd_prog)) is True
+    assert is_ignored_repo_path(str(sdd_green)) is True
+    assert is_ignored_repo_path(str(repo / "telemetry" / "run.json")) is True
+    assert is_ignored_repo_path(str(telem_nested / "important.json")) is True
+    assert is_ignored_repo_path(str(custom_dir / "note.txt")) is True
+    assert is_ignored_repo_path(str(local_notes / "todo.md")) is True
+    assert is_ignored_repo_path(str(src_dir / "debug.log")) is True
+    assert is_ignored_repo_path(str(repo / "root_only.tmp")) is True
+    assert is_ignored_repo_path(str(src_dir / "root_only.tmp")) is False
+    assert is_ignored_repo_path(str(ledgers / "other.md")) is True
+    assert is_ignored_repo_path(str(ledgers / "progress.md")) is False
+
+    tracked_snap = {
+        "tracked_files": [
+            str(sdd_prog), str(sdd_green), str(repo / "telemetry" / "run.json"),
+            str(telem_nested / "important.json"), str(custom_dir / "note.txt"),
+            str(local_notes / "todo.md"), str(src_dir / "debug.log"),
+            str(repo / "root_only.tmp"), str(ledgers / "other.md"), str(ext_scratch),
+        ]
+    }
+    for rel in (
+        ".superpowers/sdd/2026-12-06-cg-budget-cost-drivers/progress.md",
+        "telemetry/run.json",
+        "telemetry/nested/important.json",
+        "custom_scratch/note.txt",
+        "local_notes/todo.md",
+        "src/debug.log",
+        "root_only.tmp",
+        "ledgers/other.md",
+    ):
+        assert evaluate_shell_edit_guard(_ctx(f"printf 'x\\n' >> {rel}"), "active") is None
+        assert evaluate_shell_edit_guard(_ctx(f"printf 'x\\n' >> {rel}", tracked_snap), "active") is None
+    assert evaluate_shell_edit_guard(_ctx("echo ok > .superpowers/sdd/2026-12-06-cg-budget-cost-drivers/t5-green.txt", tracked_snap), "active") is None
+    assert evaluate_shell_edit_guard(_ctx(f"printf 'x\\n' >> {ext_scratch}", tracked_snap), "active") is None
+
+    for protected_cmd in (
+        "echo x > src/root_only.tmp",
+        "echo x >> ledgers/progress.md",
+    ):
+        dec = evaluate_shell_edit_guard(_ctx(protected_cmd), "active")
+        assert dec is not None and dec.decision == "deny"
+    dec_new = evaluate_shell_edit_guard(_ctx("echo x > new.py", {"tracked_files": ["new.py"]}), "active")
+    assert dec_new is not None and dec_new.decision == "deny"
+
+    for bypass_cmd, bypass_path in (
+        (f"printf 'x\\n' >> {ext_scratch}", str(ext_scratch)),
+        ("printf 'x\\n' >> .superpowers/sdd/2026-12-06-cg-budget-cost-drivers/progress.md", str(sdd_prog)),
+        ("echo x > telemetry/run.json", str(repo / "telemetry" / "run.json")),
+    ):
+        dec_byp = evaluate_shell_edit_guard(_ctx(bypass_cmd, {"edit_bypass_candidates": [bypass_path]}), "active")
+        assert dec_byp is not None and dec_byp.decision == "deny"
+
+    sd = tmp_path / "sd_ign"
+    sd.mkdir()
+    claude_read(sdd_prog, sd, session_id="s-ign", tool_use_id="r-sdd")
+    assert os.path.realpath(str(sdd_prog)) in read_session_state(sd).get("files", {})
+    post_tool_use.handle_post_tool_use(
+        "claude",
+        {
+            "hook_event_name": "PostToolUse", "session_id": "s-ign", "tool_use_id": "sh-sdd",
+            "tool_name": "Bash",
+            "tool_input": {"command": "printf 'Task 1\\n' >> .superpowers/sdd/2026-12-06-cg-budget-cost-drivers/progress.md"},
+            "tool_response": {"stdout": "", "stderr": ""}, "cwd": str(repo),
+        },
+        state_dir=str(sd),
+    )
+    assert os.path.realpath(str(sdd_prog)) not in read_session_state(sd).get("files", {})
+    assert telemetry.load_telemetry_stats(sd / "telemetry_stats.json")["events"].get("shell_edit_bypasses", 0) == 0
