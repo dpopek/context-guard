@@ -5,6 +5,9 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and [Sem
 
 ## [Unreleased]
 
+### Fixed
+- **Windows CRLF & home parity (`services/instruction_block.py`, `tests/`):** Strip `\r\n\r\n` separators and align Windows CI.
+
 ## [5.7.0] - 2026-12-06
 
 ### Added

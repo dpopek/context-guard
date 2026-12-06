@@ -40,13 +40,13 @@ def test_concise_block_text() -> None:
 
 def test_concise_create_update_unchanged_remove(tmp_path: Path) -> None:
     path = tmp_path / "CLAUDE.md"
-    path.write_text(USER_TEXT, encoding="utf-8")
+    path.write_bytes(USER_TEXT.encode("utf-8"))
     assert upsert_block(path, block=CONCISE_BLOCK) == "updated"
     assert upsert_block(path, block=CONCISE_BLOCK) == "unchanged"
-    canonical = path.read_text(encoding="utf-8")
-    path.write_text(canonical.replace("Lead with the answer", "Lead with filler"), encoding="utf-8")
+    canonical = path.read_bytes().decode("utf-8")
+    path.write_bytes(canonical.replace("Lead with the answer", "Lead with filler").encode("utf-8"))
     assert upsert_block(path, block=CONCISE_BLOCK) == "updated"
-    assert path.read_text(encoding="utf-8") == canonical
+    assert path.read_bytes().decode("utf-8") == canonical
     assert remove_block(path, block=CONCISE_BLOCK) is True
     assert path.read_bytes() == USER_TEXT.encode("utf-8")
     assert _baks(tmp_path) == [tmp_path / "CLAUDE.md.bak"]
@@ -54,7 +54,7 @@ def test_concise_create_update_unchanged_remove(tmp_path: Path) -> None:
 
 def test_both_blocks_coexist_and_remove_independently(tmp_path: Path) -> None:
     path = tmp_path / "AGENTS.md"
-    path.write_text(USER_TEXT, encoding="utf-8")
+    path.write_bytes(USER_TEXT.encode("utf-8"))
     upsert_block(path)
     with_outline = path.read_bytes()
     assert upsert_block(path, block=CONCISE_BLOCK) == "updated"
@@ -71,6 +71,10 @@ def test_crlf_text_outside_markers_is_byte_identical(tmp_path: Path) -> None:
     path.write_bytes(b"a\r\nb\r\n")
     upsert_block(path, block=CONCISE_BLOCK)
     remove_block(path, block=CONCISE_BLOCK)
+    assert path.read_bytes() == b"a\r\nb\r\n"
+    crlf_block = CONCISE_BLOCK.text.replace("\n", "\r\n").encode("utf-8")
+    path.write_bytes(b"a\r\nb\r\n\r\n" + crlf_block)
+    assert remove_block(path, block=CONCISE_BLOCK) is True
     assert path.read_bytes() == b"a\r\nb\r\n"
 
 

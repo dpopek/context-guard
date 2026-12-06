@@ -133,7 +133,9 @@ def remove_block(path: Path, dry_run: bool = False, block: MarkerBlock = OUTLINE
     if span is None or span[1] < 0:
         return False
     head = text[: span[0]]
-    if head.endswith("\n\n"):
+    if head.endswith("\r\n\r\n"):
+        head = head[:-2]
+    elif head.endswith("\n\n"):
         head = head[:-1]
     if not dry_run:
         _write(path, head + text[span[1] :])

@@ -145,9 +145,13 @@ def test_claude_idle_compact_threshold_is_none_when_settings_or_env_turn_it_off(
 
 def test_read_tail_drops_partial_first_line_and_fails_quiet(tmp_path: Path) -> None:
     p = tmp_path / "t.jsonl"
-    p.write_text("A" * 100 + "\n" + "second\n", encoding="utf-8")
+    raw = ("A" * 100 + "\nsecond\n").encode("utf-8")
+    p.write_bytes(raw)
     assert read_tail(str(p), max_bytes=10) == "second\n"
-    assert read_tail(str(p)) == p.read_text(encoding="utf-8")
+    assert read_tail(str(p)) == raw.decode("utf-8")
+    crlf = tmp_path / "crlf.jsonl"
+    crlf.write_bytes(b"A" * 100 + b"\r\nsecond\r\n")
+    assert read_tail(str(crlf), max_bytes=10) == "second\r\n"
     assert read_tail(str(tmp_path / "missing.jsonl")) == ""
     assert read_tail(str(tmp_path)) == ""
     big = tmp_path / "big.jsonl"  # Review Focus 3: the call record is cut, only tool output follows
@@ -171,6 +175,7 @@ def test_user_prompt_submit_adds_context_only_when_cold(tmp_path: Path) -> None:
 def claude_home(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
     home = tmp_path / "home"
     monkeypatch.setenv("HOME", str(home))
+    monkeypatch.setenv("USERPROFILE", str(home))
     for var in ("CLAUDE_CODE_IDLE_COMPACT_MIN_TOKENS", "DISABLE_AUTO_COMPACT"):
         monkeypatch.delenv(var, raising=False)
     return home
