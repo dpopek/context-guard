@@ -83,6 +83,7 @@ Outliners and telemetry, also in `hooks/`:
 | `services/budget_advisor.py` | Preamble measurements, `session_profiles`, advice. |
 | `services/antigravity_cache.py` | Antigravity cache-loss causes, context bands. |
 | `services/cache_gaps.py` | Cache loss by idle gap. |
+| `services/concise_ab.py` | Concise-rules A/B: per-session rows from Claude transcripts, arm report. |
 | `services/token_usage.py` | Incremental reader (`token_usage.json` v3, retention). |
 | `services/usage_retention.py` | Seals old cursors & prunes stale `seen_ids`. |
 | `services/transcript_parsers.py` | Stateless parsers, `call_ids`/`step_idx`, UTC norm. |
