@@ -19,6 +19,7 @@ from typing import Any
 from hooks.model_identity import UNKNOWN_MODEL
 from services.transcript_parsers import UsageEvent, nonneg_int
 
+SECTION = "cache_gaps"
 MIN_PREV_CTX = 30_000
 LOSS_RATIO = 0.5
 SHRINK_RATIO = 0.7

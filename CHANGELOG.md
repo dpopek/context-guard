@@ -16,6 +16,7 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and [Sem
 
 ### Changed
 - **Docs:** module inventory moved from `README.md` to `ARCHITECTURE.md`; README is about half its former size.
+- Usage-ledger sections are registered once in `services/token_usage.py`; no behaviour change.
 
 ## [5.5.3] - 2026-12-02
 

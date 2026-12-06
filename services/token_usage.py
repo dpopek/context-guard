@@ -54,6 +54,7 @@ USAGE_SCHEMA_VERSION = 3
 PREAMBLE_HISTORY = 200
 COMPONENT_USE_DAYS = 90
 _ROW_COUNTS = ("input", "output", "cache_read", "cache_write")
+_SECTIONS = (antigravity_cache, cache_gaps, concise_ab)
 
 
 def empty_usage_state() -> dict[str, Any]:
@@ -73,9 +74,7 @@ def empty_usage_state() -> dict[str, Any]:
         "backlog": {},
         "antigravity_coverage": {"planner": 0, "with_usage": 0},
         "antigravity_last_model": UNKNOWN_MODEL,
-        "antigravity_cache": {},
-        "cache_gaps": {},
-        "concise_ab": {},
+        **{mod.SECTION: {} for mod in _SECTIONS},
         "recent_turn_costs": {},
         "last_compaction": None,
         "skipped_lines": 0,
@@ -135,9 +134,8 @@ def _normalise_usage_raw(raw: dict[str, Any]) -> dict[str, Any]:
         for harness, vals in state["preamble"].items()
         if isinstance(vals, list)
     }
-    state["antigravity_cache"] = antigravity_cache.normalise(state["antigravity_cache"])
-    state["cache_gaps"] = cache_gaps.normalise(state["cache_gaps"])
-    state["concise_ab"] = concise_ab.normalise(state["concise_ab"])
+    for mod in _SECTIONS:
+        state[mod.SECTION] = mod.normalise(state[mod.SECTION])
     state["preamble_parts"] = [row for row in state["preamble_parts"] if isinstance(row, dict)]
     state["codex_preamble_parts"] = [row for row in state["codex_preamble_parts"] if isinstance(row, dict)]
     state["recent_turn_costs"] = normalise_recent_turn_costs(raw.get("recent_turn_costs"))

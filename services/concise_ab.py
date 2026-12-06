@@ -20,6 +20,7 @@ from services.cache_gaps import Call
 from services.tariffs import compute_turn_tariff_cost_usd
 from services.transcript_parsers import nonneg_int, parse_utc_day
 
+SECTION = "concise_ab"
 RETENTION_DAYS = 90
 CHECKPOINT_SESSIONS = 338
 MIN_MODEL_SESSIONS = 10
