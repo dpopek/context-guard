@@ -1,12 +1,14 @@
 """`cg budget` cost-driver figures and evidence-gated advice from the usage ledger."""
 from __future__ import annotations
 
-from datetime import date
+import os
+from datetime import date, datetime
+from pathlib import Path
 from typing import Any
 
 import pytest
 
-from services.cost_driver_report import advice_items, merge_settings, summary
+from services.cost_driver_report import advice_items, claude_project_dir, lsp_items, merge_settings, summary
 from services.token_usage import empty_usage_state
 
 TODAY = date(2026, 12, 6)
@@ -173,3 +175,52 @@ def test_junk_ledger_yields_empty_figures() -> None:
         f = summary(usage, TODAY)
         assert (f["since"], f["total"]["calls"], f["background"], f["subagents"]) == (None, 0, [], [])
         assert advice_items(f, merge_settings([], {})) == []
+
+
+def lsp_setup(tmp_path: Path, *markers: str, transcript_day: date | None = TODAY) -> tuple[Path, Path]:
+    ws, home = tmp_path / "ws", tmp_path / "home"
+    ws.mkdir(parents=True)
+    for name in markers:
+        (ws / name).write_text("")
+    if transcript_day is not None:
+        project = claude_project_dir(home, ws)
+        project.mkdir(parents=True)
+        log = project / "s.jsonl"
+        log.write_text("{}")
+        stamp = datetime(transcript_day.year, transcript_day.month, transcript_day.day, 12).timestamp()
+        os.utime(log, (stamp, stamp))
+    return ws, home
+
+
+def test_lsp_item_for_marker_without_plugin(tmp_path: Path) -> None:
+    ws, home = lsp_setup(tmp_path, "pyproject.toml")
+    (item,) = lsp_items(ws, home, TODAY, {})
+    assert (item["id"], item["target"], item["severity"]) == (
+        "lsp_plugin_missing:pyright-lsp", "pyright-lsp@claude-plugins-official", "low")
+    assert (item["kind"], item["evidence"], item["cost_30d"]) == ("lsp_plugin_missing", "unavailable", None)
+    assert "/plugin install pyright-lsp@claude-plugins-official" in item["action"]
+    assert "this workspace has `pyproject.toml`" in item["action"] and "PATH" in item["action"]
+
+
+def test_lsp_no_item_when_plugin_enabled(tmp_path: Path) -> None:
+    ws, home = lsp_setup(tmp_path, "pyproject.toml")
+    assert lsp_items(ws, home, TODAY, {"pyright-lsp@claude-plugins-official": True}) == []
+    assert len(lsp_items(ws, home, TODAY, {"pyright-lsp@claude-plugins-official": False})) == 1
+
+
+def test_lsp_needs_recent_transcript(tmp_path: Path) -> None:
+    ws, home = lsp_setup(tmp_path / "none", "go.mod", transcript_day=None)
+    assert lsp_items(ws, home, TODAY, {}) == []
+    ws, home = lsp_setup(tmp_path / "old", "go.mod", transcript_day=date(2026, 10, 27))
+    assert lsp_items(ws, home, TODAY, {}) == []
+    ws, home = lsp_setup(tmp_path / "edge", "go.mod", transcript_day=date(2026, 11, 7))
+    assert [it["target"] for it in lsp_items(ws, home, TODAY, {})] == ["gopls-lsp@claude-plugins-official"]
+
+
+def test_lsp_csproj_glob_and_dedupe(tmp_path: Path) -> None:
+    ws, home = lsp_setup(tmp_path, "App.csproj", "pyproject.toml", "setup.py")
+    assert [it["target"].split("@")[0] for it in lsp_items(ws, home, TODAY, {})] == ["pyright-lsp", "csharp-lsp"]
+
+
+def test_claude_project_dir_name(tmp_path: Path) -> None:
+    assert claude_project_dir(tmp_path, Path("/a/b.c/d")) == tmp_path / ".claude" / "projects" / "-a-b-c-d"

@@ -9,6 +9,8 @@ leave no transcript record get one low-severity item with no figure.
 from __future__ import annotations
 
 from datetime import date, timedelta
+from pathlib import Path
+import re
 from typing import Any, Mapping, Sequence
 
 from services import cost_drivers
@@ -18,6 +20,20 @@ EVENT_FLOOR = 3
 COST_FLOOR_SHARE = 0.005
 MEDIUM_SHARE = 0.01
 HIGH_SHARE = 0.05
+LSP_MARKETPLACE = "claude-plugins-official"
+LSP_MARKERS: tuple[tuple[str, str], ...] = (
+    ("tsconfig.json", "typescript-lsp"),
+    ("pyproject.toml", "pyright-lsp"), ("setup.py", "pyright-lsp"), ("setup.cfg", "pyright-lsp"),
+    ("go.mod", "gopls-lsp"),
+    ("Cargo.toml", "rust-analyzer-lsp"),
+    ("composer.json", "php-lsp"),
+    ("pom.xml", "jdtls-lsp"), ("build.gradle", "jdtls-lsp"),
+    ("build.gradle.kts", "kotlin-lsp"),
+    ("*.csproj", "csharp-lsp"),
+    ("Package.swift", "swift-lsp"),
+    ("Gemfile", "ruby-lsp"),
+    ("CMakeLists.txt", "clangd-lsp"), ("compile_commands.json", "clangd-lsp"),
+)
 _LEVELS = (*cost_drivers.EFFORTS, "other", "unset")
 _SUB_FIELDS = ("runs", "calls", "tokens", "cache_write", "output")
 _GOAL_ENV = "CLAUDE_CODE_GOAL_CHECKIN_MINUTES"
@@ -50,6 +66,11 @@ _EXPLORE_COPY = (
     "Define an Explore agent with model: haiku (or set model: haiku in your existing override): {n:,}"
     " default-model runs on {models} cost {tok:,} tokens ({pct:.1%}) in 30 days.",
     "Saving not measured; Haiku may need more calls. {k:,} run(s) given a model by the calling agent are excluded.",
+)
+_LSP_COPY = (
+    "Run `/plugin install {plugin}@" + LSP_MARKETPLACE + "`: this workspace has `{marker}`, and code intelligence can"
+    " replace some file reads and searches. The language server binary must be on PATH.",
+    "Saving not measured; the plugin adds its own tool definitions to the prompt.",
 )
 _UNMEASURED_COPY = (
     "Background features with no transcript trace may use tokens while you are idle: {features}. Turn them off"
@@ -252,4 +273,43 @@ def advice_items(figures: Mapping[str, Any], effective: Mapping[str, Any]) -> li
     return [
         *_recap_item(figures, flags), *_turn_items(figures, flags), *_explore_item(figures),
         *_unmeasured_item(figures, effective),
+    ]
+
+
+def claude_project_dir(home: Path, workspace: Path) -> Path:
+    """Claude Code's transcript directory for `workspace`: every non-alphanumeric character becomes `-`."""
+    return home / ".claude" / "projects" / re.sub(r"[^A-Za-z0-9]", "-", str(workspace))
+
+
+def _has_marker(workspace: Path, marker: str) -> bool:
+    if marker.startswith("*"):
+        return any(workspace.glob(marker))
+    return (workspace / marker).is_file()
+
+
+def _recent_transcript(project: Path, today: date) -> bool:
+    """A top-level `*.jsonl` modified in the last WINDOW_DAYS days; stat only, never read."""
+    cutoff = today - timedelta(days=cost_drivers.WINDOW_DAYS - 1)
+    found = False
+    try:
+        found = any(date.fromtimestamp(log.stat().st_mtime) >= cutoff for log in project.glob("*.jsonl"))
+    except OSError:
+        found = False
+    return found
+
+
+def lsp_items(workspace: Path, home: Path, today: date, plugins: Mapping[str, Any]) -> list[dict[str, Any]]:
+    """One low-severity item per official LSP plugin whose language marker the workspace has and that is not enabled."""
+    if not _recent_transcript(claude_project_dir(home, workspace), today):
+        return []
+    found: dict[str, str] = {}
+    for marker, plugin in LSP_MARKERS:
+        if plugin not in found and _has_marker(workspace, marker):
+            found[plugin] = marker
+    return [
+        {**_item("lsp_plugin_missing", f"{plugin}@{LSP_MARKETPLACE}",
+                 (_LSP_COPY[0].format(plugin=plugin, marker=marker), _LSP_COPY[1]), None),
+         "id": f"lsp_plugin_missing:{plugin}"}
+        for plugin, marker in found.items()
+        if plugins.get(f"{plugin}@{LSP_MARKETPLACE}") is not True
     ]
