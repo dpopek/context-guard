@@ -10,8 +10,9 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and [Sem
 - **Cold-cache hint (`core/cold_cache.py`):** after a 60/30 min idle gap on >= 100k tokens, Claude Code and Antigravity suggest `/compact`.
 - **Cold-cache hint vs `idleCompaction`:** Claude stays silent at or above the native idle-compaction threshold (default 200k).
 - **Concise rules (`"concise_rules"`):** opt-in `"file"` block in instruction files or `"ab"` Claude `SessionStart` A/B; doctor row.
-- The usage ledger folds one concise-rules A/B row per Claude session: main calls, prompts, output tokens and list-price cost.
-- `cg status --usage` compares the concise-rules A/B arms and gives a verdict only at 338 sessions per arm.
+- The usage ledger folds one concise-rules A/B row per Claude session: main calls, typed prompts, output tokens and list-price cost.
+- The concise-rules control arm gets a one-line marker: Claude records a `SessionStart` hook only when it returns context.
+- `cg status --usage` compares the concise-rules A/B arms; verdict only at 338 sessions per arm, prompts guard above its noise.
 
 ### Changed
 - **Docs:** module inventory moved from `README.md` to `ARCHITECTURE.md`; README is about half its former size.

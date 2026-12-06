@@ -16,6 +16,9 @@ RULES_TEXT = "\n".join((
     "- These rules shorten responses only. They never override safety rules, user or project instructions,"
     " or tests: never weaken a test or change its expected values to make it pass.",
 ))
+# Claude Code records a SessionStart hook in the transcript only when it returns context, so the control
+# arm gets this inert marker: without it the report could never see a control session.
+CONTROL_TEXT = "Context-Guard A/B: control session, no extra instructions."
 CONCISE_MODES = ("off", "file", "ab")
 INJECT_SOURCES = ("startup", "clear", "compact")
 INTERACTIVE_ENTRYPOINTS = ("claude-desktop", "cli")
@@ -32,7 +35,7 @@ def arm_for(session_id: str) -> str:
 
 
 def session_start_context(payload: Any, mode: Any, env: Mapping[str, str]) -> str | None:
-    """Return RULES_TEXT for an interactive rules-arm session start in "ab" mode, else None."""
+    """In "ab" mode, for an interactive fresh session start: RULES_TEXT (rules arm) or CONTROL_TEXT; else None."""
     if concise_mode(mode) != "ab" or not isinstance(payload, dict):
         return None
     session_id = payload.get("session_id")
@@ -40,11 +43,11 @@ def session_start_context(payload: Any, mode: Any, env: Mapping[str, str]) -> st
         return None
     if env.get("CLAUDE_CODE_ENTRYPOINT", "cli") not in INTERACTIVE_ENTRYPOINTS:
         return None
-    return RULES_TEXT if arm_for(session_id) == "rules" else None
+    return RULES_TEXT if arm_for(session_id) == "rules" else CONTROL_TEXT
 
 
 def session_start_output(payload: Any, mode: Any, env: Mapping[str, str]) -> dict[str, Any]:
-    """SessionStart hook output carrying the rules, or {} (the hook CLI's main() fails open on errors)."""
+    """SessionStart hook output carrying the arm's context, or {} (the hook CLI's main() fails open on errors)."""
     context = session_start_context(payload, mode, env)
     if context is None:
         return {}

@@ -9,6 +9,7 @@ import sys
 from pathlib import Path
 
 from core.concise_rules import (
+    CONTROL_TEXT,
     RULES_SENTINEL,
     RULES_TEXT,
     arm_for,
@@ -27,6 +28,12 @@ def test_rules_text_shape() -> None:
     assert len(RULES_TEXT) <= 1000 and not RULES_TEXT.endswith("\n")
     assert len(RULES_TEXT.splitlines()) == 8
     assert "never weaken a test or change its expected values" in RULES_TEXT
+
+
+def test_control_marker_is_short_and_carries_no_rules() -> None:
+    # Claude Code records a SessionStart hook only when it returns context, so the control arm sends a marker.
+    assert RULES_SENTINEL not in CONTROL_TEXT and CONTROL_TEXT.startswith("Context-Guard")
+    assert len(CONTROL_TEXT) <= 80 and "\n" not in CONTROL_TEXT
 
 
 def test_arm_is_stable_and_balanced() -> None:
@@ -52,7 +59,11 @@ def test_context_only_in_ab_for_rules_arm_and_fresh_sources() -> None:
         assert session_start_context({**ok, "source": src}, "ab", env) == RULES_TEXT
     for other in ("resume", "fork", None):
         assert session_start_context({**ok, "source": other}, "ab", env) is None
-    assert session_start_context({**ok, "session_id": CONTROL_ID}, "ab", env) is None
+    control = {**ok, "session_id": CONTROL_ID}
+    assert session_start_context(control, "ab", env) == CONTROL_TEXT
+    assert session_start_context({**control, "source": "resume"}, "ab", env) is None
+    assert session_start_context(control, "ab", {"CLAUDE_CODE_ENTRYPOINT": "sdk-cli"}) is None
+    assert session_start_context(control, "file", env) is None
     for mode in ("off", "file", "bogus", None):
         assert session_start_context(ok, mode, env) is None
 
@@ -74,7 +85,8 @@ def test_malformed_payloads_give_nothing() -> None:
 def test_output_shape() -> None:
     out = session_start_output({"session_id": RULES_ID, "source": "startup"}, "ab", {})
     assert out == {"hookSpecificOutput": {"hookEventName": "SessionStart", "additionalContext": RULES_TEXT}}
-    assert session_start_output({"session_id": CONTROL_ID, "source": "startup"}, "ab", {}) == {}
+    control = session_start_output({"session_id": CONTROL_ID, "source": "startup"}, "ab", {})
+    assert control == {"hookSpecificOutput": {"hookEventName": "SessionStart", "additionalContext": CONTROL_TEXT}}
 
 
 def _config(tmp_path: Path, name: str, raw: dict[str, object]) -> Path:
@@ -109,6 +121,7 @@ def test_session_start_cli(tmp_path: Path) -> None:
     rules = run(json.dumps(payload))
     assert rules.returncode == 0
     assert json.loads(rules.stdout) == {"hookSpecificOutput": {"hookEventName": "SessionStart", "additionalContext": RULES_TEXT}}
-    assert json.loads(run(json.dumps({**payload, "session_id": CONTROL_ID})).stdout) == {}
+    control = json.loads(run(json.dumps({**payload, "session_id": CONTROL_ID})).stdout)
+    assert control["hookSpecificOutput"]["additionalContext"] == CONTROL_TEXT
     broken = run("not json")
     assert broken.returncode == 0 and json.loads(broken.stdout) == {}

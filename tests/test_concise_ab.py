@@ -5,6 +5,8 @@ import json
 from pathlib import Path
 from typing import Any
 
+import pytest
+
 from core.concise_rules import RULES_TEXT, arm_for
 from services import token_usage
 from services.concise_ab import decide, min_detectable_effect, noise_threshold, render_lines, summary
@@ -181,6 +183,32 @@ def test_normalise_drops_bad_and_expired_rows(tmp_path: Path) -> None:
     assert rows["/a"]["models"] == {"claude-opus-5-5": 1, "bad": 0} and rows["/a"]["injected"] is True
 
 
+NON_PROMPTS: tuple[dict[str, Any], ...] = (
+    {"origin": {"kind": "task-notification"}, "message": {"role": "user", "content": "<task-notification>x"}},
+    {"isCompactSummary": True, "message": {"role": "user", "content": "This session is being continued"}},
+    {"origin": {"kind": "human"}, "message": {"role": "user", "content": "<bash-input>ls</bash-input>"}},
+    {"message": {"role": "user", "content": "<local-command-stdout>ok</local-command-stdout>"}},
+    {"message": {"role": "user", "content": "<system-reminder>note</system-reminder>"}},
+    {"message": {"role": "user", "content": " <task-notification>legacy</task-notification>"}},
+)
+
+
+@pytest.mark.parametrize("extra", NON_PROMPTS)
+def test_only_human_prompts_count(tmp_path: Path, extra: dict[str, Any]) -> None:
+    roots = roots_in(tmp_path)
+    human = {**prompt("10:00:01"), "origin": {"kind": "human"}}
+    write(main_file(roots), [hook("10:00:00"), human, {**prompt("10:00:02"), **extra}, prompt("10:00:03", "legacy"),
+                             call("m1", "10:00:05", 10)])
+    assert only_row(fold(roots))["prompts"] == 2
+
+
+def test_human_prompt_with_a_reminder_prefix_counts(tmp_path: Path) -> None:
+    roots = roots_in(tmp_path)
+    human = {**prompt("10:00:01", "<system-reminder>r</system-reminder>\nreal question"), "origin": {"kind": "human"}}
+    write(main_file(roots), [hook("10:00:00"), human, call("m1", "10:00:05", 10)])
+    assert only_row(fold(roots))["prompts"] == 1
+
+
 def ids(arm: str, n: int) -> list[str]:
     return [sid for sid in (f"s{i}" for i in range(10 * n + 50)) if arm_for(sid) == arm][:n]
 
@@ -204,12 +232,18 @@ def test_threshold_and_mde_values() -> None:
 
 
 def test_decide_rules() -> None:
-    assert decide(337, 400, -0.5, 0.0, 0.7) == (None, "checkpoint not reached (337/338)")
-    assert decide(338, 338, -0.15, 0.10, 0.7)[0] == "keep"
-    assert decide(338, 338, -0.50, 0.11, 0.7)[0] == "drop"
-    assert decide(338, 338, -0.10, 0.0, 0.7)[0] == "drop"  # inside T ≈ 0.106
-    assert decide(338, 338, None, 0.0, 0.7) == (None, "no baseline")
-    assert decide(338, 338, -0.5, None, 0.7) == (None, "no baseline")
+    assert decide(337, -0.5, 0.0, 0.7, 0.0) == (None, "checkpoint not reached (337/338)")
+    assert decide(338, -0.15, 0.10, 0.7, 0.0)[0] == "keep"
+    assert decide(338, -0.50, 0.11, 0.7, 0.0)[0] == "drop"
+    assert decide(338, -0.10, 0.0, 0.7, 0.0)[0] == "drop"  # inside T ≈ 0.106
+    assert decide(338, None, 0.0, 0.7, 0.0) == (None, "no baseline")
+    assert decide(338, -0.5, None, 0.7, 0.0) == (None, "no baseline")
+
+
+def test_prompts_guard_ignores_noise() -> None:
+    # prompts/session CV 1.0: noise alone exceeds +15.1% at 338 per arm, so the guard is max(10%, 15.1%)
+    assert decide(338, -0.5, 0.14, 0.7, 1.0)[0] == "keep"
+    assert decide(338, -0.5, 0.16, 0.7, 1.0) == ("drop", "prompts/session +16.0%, above the +15.1% guard")
 
 
 def test_no_injected_session_means_no_report() -> None:
@@ -263,6 +297,21 @@ def test_checkpoint_verdict_keeps_lower_output() -> None:
     s = summary(ab_state(rules + control))
     assert s["verdict"] == "keep" and abs(s["diff"]["output_per_call"] + 0.25) < 1e-9
     assert abs(s["est_cost_effect"] + 0.05) < 1e-9 and s["diff"]["prompts_per_session"] == 0.0
+
+
+def test_mde_line_agrees_with_the_verdict() -> None:
+    def state(rules_out: tuple[int, int]) -> dict[str, Any]:
+        rules = [row(sid, "10:00:00", output=rules_out[i % 2]) for i, sid in enumerate(ids("rules", 338))]
+        return ab_state(rules + [row(sid, "10:00:00", output=(2800, 400)[i % 2])
+                                 for i, sid in enumerate(ids("control", 338))])
+
+    beyond = state((2436, 348))  # output/call -13%: beyond T ≈ 11.4%, inside MDE ≈ 16.3% (CV ≈ 0.755)
+    s = summary(beyond)
+    assert s["verdict"] == "keep" and s["threshold"] < 0.13 < s["mde"]
+    assert "not yet distinguishable" not in "\n".join(render_lines(beyond))
+    inside = state((2660, 380))  # output/call -5%: inside T
+    assert summary(inside)["verdict"] == "drop"
+    assert "not yet distinguishable from noise" in "\n".join(render_lines(inside))
 
 
 def test_report_reaches_usage_sections() -> None:
