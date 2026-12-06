@@ -8,7 +8,9 @@ from typing import Any
 
 import pytest
 
-from services.cost_driver_report import advice_items, claude_project_dir, lsp_items, merge_settings, summary
+from services.cost_driver_report import (
+    advice_items, claude_project_dir, collect, lsp_items, merge_settings, render_lines, summary,
+)
 from services.token_usage import empty_usage_state
 
 TODAY = date(2026, 12, 6)
@@ -224,3 +226,32 @@ def test_lsp_csproj_glob_and_dedupe(tmp_path: Path) -> None:
 
 def test_claude_project_dir_name(tmp_path: Path) -> None:
     assert claude_project_dir(tmp_path, Path("/a/b.c/d")) == tmp_path / ".claude" / "projects" / "-a-b-c-d"
+
+
+def test_render_lines_sections() -> None:
+    rows = {"2026-12-01": {
+        "all.calls": 10, "all.cost_uusd": 1_000_000, "trig.typed.turns": 2, "trig.typed.calls": 8,
+        "trig.typed.tokens": 4_000, "trig.typed.cost_uusd": 700_000, "eff.high.calls": 8, "eff.high.output": 800,
+        "eff.high.thinking": 200, "sub.Explore|claude-opus-5-5|default.runs": 1,
+        "sub.Explore|claude-opus-5-5|default.calls": 2, "sub.Explore|claude-opus-5-5|default.cost_uusd": 300_000,
+        "recap.n": 2, "recap.tokens": 2_000, "recap.cost_uusd": 20_000,
+    }}
+    lines = render_lines(summary(state_with(rows), TODAY))
+    assert lines[0] == "" and "## Claude cost drivers (last 30 days)" in lines
+    assert "_Collecting since `2026-12-01` (6 days). Tokens and list-price estimates, not billing._" in lines
+    assert "| Driver | Events | Calls | Tokens | Cost share | Basis |" in lines
+    assert "| typed | 2 | 8 | 4,000 | 70.0% | measured |" in lines
+    assert any(line.startswith("| session recap (standalone) | 2 |") for line in lines)
+    assert any(line.startswith("| Effort |") for line in lines) and "| high | 8 | 800 | 200 | 25.0% |" in lines
+    assert any(line.startswith("| Explore | claude-opus-5-5 | default | 1 | 2 |") for line in lines)
+    assert render_lines(summary(state_with({}), TODAY)) == []
+
+
+def test_collect_reads_workspace_settings(tmp_path: Path) -> None:
+    home, ws = tmp_path / "home", tmp_path / "ws"
+    (ws / ".claude").mkdir(parents=True)
+    (ws / ".claude" / "settings.json").write_text('{"crossSessionInbound": "hold"}')
+    state = state_with({**COLLECTING, **cross_session()})
+    assert "background_cross_session_turns" in kinds(collect(state, home=home, workspace=None, today=TODAY, env={})["items"])
+    out = collect(state, home=home, workspace=ws, today=TODAY, env={})
+    assert "background_cross_session_turns" not in kinds(out["items"]) and out["figures"]["total"]["calls"] > 0

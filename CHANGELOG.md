@@ -18,6 +18,7 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and [Sem
 - The cost-driver ledger counts subagent runs per agent type, model and launch source (a `meta.json` model = explicit).
 - **`cg budget` cost drivers (`services/cost_driver_report.py`):** 30-day Claude figures; advice only above measured cost floors.
 - `cg budget` suggests an official LSP plugin when the workspace has a language marker and none is enabled.
+- `cg budget --json` adds `cost_drivers`; new items carry `cost_30d` and a null `estimated_tokens_delta`.
 
 ### Changed
 - **Docs:** module inventory moved from `README.md` to `ARCHITECTURE.md`; README is about half its former size.

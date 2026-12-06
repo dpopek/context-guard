@@ -14,7 +14,7 @@ _PACKAGE_ROOT = Path(__file__).resolve().parent.parent
 if str(_PACKAGE_ROOT) not in sys.path:
     sys.path.insert(0, str(_PACKAGE_ROOT))
 
-from services import budget_advisor, mcp_inventory  # noqa: E402
+from services import budget_advisor, cost_driver_report, mcp_inventory  # noqa: E402 -- sys.path configured above for standalone CLI execution
 
 
 def _fmt_num(value: Any, *, prefix: str = "", suffix: str = "") -> str:
@@ -157,6 +157,12 @@ def _render_mcp_section(mcp: Mapping[str, Any]) -> list[str]:
     return lines
 
 
+def _fmt_cost_30d(cost: Mapping[str, Any]) -> str:
+    share = cost.get("cost_share")
+    pct = f"{share:.1%}" if isinstance(share, (int, float)) and not isinstance(share, bool) else "unavailable"
+    return f"30d: {_fmt_num(cost.get('tokens'))} tokens, {pct} of Claude cost [{cost.get('basis') or 'unavailable'}]"
+
+
 def _render_recommendations_section(recs: Mapping[str, Any]) -> list[str]:
     lines: list[str] = [
         "",
@@ -174,10 +180,14 @@ def _render_recommendations_section(recs: Mapping[str, Any]) -> list[str]:
         for it in items:
             if not isinstance(it, Mapping):
                 continue
-            delta_str = _fmt_evidence_num(it.get("estimated_tokens_delta"), it.get("evidence"), prefix="~")
+            cost = it.get("cost_30d")
+            figure = (
+                _fmt_cost_30d(cost) if isinstance(cost, Mapping)
+                else f"delta: {_fmt_evidence_num(it.get('estimated_tokens_delta'), it.get('evidence'), prefix='~')}"
+            )
             lines.append(
                 f"- **[{str(it.get('severity', '')).upper()}]** `{it.get('kind', '')}` "
-                f"(`{it.get('harness', '')}` / `{it.get('target', '')}`, delta: {delta_str}): "
+                f"(`{it.get('harness', '')}` / `{it.get('target', '')}`, {figure}): "
                 f"{it.get('action', '')} _Cache caveat: {it.get('cache_caveat', '')}_"
             )
     else:
@@ -225,6 +235,8 @@ def render_budget_markdown(report: Mapping[str, Any]) -> str:
         lines.extend(_render_mcp_section(report["mcp"]))
     if isinstance(report.get("recommendations"), Mapping):
         lines.extend(_render_recommendations_section(report["recommendations"]))
+    if isinstance(report.get("cost_drivers"), Mapping):
+        lines.extend(cost_driver_report.render_lines(report["cost_drivers"]))
     return "\n".join(lines) + "\n"
 
 

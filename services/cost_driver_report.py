@@ -13,6 +13,7 @@ from pathlib import Path
 import re
 from typing import Any, Mapping, Sequence
 
+from core.cold_cache import read_claude_settings
 from services import cost_drivers
 
 MIN_COLLECT_DAYS = 7
@@ -312,4 +313,68 @@ def lsp_items(workspace: Path, home: Path, today: date, plugins: Mapping[str, An
          "id": f"lsp_plugin_missing:{plugin}"}
         for plugin, marker in found.items()
         if plugins.get(f"{plugin}@{LSP_MARKETPLACE}") is not True
+    ]
+
+
+def collect(
+    usage_state: Mapping[str, Any] | None, *, home: Path, workspace: Path | None, today: date, env: Mapping[str, str],
+) -> dict[str, Any]:
+    """Figures and advice items for `cg budget`; settings are read from the user and workspace layers."""
+    figures = summary(usage_state, today)
+    effective = merge_settings(read_claude_settings(home, str(workspace) if workspace else None), env)
+    items = advice_items(figures, effective)
+    if workspace is not None:
+        items += lsp_items(workspace, home, today, effective["plugins"])
+    return {"figures": figures, "items": items}
+
+
+def _pct(value: Any) -> str:
+    return f"{value:.1%}" if isinstance(value, (int, float)) and not isinstance(value, bool) else "-"
+
+
+def _table(title: str, header: Sequence[str], rows: Sequence[Sequence[Any]]) -> list[str]:
+    if not rows:
+        return []
+    cells = [[f"{v:,}" if isinstance(v, int) and not isinstance(v, bool) else str(v) for v in row] for row in rows]
+    return ["", f"### {title}", "", "| " + " | ".join(header) + " |", "|" + "---|" * len(header),
+            *("| " + " | ".join(row) + " |" for row in cells)]
+
+
+def _background_rows(figures: Mapping[str, Any]) -> list[list[Any]]:
+    recap, idle, total = figures["recap"], figures["idle_compaction"], figures["total"]["cost_usd"]
+    rows: list[list[Any]] = [
+        [r["driver"], r["events"], r["calls"], r["tokens"], _pct(r["cost_share"]), r["basis"]]
+        for r in figures["background"]
+    ]
+    return rows + [
+        ["session recap (standalone)", recap["standalone"], "-", recap["standalone_tokens"],
+         _pct(recap["standalone_share"]), "estimated"],
+        ["session recap (reused by idle compaction)", recap["reused"], "-", "-", "-", "estimated"],
+        ["idle compaction (own request)", idle["own"], "-", idle["own_tokens"],
+         _pct(idle["own_cost_usd"] / total if total > 0 else 0.0), "estimated"],
+        ["idle compaction (reused recap)", idle["reuse"], "-", "-", "-", "estimated"],
+    ]
+
+
+def render_lines(figures: Mapping[str, Any]) -> list[str]:
+    """Markdown section for `cg budget`; empty when the window holds no Claude activity."""
+    recap, idle = figures["recap"], figures["idle_compaction"]
+    tables = (figures["background"], figures["effort"], figures["subagents"])
+    if not figures["total"]["calls"] and not any(tables) and not (recap["count"] or idle["own"] or idle["reuse"]):
+        return []
+    effort = [[r["level"], r["calls"], r["output"], r["thinking"], _pct(r["thinking_share"])] for r in figures["effort"]]
+    subagents = [
+        [r["agent_type"], r["model"], r["source"], r["runs"], r["calls"], r["cache_write"], r["output"],
+         _pct(r["cost_share"])]
+        for r in figures["subagents"]
+    ]
+    return [
+        "", "## Claude cost drivers (last 30 days)", "",
+        f"_Collecting since `{figures['since']}` ({figures['collected_days']} days). Tokens and list-price estimates,"
+        " not billing._",
+        *_table("Turns and background work", ("Driver", "Events", "Calls", "Tokens", "Cost share", "Basis"),
+                _background_rows(figures)),
+        *_table("Effort", ("Effort", "Calls", "Output", "Thinking", "Thinking share"), effort),
+        *_table("Subagents", ("Agent type", "Model", "Launch", "Runs", "Calls", "Cache write", "Output", "Cost share"),
+                subagents),
     ]
