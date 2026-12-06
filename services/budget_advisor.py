@@ -4,11 +4,12 @@ from __future__ import annotations
 
 from datetime import date, timedelta
 import math
+import os
 from pathlib import Path
 from typing import Any, Mapping, Sequence
 
 from core.platform_io import read_plugin_version
-from services import mcp_inventory, preamble_attribution, token_usage, usage_report
+from services import cost_driver_report, mcp_inventory, preamble_attribution, token_usage, usage_report
 from services.transcript_parsers import nonneg_int
 
 LARGE_INSTRUCTION_FILE_BYTES = 16_384
@@ -510,6 +511,7 @@ def _build_session_profiles(mcp: Mapping[str, Any], unused_pairs: set[tuple[str,
 
 def build_budget_recommendations(
     preamble: Mapping[str, Any], mcp: Mapping[str, Any], usage_state: Mapping[str, Any] | None = None, *, today: date | None = None,
+    extra_items: Sequence[Mapping[str, Any]] = (),
 ) -> dict[str, Any]:
     """Generate conservative, non-mutating recommendations and cautious session profiles."""
     eff_today = today if today is not None else (_parse_iso_day((usage_state or {}).get("updated_at")) or date.today())
@@ -518,6 +520,7 @@ def build_budget_recommendations(
     _collect_overlap_recommendations(mcp, items)
     _collect_preamble_recommendations(preamble, items)
     _collect_unobserved_mcp_recommendations(mcp, items)
+    items.extend(dict(it) for it in extra_items)
 
     items.sort(key=lambda it: (
         _SEVERITY_ORDER.get(str(it["severity"]), 9),
@@ -566,5 +569,14 @@ def run_budget_audit(
     if include_mcp and mcp_data is not None:
         report["mcp"] = mcp_data
     if include_recommendations and preamble_data is not None and mcp_data is not None:
-        report["recommendations"] = build_budget_recommendations(preamble_data, mcp_data, u_state)
+        eff_today = _parse_iso_day(u_state.get("updated_at")) or date.today()
+        drivers = (
+            cost_driver_report.collect(u_state, home=eff_home, workspace=eff_ws, today=eff_today, env=os.environ)
+            if "claude" in eff_harnesses else None
+        )
+        if drivers is not None:
+            report["cost_drivers"] = drivers["figures"]
+        report["recommendations"] = build_budget_recommendations(
+            preamble_data, mcp_data, u_state, today=eff_today, extra_items=drivers["items"] if drivers else (),
+        )
     return report

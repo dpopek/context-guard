@@ -14,6 +14,7 @@ from typing import Any
 
 from services.transcript_parsers import UsageEvent, nonneg_int
 
+SECTION = "antigravity_cache"
 LOSS_MIN_PREV_CTX = 30_000
 LOSS_RATIO = 0.5
 GAP_SECONDS = 300

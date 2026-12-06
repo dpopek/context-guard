@@ -7,14 +7,14 @@ import json
 import socket
 import subprocess
 import sys
-from datetime import date
+from datetime import date, datetime, timezone
 from pathlib import Path
 from typing import Any
 
 import pytest
 
 from bin import cg_budget
-from services import budget_advisor, mcp_inventory, token_usage, usage_report
+from services import budget_advisor, cost_driver_report, mcp_inventory, token_usage, usage_report
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 
@@ -382,3 +382,56 @@ def test_cli_passive_default_audit_touches_zero_files_and_spawns_zero_processes(
         if isinstance(n, ast.Attribute) and n.attr == "getcwd" and isinstance(n.value, ast.Name) and n.value.id == "os"
     ]
     assert cwd_calls == []
+
+
+def _claude_transcript_today(home: Path) -> None:
+    day = datetime.now(timezone.utc).date().isoformat()
+    log = home / ".claude" / "projects" / "p" / "s.jsonl"
+    log.parent.mkdir(parents=True)
+    records = [
+        {"type": "user", "sessionId": "s1", "timestamp": f"{day}T10:00:00.000Z", "isMeta": False,
+         "message": {"role": "user", "content": "q"}},
+        {"type": "assistant", "sessionId": "s1", "timestamp": f"{day}T10:00:05.000Z", "isSidechain": False,
+         "message": {"id": "m1", "model": "claude-opus-5-5", "usage": {
+             "input_tokens": 10, "output_tokens": 100, "cache_read_input_tokens": 1_000,
+             "cache_creation_input_tokens": 500}}},
+    ]
+    log.write_text("".join(json.dumps(r) + "\n" for r in records), encoding="utf-8")
+
+
+def test_run_budget_audit_reports_cost_drivers(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.delenv("CLAUDE_CODE_GOAL_CHECKIN_MINUTES", raising=False)
+    _claude_transcript_today(tmp_path)
+    report = budget_advisor.run_budget_audit(home=tmp_path, harnesses=["claude"])
+    assert report["cost_drivers"]["total"]["calls"] == 1
+    assert "background_unmeasured" in {it["kind"] for it in report["recommendations"]["items"]}
+    json.dumps(report)
+
+
+def test_no_cost_drivers_without_claude_or_recommendations(tmp_path: Path) -> None:
+    _claude_transcript_today(tmp_path)
+    assert "cost_drivers" not in budget_advisor.run_budget_audit(home=tmp_path, harnesses=["codex"])
+    assert "cost_drivers" not in budget_advisor.run_budget_audit(
+        home=tmp_path, harnesses=["claude"], include_recommendations=False)
+
+
+def test_extra_items_join_recommendations() -> None:
+    extra = {"id": "x:claude", "kind": "x", "severity": "low", "harness": "claude", "target": "t", "action": "a",
+             "estimated_tokens_delta": None, "evidence": "unavailable", "auto_applied": False,
+             "guaranteed_savings": False, "cache_caveat": "c", "cost_30d": None}
+    recs = budget_advisor.build_budget_recommendations({}, {}, None, today=date(2026, 12, 6), extra_items=[extra])
+    assert "x:claude" in [it["id"] for it in recs["items"]]
+
+
+def test_markdown_shows_cost_30d_and_cost_driver_section() -> None:
+    item = {"id": "k:claude", "kind": "background_cross_session_turns", "severity": "high", "harness": "claude",
+            "target": "crossSessionInbound", "action": "Hold.", "estimated_tokens_delta": None,
+            "evidence": "measured", "auto_applied": False, "guaranteed_savings": False, "cache_caveat": "c",
+            "cost_30d": {"tokens": 6_000, "cost_share": 0.06, "basis": "measured"}}
+    state = token_usage.empty_usage_state()
+    state["cost_drivers"] = {"2026-12-01": {"all.calls": 1, "all.cost_uusd": 1_000}}
+    report = {"recommendations": {"auto_applied": False, "guaranteed_savings": False, "items": [item]},
+              "cost_drivers": cost_driver_report.summary(state, date(2026, 12, 6))}
+    md = cg_budget.render_budget_markdown(report)
+    assert "30d: 6,000 tokens, 6.0% of Claude cost [measured]" in md and "delta:" not in md.split("Hold.")[0][-200:]
+    assert "## Claude cost drivers (last 30 days)" in md

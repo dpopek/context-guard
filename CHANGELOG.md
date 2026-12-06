@@ -13,9 +13,17 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and [Sem
 - The usage ledger folds one concise-rules A/B row per Claude session: main calls, typed prompts, output tokens and list-price cost.
 - The concise-rules control arm gets a one-line marker: Claude records a `SessionStart` hook only when it returns context.
 - `cg status --usage` compares the concise-rules A/B arms; verdict only at 338 sessions per arm, prompts guard above its noise.
+- **Cost drivers (`services/cost_drivers.py`):** the usage ledger folds Claude calls per day by turn trigger, for `cg budget`.
+- The cost-driver ledger also counts effort levels, thinking tokens, session recaps and idle compactions (estimated).
+- The cost-driver ledger counts subagent runs per agent type, model and launch source (a `meta.json` model = explicit).
+- Sealed cursors keep the cost-driver flags a resumed file needs; a future-dated record cannot blind the 30-day window.
+- **`cg budget` cost drivers (`services/cost_driver_report.py`):** 30-day Claude figures; advice only above measured cost floors.
+- `cg budget` suggests an official LSP plugin when the workspace has a language marker and none is enabled.
+- `cg budget --json` adds `cost_drivers`; new items carry `cost_30d` and a null `estimated_tokens_delta`.
 
 ### Changed
 - **Docs:** module inventory moved from `README.md` to `ARCHITECTURE.md`; README is about half its former size.
+- Usage-ledger sections are registered once in `services/token_usage.py`; no behaviour change.
 
 ### Fixed
 - **`shell_edit_guard` (`policies/repeat_deny.py`):** Skip `.gitignore`, `.superpowers`, and scratch targets unless `Edit` failed.

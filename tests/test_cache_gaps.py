@@ -209,3 +209,13 @@ def test_report_is_empty_without_transitions() -> None:
     assert cache_gaps.render_lines(state) == []
     assert cache_gaps.summary(state) == {"since": None, "rows": [], "ttl": {"main": {"5m": 0, "1h": 0},
                                                                             "sub": {"5m": 0, "1h": 0}}}
+
+
+def test_registered_sections_start_empty_and_survive_restore(tmp_path: Path) -> None:
+    from services import antigravity_cache, concise_ab
+    names = [mod.SECTION for mod in (antigravity_cache, cache_gaps, concise_ab)]
+    assert names == ["antigravity_cache", "cache_gaps", "concise_ab"]
+    assert all(token_usage.empty_usage_state()[name] == {} for name in names)
+    ledger = tmp_path / "usage.json"
+    ledger.write_text(json.dumps({name: "junk" for name in names}), encoding="utf-8")
+    assert all(restore_usage_state(ledger)[name] == {} for name in names)

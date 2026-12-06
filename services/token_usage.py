@@ -14,7 +14,7 @@ from core.platform_io import (
 )
 from hooks.json_outliners import ANTIGRAVITY_FULL_TRANSCRIPT_GLOB
 from hooks.model_identity import UNKNOWN_MODEL, detect_codex_model, normalize_model_label, pinned_model
-from services import antigravity_cache, cache_gaps, concise_ab
+from services import antigravity_cache, cache_gaps, concise_ab, cost_drivers
 from services.call_correlation import TurnCostAccumulator, extract_codex_pending_call_id, normalise_recent_turn_costs
 from services.preamble_attribution import (
     CODEX_CLI_HARNESS, MalformedAttachment, accumulate_codex_preamble, attribute_record, cap_parts_to_measured,
@@ -54,6 +54,7 @@ USAGE_SCHEMA_VERSION = 3
 PREAMBLE_HISTORY = 200
 COMPONENT_USE_DAYS = 90
 _ROW_COUNTS = ("input", "output", "cache_read", "cache_write")
+_SECTIONS = (antigravity_cache, cache_gaps, concise_ab, cost_drivers)
 
 
 def empty_usage_state() -> dict[str, Any]:
@@ -73,9 +74,7 @@ def empty_usage_state() -> dict[str, Any]:
         "backlog": {},
         "antigravity_coverage": {"planner": 0, "with_usage": 0},
         "antigravity_last_model": UNKNOWN_MODEL,
-        "antigravity_cache": {},
-        "cache_gaps": {},
-        "concise_ab": {},
+        **{mod.SECTION: {} for mod in _SECTIONS},
         "recent_turn_costs": {},
         "last_compaction": None,
         "skipped_lines": 0,
@@ -135,9 +134,8 @@ def _normalise_usage_raw(raw: dict[str, Any]) -> dict[str, Any]:
         for harness, vals in state["preamble"].items()
         if isinstance(vals, list)
     }
-    state["antigravity_cache"] = antigravity_cache.normalise(state["antigravity_cache"])
-    state["cache_gaps"] = cache_gaps.normalise(state["cache_gaps"])
-    state["concise_ab"] = concise_ab.normalise(state["concise_ab"])
+    for mod in _SECTIONS:
+        state[mod.SECTION] = mod.normalise(state[mod.SECTION])
     state["preamble_parts"] = [row for row in state["preamble_parts"] if isinstance(row, dict)]
     state["codex_preamble_parts"] = [row for row in state["codex_preamble_parts"] if isinstance(row, dict)]
     state["recent_turn_costs"] = normalise_recent_turn_costs(raw.get("recent_turn_costs"))
@@ -429,7 +427,7 @@ def _reconcile_rewind(state: dict[str, Any], key: str, cursor: dict[str, Any], k
     folded_ag = cursor.get("folded_ag_coverage")
     if isinstance(folded_ag, dict) and isinstance(state.get("antigravity_coverage"), dict):
         _subtract_counts(state["antigravity_coverage"], folded_ag)
-    for rollback in (antigravity_cache.rollback, cache_gaps.rollback): rollback(state, cursor)
+    for mod in (antigravity_cache, cache_gaps, cost_drivers): mod.rollback(state, cursor)
     concise_ab.rollback(state, key)
     old_ids = _id_list(state["seen_ids"].pop(key, None))
     known.subtract(old_ids)
@@ -505,6 +503,7 @@ def fold_jsonl_file(
         if harness == "claude":
             _note_claude_record(state, cursor, record, main_thread, seen, known, fallback_day)
             concise_ab.note_record(state, key, record, main_thread)
+            cost_drivers.note_record(state, cursor, record, path)
         elif harness == "antigravity":
             antigravity_cache.note_record(cursor, record)
         event = _event_from(state, harness, record, cursor, default_model)
@@ -513,7 +512,7 @@ def fold_jsonl_file(
         first_main = main_thread and not event.is_sidechain and not cursor.get("preamble_done")
         copy = bool(event.message_id) and known[event.message_id] > 0
         call = cache_gaps.Call(harness, event, record, main_thread, counted=not copy)
-        cache_gaps.fold_call(state, cursor, call)
+        for section in (cache_gaps, cost_drivers): section.fold_call(state, cursor, call)
         concise_ab.fold_call(state, key, call)
         if event.message_id:
             if known[event.message_id] > 0:
