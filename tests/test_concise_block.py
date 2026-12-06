@@ -1,8 +1,13 @@
 from __future__ import annotations
 
+import json
 from pathlib import Path
 
+import pytest
+
 from core.concise_rules import RULES_TEXT
+from services import status_service
+from services.installer_service import install_all, uninstall_all
 from services.instruction_block import (
     BLOCK_BODY,
     BLOCK_END,
@@ -18,6 +23,8 @@ from services.instruction_block import (
 )
 
 USER_TEXT = "# My rules\n\nAlways answer in Polish.\n"
+PLUGIN_ROOT = Path(__file__).resolve().parent.parent
+HOOK_TAIL = "pre_invocation.py --harness claude --event SessionStart"
 
 
 def _baks(root: Path) -> list[Path]:
@@ -92,3 +99,91 @@ def test_install_concise_rules_modes(tmp_path: Path) -> None:
     install_concise_rules("file", False, files, False)
     assert uninstall_concise_rules(False, files, False) == {"concise_rules_block": "removed, removed, absent"}
     assert with_text.read_text(encoding="utf-8") == USER_TEXT
+
+
+def _configs(tmp_path: Path) -> tuple[Path, Path, Path, Path]:
+    settings, cursor, codex, toml = (tmp_path / n for n in ("settings.json", "cursor.json", "codex.json", "config.toml"))
+    for path in (settings, cursor, codex):
+        path.write_text("{}", encoding="utf-8")
+    toml.write_text('model = "x"\n', encoding="utf-8")
+    return settings, cursor, codex, toml
+
+
+def _use_config(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, name: str, raw: dict[str, object] | None) -> None:
+    path = tmp_path / "cfg" / f"{name}.json"
+    if raw is not None:
+        path.parent.mkdir(exist_ok=True)
+        path.write_text(json.dumps(raw), encoding="utf-8")
+    monkeypatch.setenv("CONTEXT_GUARD_CONFIG_PATH", str(path))
+
+
+def _session_start(settings: Path) -> list[dict[str, object]]:
+    groups = json.loads(settings.read_text(encoding="utf-8")).get("hooks", {}).get("SessionStart", [])
+    return [handler for group in groups for handler in group.get("hooks", [])]
+
+
+def _ours(settings: Path) -> list[dict[str, object]]:
+    return [h for h in _session_start(settings) if str(h.get("command", "")).endswith(HOOK_TAIL)]
+
+
+def _claude_dir_file(tmp_path: Path) -> Path:
+    path = tmp_path / "claude" / "CLAUDE.md"
+    path.parent.mkdir(exist_ok=True)
+    if not path.exists():
+        path.write_text(USER_TEXT, encoding="utf-8")
+    return path
+
+
+def test_ab_mode_registers_session_start_and_removes_the_block(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    configs, inst = _configs(tmp_path), _claude_dir_file(tmp_path)
+    _use_config(tmp_path, monkeypatch, "file", {"concise_rules": "file"})
+    assert install_all(PLUGIN_ROOT, *configs, instruction_files=(inst,))["concise_rules_block"] == "updated"
+    assert RULES_TEXT in inst.read_text(encoding="utf-8") and _ours(configs[0]) == []
+    _use_config(tmp_path, monkeypatch, "ab", {"concise_rules": "ab"})
+    assert install_all(PLUGIN_ROOT, *configs, instruction_files=(inst,))["concise_rules_block"].startswith("removed")
+    ours = _ours(configs[0])
+    assert len(ours) == 1 and ours[0]["timeout"] == 5
+    settings_bytes = configs[0].read_bytes()
+    install_all(PLUGIN_ROOT, *configs, instruction_files=(inst,))
+    assert configs[0].read_bytes() == settings_bytes
+
+
+def test_off_removes_our_handler_and_keeps_user_session_start_hooks(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    configs, inst = _configs(tmp_path), _claude_dir_file(tmp_path)
+    user_hook = {"type": "command", "command": "echo hi"}
+    configs[0].write_text(json.dumps({"hooks": {"SessionStart": [{"hooks": [user_hook]}]}}), encoding="utf-8")
+    _use_config(tmp_path, monkeypatch, "ab", {"concise_rules": "ab"})
+    install_all(PLUGIN_ROOT, *configs, instruction_files=(inst,))
+    assert len(_ours(configs[0])) == 1
+    _use_config(tmp_path, monkeypatch, "off", {"concise_rules": "off"})
+    res = install_all(PLUGIN_ROOT, *configs, instruction_files=(inst,))
+    assert _ours(configs[0]) == [] and user_hook in _session_start(configs[0])
+    assert res["concise_rules_block"] == "absent" and inst.read_text(encoding="utf-8") == USER_TEXT
+
+
+def test_default_install_adds_no_session_start_and_no_block(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    configs = _configs(tmp_path)
+    _use_config(tmp_path, monkeypatch, "missing", None)
+    res = install_all(PLUGIN_ROOT, *configs)
+    assert _ours(configs[0]) == [] and res["concise_rules_block"] == "skipped (not requested)"
+
+
+def test_uninstall_removes_the_block(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    configs, inst = _configs(tmp_path), _claude_dir_file(tmp_path)
+    _use_config(tmp_path, monkeypatch, "file", {"concise_rules": "file"})
+    install_all(PLUGIN_ROOT, *configs, instruction_files=(inst,))
+    assert uninstall_all(*configs, instruction_files=(inst,))["concise_rules_block"].startswith("removed")
+    assert inst.read_text(encoding="utf-8") == USER_TEXT
+
+
+def test_doctor_reports_invalid_mode(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    configs = _configs(tmp_path)
+    kwargs = {"claude_settings_path": configs[0], "cursor_hooks_path": configs[1], "codex_hooks_path": configs[2]}
+    _use_config(tmp_path, monkeypatch, "bogus", {"concise_rules": "bogus"})
+    report = status_service.run_doctor(**kwargs)
+    assert report["concise_rules"] == {"mode": "off", "value": "bogus", "ok": False}
+    assert "| Concise rules | `WARN` |" in status_service.render_doctor_report(report)
+    _use_config(tmp_path, monkeypatch, "ab", {"concise_rules": "ab"})
+    report = status_service.run_doctor(**kwargs)
+    assert report["concise_rules"]["ok"] is True
+    assert "| Concise rules | `OK` | mode `ab` |" in status_service.render_doctor_report(report)

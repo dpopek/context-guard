@@ -14,6 +14,7 @@ import sys
 import threading
 from typing import Any
 
+from core.concise_rules import concise_mode
 from core.platform_io import LOCK_EX, LOCK_NB, LOCK_UN, flock, read_plugin_version, resolve_plugin_root, warn
 from hooks import config, drift_probe
 from hooks.outcomes import load_outcomes
@@ -541,7 +542,10 @@ def run_doctor(
         ((root / "hooks.json").is_file() or (root / "hooks" / "hooks.json").is_file())
         and (root / "plugin.json").is_file()
     )
-    out_spool_mode = str(config.load_runtime_config().get("optimizers", {}).get("output_spool", "off"))
+    runtime_cfg = config.load_runtime_config()
+    out_spool_mode = str(runtime_cfg.get("optimizers", {}).get("output_spool", "off"))
+    concise_value = runtime_cfg.get("concise_rules")
+    concise = {"mode": concise_mode(concise_value), "value": concise_value}
     ext_harnesses = harness_status.check_status(
         claude_settings_path=claude_settings_path, cursor_hooks_path=cursor_hooks_path, codex_hooks_path=codex_hooks_path
     )
@@ -626,6 +630,7 @@ def run_doctor(
         "security_drift": security_drift,
         "output_spool_mode": out_spool_mode,
         "spool_health": spool_health,
+        "concise_rules": {**concise, "ok": concise_value is None or concise["mode"] == concise_value},
     }
 
 
@@ -697,6 +702,11 @@ def render_doctor_report(report: dict[str, Any]) -> str:
     lines.append(
         f"| Output spool | `{'WARN' if sp_warn else 'OK'}` | `{sp_h.get('summary_line') or 'empty (0 entries, 0 B)'}` |"
     )
+    raw_cr = report.get("concise_rules")
+    cr: dict[str, Any] = raw_cr if isinstance(raw_cr, dict) else {}
+    cr_ok = bool(cr.get("ok", True))
+    cr_detail = f"mode `{cr.get('mode', 'off')}`" if cr_ok else "invalid value treated as `off`"
+    lines.append(f"| Concise rules | `{'OK' if cr_ok else 'WARN'}` | {cr_detail} |")
     git_detail = f"is_repo={gt.get('is_repo')}, clean={gt.get('clean')}"
     lines.append(f"| Git workspace | `OK` | `{git_detail}` |")
     dup_count = int(sh.get("duplicate_count", 0) or 0) if isinstance(sh, dict) else 0

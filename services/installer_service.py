@@ -12,6 +12,7 @@ import time
 from typing import Any, Callable, Mapping, Sequence
 from urllib.parse import quote
 
+from core.concise_rules import concise_mode
 from core.platform_io import atomic_write_bytes, resolve_plugin_root, warn
 from hooks.config import clear_config_cache, load_runtime_config
 from hooks.drift_probe import probe_claude_cli_version
@@ -28,7 +29,8 @@ from services.harness_status import (
 from services.instruction_block import (
     BUDGET_SHIM_MARKER, BUDGET_SHIM_NAME, CG_SHIM_MARKER, CG_SHIM_NAME,
     DEFAULT_INSTRUCTION_FILES, DEFAULT_SHIM_BIN_DIR, EVAL_SHIM_MARKER, EVAL_SHIM_NAME,
-    SPOOL_SHIM_MARKER, SPOOL_SHIM_NAME, install_outline_pull, shim_installed, uninstall_outline_pull,
+    SPOOL_SHIM_MARKER, SPOOL_SHIM_NAME, install_concise_rules, install_outline_pull, shim_installed,
+    uninstall_concise_rules, uninstall_outline_pull,
 )
 from services.migration_guard import RollbackJournal, StagedPackTransaction, resolve_effective_config_path
 from spool.mcp_server import is_cursor_spool_mcp_configured, sync_cursor_spool_mcp
@@ -485,6 +487,7 @@ def install_all(
         runtime_cfg = load_runtime_config()
         opt_mode = str(runtime_cfg.get("optimizers", {}).get("output_spool", "off"))
         mcp_mode = str(runtime_cfg.get("integrations", {}).get("cursor_spool_mcp", "off"))
+        concise = concise_mode(runtime_cfg.get("concise_rules"))
         claude_matcher = merge_harness_matcher(CLAUDE_MATCHER, pack_matchers.get("claude", ()))
         cursor_matcher = merge_harness_matcher(cursor_pre_matcher(opt_mode), pack_matchers.get("cursor", ()))
         codex_matcher = merge_harness_matcher(CODEX_MATCHER, pack_matchers.get("codex", ()), regex_anchored=True)
@@ -503,7 +506,9 @@ def install_all(
             unmatchered_events=(("PostToolBatch", f"{claude_post_cmd} --event PostToolBatch"), ("SessionEnd", f"{py_cmd} {session_end_script} --harness claude")),
             extra_hooks=(*pack_hooks.get("claude", ()), InstallerHookSpec(
                 harness="claude", event_name="UserPromptSubmit", command=f"{py_cmd} {pre_invocation_script} --harness claude", timeout=5,
-            )),
+            ), *((InstallerHookSpec(
+                harness="claude", event_name="SessionStart", command=f"{py_cmd} {pre_invocation_script} --harness claude --event SessionStart", timeout=5,
+            ),) if concise == "ab" else ())),
             managed_cmds=managed_cmds, managed_frags=managed_frags,
             managed_events=managed_events, pre_handler_extra=claude_pre_extra, journal=j_arg,
         )
@@ -565,6 +570,7 @@ def install_all(
             "cursor_extension": cursor_ext_status, "antigravity_extension": agy_ext_status,
             "antigravity_ide_extension": agy_ide_ext_status, "cursor_spool_mcp": cursor_mcp_status,
             **install_outline_pull(plugin_root, use_defaults, shim_bin_dir, instruction_files, dry_run),
+            **install_concise_rules(concise, use_defaults, instruction_files, dry_run),
         }
     except Exception:
         if not dry_run:
@@ -626,6 +632,7 @@ def uninstall_all(
         "cursor_extension": cursor_ext_status, "antigravity_extension": agy_ext_status,
         "antigravity_ide_extension": agy_ide_ext_status, "cursor_spool_mcp": cursor_mcp_status,
         **uninstall_outline_pull(claude_settings_path == DEFAULT_CLAUDE_SETTINGS, shim_bin_dir, instruction_files, dry_run),
+        **uninstall_concise_rules(claude_settings_path == DEFAULT_CLAUDE_SETTINGS, instruction_files, dry_run),
     }
 
 

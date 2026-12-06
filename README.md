@@ -112,6 +112,7 @@ Optional (`CONTEXT_GUARD_CONFIG_PATH`). Absent = universal optimizers only; malf
 | `"model_labels"` | `{}` | Harness model overrides (`antigravity`, `claude`, `cursor`, `codex`). |
 | `"workspace_root"` | `null` | Workspace root for packs/`InstallerHookSpec`. |
 | `"repo_map_path"` | `null` | Repo map path for verified packs. |
+| `"concise_rules"` | `"off"` | `"file"`: response-discipline block in instruction files; `"ab"`: Claude `SessionStart` A/B, report in `--usage`. |
 
 ## Running Tests
 
