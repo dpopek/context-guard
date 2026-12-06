@@ -11,15 +11,23 @@ from __future__ import annotations
 
 from datetime import date
 import math
-from typing import Any
+import statistics
+from typing import Any, Iterable
 
-from core.concise_rules import RULES_SENTINEL
+from core.concise_rules import INTERACTIVE_ENTRYPOINTS, RULES_SENTINEL, arm_for
 from hooks.model_identity import UNKNOWN_MODEL
 from services.cache_gaps import Call
 from services.tariffs import compute_turn_tariff_cost_usd
 from services.transcript_parsers import nonneg_int, parse_utc_day
 
 RETENTION_DAYS = 90
+CHECKPOINT_SESSIONS = 338
+MIN_MODEL_SESSIONS = 10
+MIN_MAIN_CALLS = 3
+PROMPT_GUARD = 0.10
+ARMS = ("rules", "control")
+METRICS = ("output_per_call", "output_per_prompt", "cost_per_prompt", "prompts_per_session")
+EXCLUSIONS = ("entrypoint", "file_block", "few_calls", "outside_window")
 TEXT_FIELDS = ("session", "start", "day", "entrypoint")
 FLAG_FIELDS = ("injected", "file_block")
 COUNT_FIELDS = ("main_calls", "prompts", "pending", "output")
@@ -144,3 +152,175 @@ def rollback(state: dict[str, Any], key: str) -> None:
     rows = state.get("concise_ab")
     if isinstance(rows, dict):
         rows.pop(key, None)
+
+
+def noise_threshold(cv: float, n: int) -> float:
+    """Relative median difference that noise alone exceeds 5% of the time (two-sided) at n sessions per arm."""
+    return math.sqrt(7.7 * cv**2 / n)
+
+
+def min_detectable_effect(cv: float, n: int) -> float:
+    """Relative median difference detected with 80% power at n sessions per arm."""
+    return math.sqrt(15.7 * cv**2 / n)
+
+
+def decide(
+    n_rules: int, n_control: int, output_diff: float | None, prompts_diff: float | None, cv: float
+) -> tuple[str | None, str]:
+    """`keep`, `drop` or no verdict before the checkpoint; output per main call decides, prompts guard."""
+    n_min = min(n_rules, n_control)
+    if n_min < CHECKPOINT_SESSIONS:
+        return None, f"checkpoint not reached ({n_min}/{CHECKPOINT_SESSIONS})"
+    if output_diff is None or prompts_diff is None:
+        return None, "no baseline"
+    if prompts_diff > PROMPT_GUARD:
+        return "drop", f"prompts/session {prompts_diff:+.1%}, above the {PROMPT_GUARD:.0%} guard"
+    threshold = noise_threshold(cv, n_min)
+    if output_diff < -threshold:
+        return "keep", f"output/call {output_diff:+.1%}, beyond the noise threshold -{threshold:.1%}"
+    return "drop", f"output/call {output_diff:+.1%}, not beyond the noise threshold -{threshold:.1%}"
+
+
+def _merged(rows: dict[str, dict[str, Any]]) -> list[dict[str, Any]]:
+    sessions: dict[str, dict[str, Any]] = {}
+    for row in sorted(rows.values(), key=lambda r: r["start"]):
+        acc = sessions.setdefault(row["session"], {**row, "models": {}, **dict.fromkeys(COUNT_FIELDS, 0),
+                                                   **dict.fromkeys(COST_FIELDS, 0.0)})
+        for name in (*COUNT_FIELDS, *COST_FIELDS):
+            acc[name] += row[name]
+        for name in FLAG_FIELDS:
+            acc[name] = acc[name] or row[name]
+        for model, calls in row["models"].items():
+            acc["models"][model] = acc["models"].get(model, 0) + calls
+    return list(sessions.values())
+
+
+def _exclusion(session: dict[str, Any], window: list[str]) -> str | None:
+    checks = (
+        session["entrypoint"] not in INTERACTIVE_ENTRYPOINTS,
+        session["file_block"],
+        session["main_calls"] < MIN_MAIN_CALLS,
+        not window[0] <= session["start"] <= window[1],
+    )
+    return next((reason for reason, failed in zip(EXCLUSIONS, checks) if failed), None)
+
+
+def _metrics(session: dict[str, Any]) -> dict[str, Any]:
+    prompts, models = session["prompts"], session["models"]
+    return {
+        "model": min(models.items(), key=lambda kv: (-kv[1], kv[0]))[0] if models else UNKNOWN_MODEL,
+        "output_per_call": session["output"] / session["main_calls"],
+        "output_per_prompt": session["output"] / prompts if prompts else None,
+        "cost_per_prompt": session["cost"] / prompts if prompts else None,
+        "prompts": prompts,
+        "out_share": session["out_cost"] / session["cost"] if session["cost"] > 0 else None,
+    }
+
+
+def _median(values: Iterable[float | None]) -> float | None:
+    present = [v for v in values if v is not None]
+    return float(statistics.median(present)) if present else None
+
+
+def _arm(metrics: list[dict[str, Any]]) -> dict[str, Any]:
+    return {
+        "sessions": len(metrics),
+        **{name: _median(m[name] for m in metrics) for name in METRICS[:3]},
+        "prompts_per_session": statistics.fmean(m["prompts"] for m in metrics) if metrics else None,
+    }
+
+
+def _rel(rules: float | None, control: float | None) -> float | None:
+    return None if rules is None or not control else rules / control - 1
+
+
+def _cv(values: list[float]) -> float:
+    mean = statistics.fmean(values) if len(values) >= 2 else 0.0
+    return statistics.pstdev(values) / mean if mean else 0.0
+
+
+def _model_rows(metrics: dict[str, list[dict[str, Any]]]) -> list[dict[str, Any]]:
+    out = []
+    for model in sorted({m["model"] for arm in ARMS for m in metrics[arm]}):
+        per_arm = {arm: [m for m in metrics[arm] if m["model"] == model] for arm in ARMS}
+        if all(len(per_arm[arm]) >= MIN_MODEL_SESSIONS for arm in ARMS):
+            out.append({"model": model, **{arm: _arm(per_arm[arm]) for arm in ARMS}})
+    return out
+
+
+def summary(state: dict[str, Any]) -> dict[str, Any]:
+    """Arms, exclusions, medians, MDE and verdict; `{}` until a session got the injected rules."""
+    sessions = _merged(normalise(state.get("concise_ab")))
+    starts = [s["start"] for s in sessions if s["injected"]]
+    if not starts:
+        return {}
+    window = [min(starts), max(starts)]
+    buckets: dict[str, list[dict[str, Any]]] = {"rules": [], "control": [], "missed": []}
+    excluded = dict.fromkeys(EXCLUSIONS, 0)
+    for s in sessions:
+        reason = _exclusion(s, window)
+        if reason is not None:
+            excluded[reason] += 1
+            continue
+        arm = "rules" if s["injected"] else "control" if arm_for(s["session"]) == "control" else "missed"
+        buckets[arm].append(s)
+    metrics = {arm: [_metrics(s) for s in buckets[arm]] for arm in ARMS}
+    pooled = {arm: _arm(metrics[arm]) for arm in ARMS}
+    diff = {name: _rel(pooled["rules"][name], pooled["control"][name]) for name in METRICS}
+    cv = _cv([m["output_per_call"] for arm in ARMS for m in metrics[arm]])
+    n_rules, n_control = len(metrics["rules"]), len(metrics["control"])
+    n_min = min(n_rules, n_control)
+    share = _median(m["out_share"] for arm in ARMS for m in metrics[arm])
+    out_diff = diff["output_per_call"]
+    verdict, reason = decide(n_rules, n_control, out_diff, diff["prompts_per_session"], cv)
+    return {
+        "checkpoint": CHECKPOINT_SESSIONS, "window": window,
+        "sessions": {arm: len(rows) for arm, rows in buckets.items()}, "excluded": excluded,
+        "pooled": pooled, "models": _model_rows(metrics), "diff": diff, "cv": cv,
+        "mde": min_detectable_effect(cv, n_min) if n_min else None,
+        "threshold": noise_threshold(cv, n_min) if n_min else None,
+        "est_cost_effect": out_diff * share if out_diff is not None and share is not None else None,
+        "verdict": verdict, "reason": reason,
+    }
+
+
+def _fmt(value: float | None, spec: str, prefix: str = "") -> str:
+    return "n/a" if value is None else f"{prefix}{value:{spec}}"
+
+
+def _arm_line(label: str, arm: str, figures: dict[str, Any]) -> str:
+    return (
+        f"| {label} | {arm} | {figures['sessions']:,} | {_fmt(figures['output_per_call'], ',.0f')} | "
+        f"{_fmt(figures['output_per_prompt'], ',.0f')} | {_fmt(figures['cost_per_prompt'], '.4f', '$')} | "
+        f"{_fmt(figures['prompts_per_session'], '.1f')} |"
+    )
+
+
+def render_lines(state: dict[str, Any]) -> list[str]:
+    """Markdown lines for `--usage`; empty until a session got the injected rules. The first line is blank."""
+    s = summary(state)
+    if not s:
+        return []
+    d, n, ex, mde = s["diff"], s["sessions"], s["excluded"], s["mde"]
+    noise = d["output_per_call"] is not None and mde is not None and abs(d["output_per_call"]) < mde
+    verdict = f"**{s['verdict']}** ({s['reason']})" if s["verdict"] else f"none yet, {s['reason']}"
+    return [
+        "",
+        f"### Concise rules A/B (since `{parse_utc_day(s['window'][0])}`)",
+        "",
+        "| Model | Arm | Sessions | Median output/call | Median output/prompt | Median cost/prompt | Prompts/session |",
+        "|---|---|---:|---:|---:|---:|---:|",
+        *[_arm_line("all", arm, s["pooled"][arm]) for arm in ARMS],
+        *[_arm_line(f"`{m['model']}`", arm, m[arm]) for m in s["models"] for arm in ARMS],
+        "",
+        f"Sessions: rules {n['rules']:,}, control {n['control']:,}, missed {n['missed']:,}; excluded: "
+        f"entrypoint {ex['entrypoint']:,}, file block {ex['file_block']:,}, under {MIN_MAIN_CALLS} calls "
+        f"{ex['few_calls']:,}, outside window {ex['outside_window']:,}.",
+        f"Rules vs control: output/call {_fmt(d['output_per_call'], '+.1%')}, output/prompt "
+        f"{_fmt(d['output_per_prompt'], '+.1%')}, prompts/session {_fmt(d['prompts_per_session'], '+.1%')}.",
+        f"MDE at {min(n['rules'], n['control']):,} sessions per arm: {_fmt(mde, '.1%')}"
+        + ("; the difference is not yet distinguishable from noise." if noise else "."),
+        f"Estimated cost effect: {_fmt(s['est_cost_effect'], '+.1%')} (output/call change × output share of cost); "
+        f"measured cost/prompt {_fmt(d['cost_per_prompt'], '+.1%')} is descriptive, not decisive.",
+        f"Verdict: {verdict}.",
+    ]

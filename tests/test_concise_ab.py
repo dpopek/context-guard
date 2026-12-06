@@ -5,9 +5,11 @@ import json
 from pathlib import Path
 from typing import Any
 
-from core.concise_rules import RULES_TEXT
+from core.concise_rules import RULES_TEXT, arm_for
 from services import token_usage
+from services.concise_ab import decide, min_detectable_effect, noise_threshold, render_lines, summary
 from services.token_usage import ingest_transcripts, restore_usage_state
+from services.usage_report import PreambleBreakdown, render_usage_sections, usage_summary
 
 DAY = "2026-12-01"
 SID = "sess-1"
@@ -177,3 +179,94 @@ def test_normalise_drops_bad_and_expired_rows(tmp_path: Path) -> None:
     assert sorted(rows) == ["/a", "/c"]
     assert rows["/a"]["main_calls"] == 0 and rows["/a"]["out_cost"] == 0.0 and rows["/a"]["cost"] == 0.5
     assert rows["/a"]["models"] == {"claude-opus-5-5": 1, "bad": 0} and rows["/a"]["injected"] is True
+
+
+def ids(arm: str, n: int) -> list[str]:
+    return [sid for sid in (f"s{i}" for i in range(10 * n + 50)) if arm_for(sid) == arm][:n]
+
+
+def row(session: str, start: str, **kw: Any) -> dict[str, Any]:
+    base = {"session": session, "start": f"{DAY}T{start}.000Z", "day": DAY, "entrypoint": "cli",
+            "injected": arm_for(session) == "rules", "file_block": False, "main_calls": 4, "prompts": 2,
+            "pending": 0, "output": 400, "cost": 1.0, "out_cost": 0.2, "models": {"claude-opus-5-5": 4}}
+    return {**base, **kw}
+
+
+def ab_state(rows: list[dict[str, Any]]) -> dict[str, Any]:
+    state = token_usage.empty_usage_state()
+    state["concise_ab"] = {f"/p/{i}.jsonl": r for i, r in enumerate(rows)}
+    return state
+
+
+def test_threshold_and_mde_values() -> None:
+    assert abs(noise_threshold(0.7, 338) - 0.1057) < 1e-3
+    assert abs(min_detectable_effect(0.7, 338) - 0.1509) < 1e-3
+
+
+def test_decide_rules() -> None:
+    assert decide(337, 400, -0.5, 0.0, 0.7) == (None, "checkpoint not reached (337/338)")
+    assert decide(338, 338, -0.15, 0.10, 0.7)[0] == "keep"
+    assert decide(338, 338, -0.50, 0.11, 0.7)[0] == "drop"
+    assert decide(338, 338, -0.10, 0.0, 0.7)[0] == "drop"  # inside T ≈ 0.106
+    assert decide(338, 338, None, 0.0, 0.7) == (None, "no baseline")
+    assert decide(338, 338, -0.5, None, 0.7) == (None, "no baseline")
+
+
+def test_no_injected_session_means_no_report() -> None:
+    state = ab_state([row(sid, "10:00:00") for sid in ids("control", 3)])
+    assert summary(state) == {} and render_lines(state) == []
+
+
+def test_classification_buckets() -> None:
+    r, c = ids("rules", 3), ids("control", 5)
+    state = ab_state([
+        row(r[0], "10:00:00"), row(c[0], "10:30:00"), row(r[1], "10:40:00", injected=False),
+        row(r[2], "12:00:00", entrypoint="sdk-cli"), row(c[1], "11:00:00", file_block=True),
+        row(c[2], "11:10:00", main_calls=2), row(c[3], "09:00:00"),
+        row(c[4], "11:20:00", entrypoint="claude-desktop"),
+    ])
+    s = summary(state)
+    assert s["sessions"] == {"rules": 1, "control": 2, "missed": 1}
+    assert s["excluded"] == {"entrypoint": 1, "file_block": 1, "few_calls": 1, "outside_window": 1}
+    assert s["window"] == [f"{DAY}T10:00:00.000Z", f"{DAY}T12:00:00.000Z"]
+
+
+def test_rows_sharing_a_session_merge() -> None:
+    r, c = ids("rules", 1), ids("control", 1)
+    state = ab_state([row(r[0], "10:00:00", main_calls=2, models={"m": 2}),
+                      row(r[0], "11:00:00", main_calls=2, models={"m": 2}), row(c[0], "10:00:00")])
+    s = summary(state)
+    assert s["sessions"] == {"rules": 1, "control": 1, "missed": 0}
+    assert s["pooled"]["rules"]["output_per_call"] == 200.0 and s["pooled"]["rules"]["prompts_per_session"] == 4.0
+
+
+def test_models_below_ten_per_arm_are_hidden() -> None:
+    r, c = ids("rules", 20), ids("control", 20)
+    rows = [row(sid, "10:00:00", models={"A": 4}) for sid in r[:10] + c[:10]]
+    rows += [row(sid, "10:00:00", models={"B": 3, "C": 1}) for sid in r[10:19] + c[10:20]]
+    assert [m["model"] for m in summary(ab_state(rows))["models"]] == ["A"]
+
+
+def test_early_report_shows_no_verdict() -> None:
+    sessions = ids("rules", 5) + ids("control", 5)
+    state = ab_state([row(sid, "10:00:00", output=400 + 40 * i) for i, sid in enumerate(sessions)])
+    s = summary(state)
+    assert s["verdict"] is None and s["reason"] == "checkpoint not reached (5/338)"
+    text = "\n".join(render_lines(state))
+    assert "### Concise rules A/B (since `2026-12-01`)" in text
+    assert "checkpoint not reached (5/338)" in text and "MDE" in text and "descriptive, not decisive" in text
+
+
+def test_checkpoint_verdict_keeps_lower_output() -> None:
+    rules = [row(sid, "10:00:00", output=300) for sid in ids("rules", 338)]
+    control = [row(sid, "10:00:00") for sid in ids("control", 338)]
+    s = summary(ab_state(rules + control))
+    assert s["verdict"] == "keep" and abs(s["diff"]["output_per_call"] + 0.25) < 1e-9
+    assert abs(s["est_cost_effect"] + 0.05) < 1e-9 and s["diff"]["prompts_per_session"] == 0.0
+
+
+def test_report_reaches_usage_sections() -> None:
+    state = ab_state([row(sid, "10:00:00") for sid in ids("rules", 2) + ids("control", 2)])
+    breakdown = PreambleBreakdown(components=(), memory_lines=0)
+    assert usage_summary(state, 0, breakdown)["concise_ab"] == summary(state)
+    assert "### Concise rules A/B" in "\n".join(render_usage_sections(state, 0, breakdown))

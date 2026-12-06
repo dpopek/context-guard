@@ -12,7 +12,7 @@ import re
 from typing import Any
 
 from hooks.outcomes import SCHEMA_VERSION as OUTCOMES_SCHEMA_VERSION
-from services import antigravity_cache, cache_gaps
+from services import antigravity_cache, cache_gaps, concise_ab
 from services.preamble_attribution import (
     CANDIDATE_MIN_TOKENS,
     CANDIDATE_WINDOW_DAYS,
@@ -739,6 +739,7 @@ def render_usage_sections(
     lines.extend(_antigravity_breakdown_lines(summaries.get("antigravity", {}).get("median", 0), breakdown))
     lines.extend(antigravity_cache.render_lines(state))
     lines.extend(cache_gaps.render_lines(state))
+    lines.extend(concise_ab.render_lines(state))
     lines.extend(_candidate_lines(attribution))
     warnings = hygiene_warnings(breakdown.memory_lines, summaries)
     lines.extend(["", "### Hygiene", ""])
@@ -764,6 +765,7 @@ def usage_summary(
         "antigravity_coverage": state.get("antigravity_coverage") or {},
         "antigravity_cache": antigravity_cache.summary(state),
         "cache_gaps": cache_gaps.summary(state),
+        "concise_ab": concise_ab.summary(state),
         "cursor_estimate": _cursor_estimate(state),
         "skipped_lines": _row_int(state, "skipped_lines"),
         "backlog": _backlog(state),

@@ -11,6 +11,7 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and [Sem
 - **Cold-cache hint vs `idleCompaction`:** Claude stays silent at or above the native idle-compaction threshold (default 200k).
 - **Concise rules (`"concise_rules"`):** opt-in `"file"` block in instruction files or `"ab"` Claude `SessionStart` A/B; doctor row.
 - The usage ledger folds one concise-rules A/B row per Claude session: main calls, prompts, output tokens and list-price cost.
+- `cg status --usage` compares the concise-rules A/B arms and gives a verdict only at 338 sessions per arm.
 
 ### Changed
 - **Docs:** module inventory moved from `README.md` to `ARCHITECTURE.md`; README is about half its former size.
