@@ -1,7 +1,12 @@
 from __future__ import annotations
 
 import hashlib
+import json
+import os
 import random
+import subprocess
+import sys
+from pathlib import Path
 
 from core.concise_rules import (
     RULES_SENTINEL,
@@ -11,6 +16,7 @@ from core.concise_rules import (
     session_start_context,
     session_start_output,
 )
+from hooks.config import load_runtime_config
 
 RULES_ID = next(f"s{i}" for i in range(200) if arm_for(f"s{i}") == "rules")
 CONTROL_ID = next(f"s{i}" for i in range(200) if arm_for(f"s{i}") == "control")
@@ -69,3 +75,40 @@ def test_output_shape() -> None:
     out = session_start_output({"session_id": RULES_ID, "source": "startup"}, "ab", {})
     assert out == {"hookSpecificOutput": {"hookEventName": "SessionStart", "additionalContext": RULES_TEXT}}
     assert session_start_output({"session_id": CONTROL_ID, "source": "startup"}, "ab", {}) == {}
+
+
+def _config(tmp_path: Path, name: str, raw: dict[str, object]) -> Path:
+    path = tmp_path / f"{name}.json"
+    path.write_text(json.dumps(raw), encoding="utf-8")
+    return path
+
+
+def test_runtime_config_passes_the_raw_value(tmp_path: Path) -> None:
+    assert load_runtime_config(_config(tmp_path, "ab", {"concise_rules": "ab"}))["concise_rules"] == "ab"
+    odd = load_runtime_config(_config(tmp_path, "odd", {"concise_rules": 7}))
+    assert odd["concise_rules"] == 7 and odd["config_error"] is None
+    assert "concise_rules" not in load_runtime_config(_config(tmp_path, "empty", {}))
+
+
+def test_config_error_elsewhere_drops_the_key(tmp_path: Path) -> None:
+    cfg = load_runtime_config(_config(tmp_path, "bad", {"concise_rules": "ab", "regret_window_steps": 0}))
+    assert cfg["config_error"] and "concise_rules" not in cfg
+    assert session_start_output({"session_id": RULES_ID, "source": "startup"}, cfg.get("concise_rules"), {}) == {}
+
+
+def test_session_start_cli(tmp_path: Path) -> None:
+    script = Path(__file__).resolve().parent.parent / "hooks" / "pre_invocation.py"
+    env = {**os.environ, "HOME": str(tmp_path), "CLAUDE_CODE_ENTRYPOINT": "cli",
+           "CONTEXT_GUARD_CONFIG_PATH": str(_config(tmp_path, "cli", {"concise_rules": "ab"}))}
+
+    def run(stdin: str) -> subprocess.CompletedProcess[str]:
+        argv = [sys.executable, str(script), "--harness", "claude", "--event", "SessionStart"]
+        return subprocess.run(argv, input=stdin, text=True, capture_output=True, env=env, check=False)
+
+    payload = {"session_id": RULES_ID, "source": "startup", "hook_event_name": "SessionStart"}
+    rules = run(json.dumps(payload))
+    assert rules.returncode == 0
+    assert json.loads(rules.stdout) == {"hookSpecificOutput": {"hookEventName": "SessionStart", "additionalContext": RULES_TEXT}}
+    assert json.loads(run(json.dumps({**payload, "session_id": CONTROL_ID})).stdout) == {}
+    broken = run("not json")
+    assert broken.returncode == 0 and json.loads(broken.stdout) == {}

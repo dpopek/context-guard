@@ -307,6 +307,7 @@ def load_runtime_config(config_path: Path | None = None) -> dict[str, Any]:
         "workspace_root": workspace_root,
         "legacy_security_keys": legacy_keys,
         "spool": spool_out,
+        **({"concise_rules": raw["concise_rules"]} if "concise_rules" in raw else {}),
         "config_path": str(eff_path),
         "config_error": None,
     }

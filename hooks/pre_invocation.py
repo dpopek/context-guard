@@ -15,6 +15,7 @@ if _PLUGIN_ROOT not in sys.path:
     sys.path.insert(0, _PLUGIN_ROOT)
 
 from core.cold_cache import LastCall, claude_cold_hint, cold_hint
+from core.concise_rules import session_start_output
 from core.contracts import (AntigravityScanState, AntigravityStepMetrics, fold_antigravity_step_metrics,
                             scan_antigravity_jsonl_delta)
 from core.platform_io import warn
@@ -218,7 +219,9 @@ def main() -> int:
         raw_input = sys.stdin.read()
         if raw_input.strip():
             payload = json.loads(raw_input)
-            out_obj = handle_user_prompt_submit(payload) if sys.argv[1:3] == ["--harness", "claude"] else handle_pre_invocation(payload)
+            is_start = sys.argv[1:5] == ["--harness", "claude", "--event", "SessionStart"]
+            out_obj = session_start_output(payload, load_runtime_config().get("concise_rules"), os.environ) if is_start else (
+                handle_user_prompt_submit(payload) if sys.argv[1:3] == ["--harness", "claude"] else handle_pre_invocation(payload))
     except Exception as exc:  # noqa: BLE001 - hook CLI must fail open
         warn(f"pre_invocation main failed: {type(exc).__name__}: {exc}")
         out_obj = {}
