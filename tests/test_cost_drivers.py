@@ -46,6 +46,11 @@ def with_meta(path: Path, meta: Any) -> Path:
     return path
 
 
+def append(path: Path, records: list[dict[str, Any]]) -> None:
+    with path.open("a", encoding="utf-8") as fh:
+        fh.write("".join(json.dumps(r) + "\n" for r in records))
+
+
 def fold(roots: dict[str, Path], state: dict[str, Any] | None = None) -> dict[str, Any]:
     state = state if state is not None else token_usage.empty_usage_state()
     ingest_transcripts(state, roots)
@@ -192,14 +197,43 @@ def test_subagent_calls_skip_triggers(tmp_path: Path) -> None:
     assert not any(key.startswith("trig.") for key in m)
 
 
-def test_sealed_cursor_drops_cost_state(tmp_path: Path) -> None:
+def test_sealed_cursor_keeps_only_lasting_cost_state(tmp_path: Path) -> None:
     roots = roots_in(tmp_path)
-    write(main_file(roots), [prompt("10:00:00"), call("m1", "10:00:05")])
+    write(main_file(roots), [prompt("10:00:00"), api("high"), call("m1", "10:00:05")])
     state = fold(roots)
-    assert any("cost_ctx" in c for c in state["cursors"].values())
-    compact_usage_state(state, now_ts=time.time() + 30 * 86400)
-    assert all("cost_ctx" not in c and "folded_cost_drivers" not in c for c in state["cursors"].values())
+    later = time.time() + 30 * 86400
+    compact_usage_state(state, now_ts=later)
+    assert [c.get("cost_ctx") for c in state["cursors"].values()] == [
+        {"live": True, "model": "claude-opus-5-5", "ctx": 1_510}]
+    assert all("folded_cost_drivers" not in c for c in state["cursors"].values())
+    assert compact_usage_state(state, now_ts=later)["compacted_cursors"] == 0
     assert merged(state)["all.calls"] == 1
+
+
+def test_sealed_subagent_reactivation_keeps_one_run(tmp_path: Path) -> None:
+    roots = roots_in(tmp_path)
+    path = write(sub_file(roots), [prompt("10:00:00"), call("m1", "10:00:05")])
+    state = fold(roots)
+    compact_usage_state(state, active_file_limit=0)
+    append(path, [call("m2", "10:00:10")])
+    m = merged(fold(roots, state))
+    assert (m["all.calls"], m["sub.unknown|claude-opus-5-5|default.runs"]) == (2, 1)
+
+
+def test_sealed_main_reactivation_counts_priced_recap(tmp_path: Path) -> None:
+    roots = roots_in(tmp_path)
+    path = write(main_file(roots), [prompt("10:00:00"), call("m1", "10:00:05")])
+    state = fold(roots)
+    compact_usage_state(state, active_file_limit=0)
+    append(path, [system("10:30:00", "away_summary", "r")])
+    m = merged(fold(roots, state))
+    assert (m["recap.n"], m["recap.tokens"]) == (1, 1_510)
+
+
+def test_future_day_does_not_blind_the_window(tmp_path: Path) -> None:
+    roots = roots_in(tmp_path)
+    write(main_file(roots), [call("m0", "10:00:00", day="2999-01-01"), prompt("10:00:01"), call("m1", "10:00:05")])
+    assert list(fold(roots)["cost_drivers"]) == [DAY]
 
 
 def test_effort_applies_until_next_request(tmp_path: Path) -> None:

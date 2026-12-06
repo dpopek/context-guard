@@ -9,12 +9,12 @@ when idle compaction reused one) and idle compactions (`idle_compact.*`, `idle_c
 usage record, so they are estimated as a cache write of the last main-thread context. Subagent calls add
 `sub.<agent>|<model>|<source>.*`, with the type and launch source read once from the file's `.meta.json`.
 Costs are list-price estimates in micro-dollars. Only the last WINDOW_DAYS days, counted back from the
-newest day, are kept.
+newest day, are kept; a day after tomorrow (UTC) is skipped, so one future timestamp cannot blind the window.
 """
 
 from __future__ import annotations
 
-from datetime import date, timedelta
+from datetime import date, datetime, timedelta, timezone
 import json
 from pathlib import Path
 from typing import Any
@@ -180,7 +180,8 @@ def _add(state: dict[str, Any], cursor: dict[str, Any], day: str, delta: dict[st
     raw = state.get(SECTION)
     section: dict[str, Any] = raw if isinstance(raw, dict) else {}
     state[SECTION] = section
-    if section and day < _cutoff(max(section)):
+    tomorrow = (datetime.now(timezone.utc).date() + timedelta(days=1)).isoformat()
+    if day > tomorrow or (section and day < _cutoff(max(section))):
         return
     raw_mirror = cursor.get(_MIRROR)
     mirror: dict[str, Any] = raw_mirror if isinstance(raw_mirror, dict) else {}

@@ -15,6 +15,9 @@ ACTIVE_SEEN_ID_FILES_LIMIT: int = 150
 SEEN_ID_MAIN_RETENTION_DAYS: int = 7
 SEEN_ID_SUBAGENT_RETENTION_HOURS: int = 24
 SEALED_CURSOR_RETENTION_DAYS: int = 7
+# cost_drivers state that outlives a seal: a file appended after it opens no second subagent run, and a recap
+# right after it is still priced from the last main-thread context.
+_SEALED_COST_CTX_KEYS: tuple[str, ...] = ("live", "run", "model", "ctx")
 
 ROLLBACK_CURSOR_KEYS: tuple[str, ...] = (
     "folded_totals",
@@ -77,11 +80,15 @@ def _is_subagent_key(key: str) -> bool:
 
 def _strip_rollback_keys(cursor: dict[str, Any]) -> bool:
     stripped = False
-    for rkey in (*ROLLBACK_CURSOR_KEYS, "codex_pending_call_ids", "last_msg_cost", "cost_ctx"):
+    for rkey in (*ROLLBACK_CURSOR_KEYS, "codex_pending_call_ids", "last_msg_cost"):
         if rkey in cursor:
             cursor.pop(rkey, None)
             stripped = True
-    return stripped
+    raw_ctx = cursor.pop("cost_ctx", None)
+    kept = {key: raw_ctx[key] for key in _SEALED_COST_CTX_KEYS if key in raw_ctx} if isinstance(raw_ctx, dict) else {}
+    if kept:
+        cursor["cost_ctx"] = kept
+    return stripped or (raw_ctx is not None and kept != raw_ctx)
 
 
 def normalise_last_compaction(raw: Any) -> dict[str, Any] | None:
