@@ -85,6 +85,7 @@ Outliners and telemetry, also in `hooks/`:
 | `services/cache_gaps.py` | Cache loss by idle gap. |
 | `services/concise_ab.py` | Concise-rules A/B: per-session rows from Claude transcripts, arm report. |
 | `services/cost_drivers.py` | Claude cost drivers per day: turn triggers, effort, recaps, idle compaction, subagent runs. |
+| `services/cost_driver_report.py` | `cg budget` cost-driver figures, evidence-gated advice, LSP check, Markdown lines. |
 | `services/token_usage.py` | Incremental reader (`token_usage.json` v3, retention). |
 | `services/usage_retention.py` | Seals old cursors & prunes stale `seen_ids`. |
 | `services/transcript_parsers.py` | Stateless parsers, `call_ids`/`step_idx`, UTC norm. |

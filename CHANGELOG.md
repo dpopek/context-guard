@@ -16,6 +16,7 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and [Sem
 - **Cost drivers (`services/cost_drivers.py`):** the usage ledger folds Claude calls per day by turn trigger, for `cg budget`.
 - The cost-driver ledger also counts effort levels, thinking tokens, session recaps and idle compactions (estimated).
 - The cost-driver ledger counts subagent runs per agent type, model and launch source (a `meta.json` model = explicit).
+- **`cg budget` cost drivers (`services/cost_driver_report.py`):** 30-day Claude figures; advice only above measured cost floors.
 
 ### Changed
 - **Docs:** module inventory moved from `README.md` to `ARCHITECTURE.md`; README is about half its former size.
