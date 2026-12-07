@@ -109,13 +109,17 @@ def upsert_block(path: Path, dry_run: bool = False, block: MarkerBlock = OUTLINE
     existed = path.exists()
     text = _read(path) if existed else ""
     span = _block_span(text, block)
+    probe = (text[: span[0]] + text[span[1] :]) if span is not None and span[1] >= 0 else text
+    eol_src = probe if "\n" in probe else text
+    eol = "\r\n" if "\r\n" in eol_src and "\n" not in eol_src.replace("\r\n", "") else "\n"
+    block_text = block.text.replace("\n", eol) if eol == "\r\n" else block.text
     if span is None:
-        gap = "" if not text else ("\n" if text.endswith("\n") else "\n\n")
-        new_text = text + gap + block.text
+        gap = "" if not text else (eol if text.endswith("\n") else eol + eol)
+        new_text = text + gap + block_text
     elif span[1] < 0:
         return "skipped (unterminated block)"
     else:
-        new_text = text[: span[0]] + block.text + text[span[1] :]
+        new_text = text[: span[0]] + block_text + text[span[1] :]
     if new_text == text:
         return "unchanged"
     if not dry_run:
@@ -132,13 +136,15 @@ def remove_block(path: Path, dry_run: bool = False, block: MarkerBlock = OUTLINE
     span = _block_span(text, block)
     if span is None or span[1] < 0:
         return False
-    head = text[: span[0]]
+    head, tail = text[: span[0]], text[span[1] :]
     if head.endswith("\r\n\r\n"):
         head = head[:-2]
     elif head.endswith("\n\n"):
         head = head[:-1]
+    elif not head:
+        tail = tail[2:] if tail.startswith("\r\n") else (tail[1:] if tail.startswith("\n") else tail)
     if not dry_run:
-        _write(path, head + text[span[1] :])
+        _write(path, head + tail)
     return True
 
 

@@ -357,3 +357,73 @@ def test_shell_edit_guard_skips_gitignored_and_scratch_unless_edit_failed(tmp_pa
     )
     assert os.path.realpath(str(sdd_prog)) not in read_session_state(sd).get("files", {})
     assert telemetry.load_telemetry_stats(sd / "telemetry_stats.json")["events"].get("shell_edit_bypasses", 0) == 0
+
+
+def test_post_tool_use_shell_bypass_parity_and_windows_ignored_case(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    repo = tmp_path / "repo"
+    (repo / ".git").mkdir(parents=True)
+    (repo / ".gitignore").write_text(".superpowers/\n", encoding="utf-8")
+    sdd_prog = repo / ".superpowers" / "sdd" / "progress.md"
+    sdd_prog.parent.mkdir(parents=True)
+    sdd_prog.write_text("x\n", encoding="utf-8")
+    ext_scratch = tmp_path / "outside" / "scratch.md"
+    ext_scratch.parent.mkdir(parents=True)
+    ext_scratch.write_text("scratch\n", encoding="utf-8")
+
+    sd = tmp_path / "sd"
+    sd.mkdir()
+    # 1. Read external scratch outside cwd/repo -> shell write must NOT increment shell_edit_bypasses.
+    claude_read(ext_scratch, sd, session_id="sp", tool_use_id="r-ext")
+    post_tool_use.handle_post_tool_use(
+        "claude",
+        {
+            "hook_event_name": "PostToolUse", "session_id": "sp", "tool_use_id": "sh-ext",
+            "tool_name": "Bash", "tool_input": {"command": f"printf 'y\\n' >> {ext_scratch}"},
+            "tool_response": {"stdout": "", "stderr": ""}, "cwd": str(repo),
+        },
+        state_dir=str(sd),
+    )
+    assert telemetry.load_telemetry_stats(sd / "telemetry_stats.json").get("events", {}).get("shell_edit_bypasses", 0) == 0
+
+    # 2. Brand-new untracked repo file written via shell -> must NOT increment shell_edit_bypasses.
+    brand_new = repo / "brand_new_untracked.py"
+    brand_new.write_text("x = 1\n", encoding="utf-8")
+    post_tool_use.handle_post_tool_use(
+        "claude",
+        {
+            "hook_event_name": "PostToolUse", "session_id": "sp", "tool_use_id": "sh-new",
+            "tool_name": "Bash", "tool_input": {"command": "echo 'x = 1' > brand_new_untracked.py"},
+            "tool_response": {"stdout": "", "stderr": ""}, "cwd": str(repo),
+        },
+        state_dir=str(sd),
+    )
+    assert telemetry.load_telemetry_stats(sd / "telemetry_stats.json").get("events", {}).get("shell_edit_bypasses", 0) == 0
+
+    # 3. Ignored repo file with prior failed Edit -> shell redirect MUST increment shell_edit_bypasses.
+    post_tool_use.handle_post_tool_use(
+        "claude",
+        {
+            "hook_event_name": "PostToolUseFailure", "session_id": "sp", "tool_use_id": "e-sdd",
+            "tool_name": "Edit", "tool_input": {"file_path": str(sdd_prog)}, "error": "String not found",
+        },
+        state_dir=str(sd), event_name="PostToolUseFailure",
+    )
+    post_tool_use.handle_post_tool_use(
+        "claude",
+        {
+            "hook_event_name": "PostToolUse", "session_id": "sp", "tool_use_id": "sh-sdd-fail",
+            "tool_name": "Bash", "tool_input": {"command": "printf 'retry\\n' >> .superpowers/sdd/progress.md"},
+            "tool_response": {"stdout": "", "stderr": ""}, "cwd": str(repo),
+        },
+        state_dir=str(sd),
+    )
+    assert telemetry.load_telemetry_stats(sd / "telemetry_stats.json")["events"]["shell_edit_bypasses"] == 1
+
+    # 4. Windows case-insensitive .git and ignored segments.
+    monkeypatch.setattr("policies.repeat_deny.IS_WINDOWS", True)
+    assert is_ignored_repo_path(str(repo / ".GIT" / "config")) is True
+    assert is_ignored_repo_path(str(repo / "Dist" / "out.js")) is True
+    assert is_ignored_repo_path(str(repo / "Node_Modules" / "pkg" / "index.js")) is True
+    assert is_ignored_repo_path(str(repo / ".Venv" / "lib" / "m.py")) is True

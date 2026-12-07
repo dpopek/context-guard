@@ -557,6 +557,19 @@ def test_tests_do_not_access_private_production_symbols() -> None:
                             violations.append(
                                 f"{path.name}:{node.lineno} monkeypatches private {target_mod}.{attr_node.value}"
                             )
+                    elif (
+                        len(node.args) >= 2
+                        and isinstance(node.args[0], ast.Constant)
+                        and isinstance(node.args[0].value, str)
+                        and "." in node.args[0].value
+                    ):
+                        parts = node.args[0].value.split(".")
+                        if parts[0] in _PROD_PACKAGES and any(
+                            seg.startswith("_") and not seg.startswith("__") for seg in parts[1:]
+                        ):
+                            violations.append(
+                                f"{path.name}:{node.lineno} monkeypatches private {node.args[0].value}"
+                            )
     assert violations == [], f"Private production symbol access in tests: {violations}"
 
 

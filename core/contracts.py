@@ -24,6 +24,7 @@ MAX_FORMAT_JSON_BYTES: int = 512 * 1024
 MAX_OUTLINE_FILE_BYTES: int = 2 * 1024 * 1024
 
 _MODEL_BAD_CHARS_RE = re.compile(r"[^a-z0-9._:/-]")
+_EXPLICIT_1M_TAG_RE = re.compile(r"(?<=[a-z0-9])[-_.\s]*[\[(]\s*1m\s*[\])]")
 _AG_CARBON_SLUG_RE = re.compile(r"^gemini4carbon(high|low)$")
 _AG_HYDROGEN_SLUG_RE = re.compile(r"^gemini4hydrogen([a-z0-9]*)$")
 _AG_ORCHESTRATOR_SLUG_RE = re.compile(r"^orchestrator(carbon)$")
@@ -538,7 +539,7 @@ def normalize_model_slug(raw: Any) -> str:
     """Lowercase model slug limited to `[a-z0-9._:/-]` and MAX_MODEL_LABEL_LEN; empty becomes `unknown`."""
     if not isinstance(raw, str):
         return UNKNOWN_MODEL
-    cleaned = _MODEL_BAD_CHARS_RE.sub("", raw.strip().lower())
+    cleaned = _MODEL_BAD_CHARS_RE.sub("", _EXPLICIT_1M_TAG_RE.sub("-1m", raw.strip().lower()))
     if not cleaned:
         return UNKNOWN_MODEL
     return normalize_antigravity_model_slug(cleaned)[:MAX_MODEL_LABEL_LEN] or UNKNOWN_MODEL
@@ -705,6 +706,7 @@ def fold_antigravity_step_metrics(
     latest_inp = max(0, coerce_int(c.get("latest_input_tokens"), 0))
     latest_cr = max(0, coerce_int(c.get("latest_cache_read_tokens"), 0))
     latest_model = str(c.get("latest_model") or "")
+    last_exec_model = str(c.get("last_exec_model") or "") if "last_exec_model" in c else latest_model
     seed_ts = c.get("latest_call_ts")
     latest_ts = float(seed_ts) if isinstance(seed_ts, (int, float)) and not isinstance(seed_ts, bool) else None
     pending_plan = c.get("pending_plan_mode") if isinstance(c.get("pending_plan_mode"), str) else None
@@ -733,15 +735,15 @@ def fold_antigravity_step_metrics(
                 max_step = m.step_index
             cur_model = m.model or latest_model
             if latest_ctx >= ANTIGRAVITY_LOSS_MIN_PREV_CTX and m.cache_read_tokens < ANTIGRAVITY_LOSS_RATIO * latest_ctx:
-                if pending_plan or (latest_model and cur_model and latest_model != cur_model):
+                if pending_plan or (last_exec_model and cur_model and last_exec_model != cur_model):
                     loss_tokens, post_cp_churn = m.input_tokens, True
-                    loss_transition = f"plan_mode_{pending_plan}" if pending_plan else f"{latest_model}->{cur_model}"
+                    loss_transition = f"plan_mode_{pending_plan}" if pending_plan else f"{last_exec_model}->{cur_model}"
             else:
                 loss_tokens, loss_transition = 0, ""
             pending_plan = None
             latest_ctx, latest_inp, latest_cr, latest_ts = m.context_tokens, m.input_tokens, m.cache_read_tokens, m.created_at
             if cur_model:
-                latest_model = cur_model
+                latest_model = last_exec_model = cur_model
                 if cur_model not in post_cp_models and len(post_cp_models) < 8:
                     post_cp_models.append(cur_model)
             continue
@@ -753,12 +755,15 @@ def fold_antigravity_step_metrics(
             max_ctrl_step = max(max_ctrl_step, m.step_index)
         if m.is_checkpoint:
             pending_plan, loss_tokens, loss_transition, post_cp_models, post_cp_churn = None, 0, "", [], False
+            last_exec_model = ""
         elif m.plan_mode_marker is not None:
             pending_plan = m.plan_mode_marker
         elif m.record_type in ("USER_INPUT", "assistant") and m.model:
             latest_model = m.model
-            if m.record_type == "assistant" and m.model not in post_cp_models and len(post_cp_models) < 8:
-                post_cp_models.append(m.model)
+            if m.record_type == "assistant":
+                last_exec_model = m.model
+                if m.model not in post_cp_models and len(post_cp_models) < 8:
+                    post_cp_models.append(m.model)
     return {
         "max_metric_step_idx": max_step,
         "max_ctrl_step_idx": max_ctrl_step,
@@ -766,6 +771,7 @@ def fold_antigravity_step_metrics(
         "latest_input_tokens": latest_inp,
         "latest_cache_read_tokens": latest_cr,
         "latest_model": latest_model,
+        "last_exec_model": last_exec_model,
         "latest_call_ts": latest_ts,
         "pending_plan_mode": pending_plan,
         "plan_mode_loss_tokens": loss_tokens,

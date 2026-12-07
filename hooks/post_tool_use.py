@@ -22,7 +22,7 @@ from hooks.telemetry import (record_credit_reversal, record_shell_output,  # noq
                              record_telemetry_byte_delta, record_telemetry_event)
 from policies.api import PolicyPostContext  # noqa: E402 -- sys.path setup precedes local imports
 from policies.governor import apply_runtime_governor  # noqa: E402 -- sys.path setup precedes local imports
-from policies.repeat_deny import is_ignored_repo_path  # noqa: E402 -- sys.path setup precedes local imports
+from policies.repeat_deny import is_shell_edit_bypass_target  # noqa: E402 -- sys.path setup precedes local imports
 from spool import receipts as spool_receipts, spans as spool_spans, store as spool_store  # noqa: E402 -- sys.path setup precedes local imports
 
 _SHELL_TOOLS = {
@@ -359,10 +359,10 @@ def _pop_cli_locked(state: dict[str, Any], tool_nm: str, cmd: str, item_cid: str
 
 def _track_shell_writes_locked(state: dict[str, Any], w_targets: tuple[str, ...], step_hint: int) -> tuple[set[str], set[str], bool]:
     r_snap = session_lifecycle.snapshot_recent_paths(state)
-    tracked = {x for p in r_snap["tracked_files"] for x in (p, os.path.realpath(p))}
-    cands = {x for p in r_snap["edit_bypass_candidates"] for x in (p, os.path.realpath(p))}
+    tracked = {x for p in r_snap["tracked_files"] for x in (p, os.path.realpath(p), os.path.normcase(os.path.realpath(p)))}
+    cands = {x for p in r_snap["edit_bypass_candidates"] for x in (p, os.path.realpath(p), os.path.normcase(os.path.realpath(p)))}
     dirty = session_lifecycle.invalidate_mutated_paths(state, w_targets)
-    if (matched := [wt for wt in w_targets if wt in cands or os.path.realpath(wt) in cands]):
+    if (matched := [wt for wt in w_targets if wt in cands or os.path.normcase(os.path.realpath(wt)) in cands]):
         dirty = session_lifecycle.record_recent_edit(state, matched, step_hint, phase="ok") or dirty
     return tracked, cands, dirty
 
@@ -389,11 +389,11 @@ def _apply_shell_post_telemetry(ctx: _PostCtx, item: dict[str, Any], sc: ShellCa
     if not w_targets: return
     if (ctx.sh_path or telemetry.DEFAULT_SHADOW_PATH).is_file():
         for wt in w_targets: telemetry.invalidate_shadow_ledger(raw_path=wt, shadow_path=ctx.sh_path)
-    inline_w = {p for p, k in w_pairs if k == "inline_or_redir" and not is_ignored_repo_path(p)}
-    if any(wt in tracked_set or os.path.realpath(wt) in tracked_set for wt in inline_w):
+    eff_roots = ctx.ws_roots or ((item_cwd,) if item_cwd else ())
+    if any(k == "inline_or_redir" and is_shell_edit_bypass_target(p, tracked_set, edit_cands, eff_roots) for p, k in w_pairs):
         record_telemetry_event(ctx.harness, "shell_edit_bypasses", 0, 0, stats_path=ctx.sp, event_id=item_cid or None)
-    bypass_ts = [wt for wt in w_targets if wt in edit_cands or os.path.realpath(wt) in edit_cands]
-    routine_ts = [wt for wt in w_targets if wt not in edit_cands and os.path.realpath(wt) not in edit_cands]
+    bypass_ts = [wt for wt in w_targets if wt in edit_cands or os.path.normcase(os.path.realpath(wt)) in edit_cands]
+    routine_ts = [wt for wt in w_targets if wt not in edit_cands and os.path.normcase(os.path.realpath(wt)) not in edit_cands]
     for bt in bypass_ts: record_range_trim_regret(ctx.outcomes_sess_id, bt, 1, None, ctx.step_hint, is_shell_bypass="edit", ledger_path=ctx.out_p)
     if routine_ts: reconcile_mutation_windows(ctx.outcomes_sess_id, routine_ts, ledger_path=ctx.out_p, include_range_trim=True)
 

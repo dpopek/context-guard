@@ -324,26 +324,32 @@ def test_compaction_tier_classification_and_profiles() -> None:
     samples = {
         "window_200k": (
             "claude-sonnet-4-6", "claudesonnet4.6", "claude-opus-4-6",
+            "us.anthropic.claude-opus-4-6-v1:0",
             "claude-haiku-4-5-20251001", "claude-3-5-haiku", "gpt-4o",
+            "gpt4o", "GPT 4o", "gpt4omini", "gpt4turbo", "gpt3.5",
             "gpt-4o-mini", "o3", "o4-mini", "qwen-agent", "bonsai-27b",
         ),
         "frontier_1m": (
             "gemini-4-neon-xhigh", "gemini4neonxhigh", "gemini-pro-orchestrator-neon",
             "claude-opus-5-5", "claudeopus5.5", "claude-opus-4-8",
+            "us.anthropic.claude-opus-5-5-v1:0", "us.anthropic.claude-opus-4-6-v1:0[1m]",
             "claude-fable-5-2", "claudefable5.2", "gpt-6-astra", "gpt-6.2-astra",
-            "claude-opus-4-6[1m]", "claude-opus-4-6-1m",
+            "GPT 6.2 Astra", "gpt6.2astra",
+            "claude-opus-4-6[1m]", "claude-opus-4-6-1m", "Claude Opus 4.6 (1M)", "claudeopus4.6-1m",
         ),
         "standard_1m": (
             None, "", "unknown", "<synthetic>", "auto",
             "gemini-4-hydrogen-xhigh", "gemini4carbonhigh", "gemini-4-argon-high",
             "orchestratorcarbon", "gemini-3.1-pro", "gemini-3-pro",
             "claude-sonnet-5-5", "claudesonnet5.5", "claude-sonnet-4-6[1m]",
-            "gpt-6.1-sol", "gpt-5.4", "gpt-4.1",
+            "Claude Sonnet 4.6 (1M)", "claudesonnet4.6-1m",
+            "anthropic.claude-sonnet-5-5-20260514-v1:0", "claude-sonnet-5-5@20260514",
+            "gpt-6.1-sol", "gpt6.1sol", "gpt-5.4", "gpt-4.1", "gpt4.1",
         ),
         "fast_1m": (
             "gemini-3.8-flash", "gemini-flash-worker-agy", "claude-haiku-5-5",
-            "claudehaiku5.5", "claude-haiku-4-5[1m]", "gpt-6-luna",
-            "gpt-5-mini", "gpt-4.1-mini",
+            "claudehaiku5.5", "claude-haiku-4-5[1m]", "Claude Haiku 4.5 (1M)", "gpt-6-luna",
+            "gpt-5-mini", "gpt5mini", "GPT 5 Mini", "gpt-4.1-mini", "gpt4.1mini", "gpt6luna",
         ),
     }
     for tier, models in samples.items():
@@ -427,3 +433,69 @@ def test_pre_invocation_profiles_200k_fast_1m_and_model_churn(tmp_path: Path) ->
         fh.write(_m_planner(7, 220_000, "gemini-flash-worker-agy") + "\n")
     r_after_cp = handle_pre_invocation({"conversationId": "ch", "initialNumSteps": 8, "transcriptPath": str(churn_tr)}, state_dir=str(churn_sd), now=base)
     assert r_after_cp == {}
+
+
+def test_antigravity_1m_display_names_ui_switch_and_post_cp_reset(tmp_path: Path) -> None:
+    def _ui(step: int, sel: str) -> str:
+        return json.dumps({
+            "step_index": step, "type": "USER_INPUT",
+            "content": f"<USER_SETTINGS_CHANGE>\nThe user changed setting `Model Selection` from X to {sel}.\n</USER_SETTINGS_CHANGE>",
+        })
+
+    def _pr(step: int, ctx: int, model: str | None = None, *, inp: int = 1_000, cr: int | None = None) -> str:
+        c_read = max(0, ctx - inp) if cr is None else cr
+        rec: dict[str, Any] = {"step_index": step, "type": "PLANNER_RESPONSE", "input_tokens": inp, "cache_read_tokens": c_read}
+        if model is not None:
+            rec["model"] = model
+        return json.dumps(rec)
+
+    base = parse_iso_ts(AG_TS) or 0.0
+    # 1. "Claude Opus 4.6 (1M)" in UI resolves frontier_1m (soft 180k, hard 350k), NOT window_200k (175k hard stop).
+    tr_1m = tmp_path / "opus1m" / "transcript.jsonl"
+    sd_1m = tmp_path / "opus1m" / "state"
+    sd_1m.mkdir(parents=True)
+    tr_1m.write_text("\n".join([_ui(1, "Claude Opus 4.6 (1M)"), _pr(2, 185_000)]) + "\n", encoding="utf-8")
+    m_1m = _messages(handle_pre_invocation({"conversationId": "o1m", "initialNumSteps": 3, "transcriptPath": str(tr_1m)}, state_dir=str(sd_1m), now=base))
+    assert len(m_1m) == 1 and "AUTO-COMPACT SENSOR" in m_1m[0] and "HARD STOP" not in m_1m[0]
+    tr_b1m = tmp_path / "b1m" / "transcript.jsonl"
+    sd_b1m = tmp_path / "b1m" / "state"
+    sd_b1m.mkdir(parents=True)
+    tr_b1m.write_text(_pr(1, 185_000, "claude-opus-4-6[1m]") + "\n", encoding="utf-8")
+    m_b1m = _messages(handle_pre_invocation({"conversationId": "b1m", "initialNumSteps": 2, "transcriptPath": str(tr_b1m)}, state_dir=str(sd_b1m), now=base))
+    assert len(m_b1m) == 1 and "AUTO-COMPACT SENSOR" in m_b1m[0] and "HARD STOP" not in m_b1m[0]
+
+    # 2. "GPT 4o" display slug resolves window_200k (hard 175k).
+    tr_4o = tmp_path / "gpt4o" / "transcript.jsonl"
+    sd_4o = tmp_path / "gpt4o" / "state"
+    sd_4o.mkdir(parents=True)
+    tr_4o.write_text("\n".join([_ui(1, "GPT 4o"), _pr(2, 180_000)]) + "\n", encoding="utf-8")
+    m_4o = _messages(handle_pre_invocation({"conversationId": "g4o", "initialNumSteps": 3, "transcriptPath": str(tr_4o)}, state_dir=str(sd_4o), now=base))
+    assert len(m_4o) == 1 and "AUTO-COMPACT HARD STOP" in m_4o[0] and "(175k tokens / 1024 KB)" in m_4o[0]
+
+    def _pm(obj: dict[str, Any]) -> Any:
+        m = parse_antigravity_step_metrics(obj)
+        assert m is not None
+        return m
+
+    # 3. UI dropdown switch USER_INPUT triggers Model Switch + churn; transient A->B->A does not.
+    c0 = fold_antigravity_step_metrics([_pm({"step_index": 1, "type": "PLANNER_RESPONSE", "model": "gemini-4-hydrogen-xhigh", "input_tokens": 2_000, "cache_read_tokens": 88_000})])
+    c1 = fold_antigravity_step_metrics([_pm(json.loads(_ui(2, "Claude Sonnet 4.6 (1M)")))], prev_cursor=c0)
+    c2 = fold_antigravity_step_metrics([_pm(json.loads(_pr(3, 45_000, None, inp=45_000, cr=0)))], prev_cursor=c1)
+    assert c2["plan_mode_transition"] == "gemini-4-hydrogen-xhigh->claudesonnet4.6-1m"
+    assert c2["plan_mode_loss_tokens"] == 45_000 and c2["post_cp_model_churn"] is True
+
+    c_ret = fold_antigravity_step_metrics([
+        _pm({"step_index": 2, "type": "USER_INPUT", "content": json.loads(_ui(2, "Claude Sonnet 4.6 (1M)"))["content"]}),
+        _pm({"step_index": 3, "type": "USER_INPUT", "content": json.loads(_ui(3, "Gemini 4 Hydrogen XHigh"))["content"]}),
+        _pm({"step_index": 4, "type": "PLANNER_RESPONSE", "input_tokens": 45_000, "cache_read_tokens": 0}),
+    ], prev_cursor=c0)
+    assert c_ret["plan_mode_transition"] == "" and c_ret["post_cp_model_churn"] is False
+
+    # 4. CHECKPOINT resets execution model: post-compact switch on uncached turn must NOT report Model Switch or churn.
+    c_big = fold_antigravity_step_metrics([_pm({"step_index": 1, "type": "PLANNER_RESPONSE", "model": "gemini-4-hydrogen-xhigh", "input_tokens": 2_000, "cache_read_tokens": 198_000})])
+    c_cp = fold_antigravity_step_metrics([_pm({"step_index": 2, "type": "CHECKPOINT"})], prev_cursor=c_big)
+    c_post = fold_antigravity_step_metrics([
+        _pm(json.loads(_ui(3, "Claude Sonnet 5.5"))),
+        _pm(json.loads(_pr(4, 35_000, None, inp=35_000, cr=0))),
+    ], prev_cursor=c_cp)
+    assert c_post["plan_mode_transition"] == "" and c_post["plan_mode_loss_tokens"] == 0 and c_post["post_cp_model_churn"] is False

@@ -5,6 +5,11 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and [Sem
 
 ## [Unreleased]
 
+### Fixed
+- **Compaction profiles (`core/`):** preserve `1m`/`(1M)` slugs, Bedrock Claude & hyphenless GPT tiers, and `last_exec_model`.
+- **Instruction blocks (`services/instruction_block.py`):** drop top blank separators on removal and preserve CRLF on upsert.
+- **Shell bypass parity (`policies/repeat_deny.py`, `hooks/post_tool_use.py`):** share bypass target check and Windows repo casing.
+
 ## [5.7.1] - 2026-12-06
 
 ### Fixed

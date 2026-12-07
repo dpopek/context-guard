@@ -78,6 +78,43 @@ def test_crlf_text_outside_markers_is_byte_identical(tmp_path: Path) -> None:
     assert path.read_bytes() == b"a\r\nb\r\n"
 
 
+def test_top_of_file_remove_and_pure_crlf_upsert_idempotency(tmp_path: Path) -> None:
+    fresh = tmp_path / "fresh.md"
+    assert upsert_block(fresh, block=OUTLINE_BLOCK) == "created"
+    assert upsert_block(fresh, block=CONCISE_BLOCK) == "updated"
+    assert remove_block(fresh, block=OUTLINE_BLOCK) is True
+    assert remove_block(fresh, block=CONCISE_BLOCK) is True
+    assert fresh.read_bytes() == b""
+
+    with_gap = tmp_path / "with_gap.md"
+    with_gap.write_bytes((OUTLINE_BLOCK.text + "\n# Tail\n").encode("utf-8"))
+    assert remove_block(with_gap, block=OUTLINE_BLOCK) is True
+    assert with_gap.read_bytes() == b"# Tail\n"
+
+    with_crlf_gap = tmp_path / "with_crlf_gap.md"
+    with_crlf_gap.write_bytes((OUTLINE_BLOCK.text.replace("\n", "\r\n") + "\r\n# Tail\r\n").encode("utf-8"))
+    assert remove_block(with_crlf_gap, block=OUTLINE_BLOCK) is True
+    assert with_crlf_gap.read_bytes() == b"# Tail\r\n"
+
+    no_gap = tmp_path / "no_gap.md"
+    no_gap.write_bytes((OUTLINE_BLOCK.text + "# Tail\n").encode("utf-8"))
+    assert remove_block(no_gap, block=OUTLINE_BLOCK) is True
+    assert no_gap.read_bytes() == b"# Tail\n"
+
+    crlf_path = tmp_path / "crlf.md"
+    crlf_path.write_bytes(b"a\r\nb\r\n")
+    assert upsert_block(crlf_path, block=CONCISE_BLOCK) == "updated"
+    assert crlf_path.read_bytes() == b"a\r\nb\r\n\r\n" + CONCISE_BLOCK.text.replace("\n", "\r\n").encode("utf-8")
+    assert upsert_block(crlf_path, block=CONCISE_BLOCK) == "unchanged"
+    # Even if a mixed-EOL or LF block was externally converted to CRLF, upsert remains unchanged.
+    crlf_path.write_bytes(b"a\r\nb\r\n\r\n" + CONCISE_BLOCK.text.replace("\n", "\r\n").encode("utf-8"))
+    assert upsert_block(crlf_path, block=CONCISE_BLOCK) == "unchanged"
+    # Pre-fix LF-delimited block inside an otherwise pure-CRLF file heals to CRLF on upsert.
+    crlf_path.write_bytes(b"a\r\nb\r\n\r\n" + CONCISE_BLOCK.text.encode("utf-8"))
+    assert upsert_block(crlf_path, block=CONCISE_BLOCK) == "updated"
+    assert crlf_path.read_bytes() == b"a\r\nb\r\n\r\n" + CONCISE_BLOCK.text.replace("\n", "\r\n").encode("utf-8")
+
+
 def test_install_concise_rules_modes(tmp_path: Path) -> None:
     with_text = tmp_path / "claude" / "CLAUDE.md"
     with_text.parent.mkdir()

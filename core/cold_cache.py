@@ -25,9 +25,14 @@ _DIGITS_RE = re.compile(r"\s*\d+\s*")
 _USAGE_KEYS = ("input_tokens", "cache_read_input_tokens", "cache_creation_input_tokens")
 _TRUTHY = ("1", "true", "yes", "on")
 _PROVIDER_PREFIXES = ("models/", "anthropic/", "openai/", "google/")
-_EXPLICIT_1M_RE = re.compile(r"(?:^|[-_.:/\[])1m(?:$|[-_.:/\]])")
-_CLAUDE_1M_GEN_RE = re.compile(r"^claude[-_.]?(?:opus|sonnet|haiku|fable)[-_.]?(?:4[-_.]8|[5-9])(?:$|[-_.:/\[0-9a-z])")
-_WINDOW_200K_PREFIXES = ("gpt-4o", "gpt-4-turbo", "gpt-3.5", "o1", "o3", "o4", "qwen", "bonsai", "llama", "deepseek", "mistral")
+_EXPLICIT_1M_RE = re.compile(r"(?:^|[-_.:/\[\(\s])1m(?:$|[-_.:/\]\)\s])")
+_CLAUDE_1M_GEN_RE = re.compile(
+    r"(?:^|[-_.:/])claude[-_.\s]?(?:opus|sonnet|haiku|fable)[-_.\s]?(?:4[-_.]8|[5-9])(?:$|[-_.:/@\[\(\s0-9a-z])"
+)
+_WINDOW_200K_PREFIXES = (
+    "gpt-4o", "gpt4o", "gpt 4o", "gpt-4-turbo", "gpt4turbo", "gpt 4 turbo",
+    "gpt-3.5", "gpt3.5", "gpt 3.5", "o1", "o3", "o4", "qwen", "bonsai", "llama", "deepseek", "mistral",
+)
 
 
 @dataclass(frozen=True)
@@ -74,14 +79,14 @@ def classify_compaction_tier(model: str | None) -> str:
     if raw.startswith(("gemini", "orchestrator")):
         return "fast_1m" if "flash" in raw else ("frontier_1m" if "neon" in raw else "standard_1m")
     if "claude" in raw:
-        if not (has_1m or _CLAUDE_1M_GEN_RE.match(raw)):
+        if not (has_1m or _CLAUDE_1M_GEN_RE.search(raw)):
             return "window_200k"
         if "haiku" in raw:
             return "fast_1m"
         return "frontier_1m" if ("opus" in raw or "fable" in raw) else "standard_1m"
     if not has_1m and raw.startswith(_WINDOW_200K_PREFIXES):
         return "window_200k"
-    if raw.startswith("gpt-"):
+    if raw.startswith("gpt"):
         if "astra" in raw:
             return "frontier_1m"
         if any(tok in raw for tok in ("mini", "nano", "luna")):

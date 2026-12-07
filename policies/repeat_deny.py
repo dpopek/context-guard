@@ -4,7 +4,7 @@ from __future__ import annotations
 import hashlib, json, os, re, time
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Mapping, Sequence
+from typing import Any, Collection, Mapping, Sequence
 
 from core.platform_io import resolve_path_with_roots, warn, write_json_atomic
 from core.shell_lexer import extract_shell_write_targets
@@ -17,6 +17,7 @@ __all__ = [
     "escalate_repeat_deny",
     "evaluate_shell_edit_guard",
     "is_ignored_repo_path",
+    "is_shell_edit_bypass_target",
 ]
 
 SHELL_EDIT_GUARD_VALID_MODES: frozenset[str] = frozenset({"off", "shadow", "warn", "active", "block"})
@@ -133,10 +134,17 @@ class _IgnoreRule:
     regex: re.Pattern[str]
 
 
+IS_WINDOWS: bool = os.name == "nt"
+
+
+def _norm_seg(seg: str) -> str:
+    return seg.lower() if IS_WINDOWS else seg
+
+
 def _has_git_segment(abs_path: str) -> bool:
     cur = abs_path
     while cur:
-        if os.path.basename(cur) == ".git":
+        if _norm_seg(os.path.basename(cur)) == ".git":
             return True
         parent = os.path.dirname(cur)
         if parent == cur:
@@ -151,13 +159,13 @@ def _find_git_repo_root(path_str: str) -> tuple[str | None, list[str]]:
     try:
         abs_path = os.path.abspath(path_str)
         base_name = os.path.basename(abs_path)
-        if not base_name or base_name == ".git":
+        if not base_name or _norm_seg(base_name) == ".git":
             return None, []
         cur = os.path.dirname(abs_path)
         dir_segments: list[str] = []
         while cur:
             seg = os.path.basename(cur)
-            if seg == ".git":
+            if _norm_seg(seg) == ".git":
                 return None, []
             if os.path.exists(os.path.join(cur, ".git")):
                 return cur, [*reversed(dir_segments), base_name]
@@ -204,7 +212,7 @@ def _compile_char_class(pattern: str, start: int) -> tuple[str, int]:
 
 
 def _compile_gitignore_glob(pattern: str) -> re.Pattern[str]:
-    flags = re.IGNORECASE if os.name == "nt" else 0
+    flags = re.IGNORECASE if IS_WINDOWS else 0
     if pattern == "**":
         return re.compile(r"^.+$", flags)
     out: list[str] = ["^"]
@@ -327,7 +335,7 @@ def is_ignored_repo_path(path_str: str) -> bool:
         repo_root, rel_parts = _find_git_repo_root(abs_path)
         if repo_root is None or not rel_parts:
             return False
-        if any(seg in _IGNORED_REPO_SEGMENTS for seg in rel_parts):
+        if any(_norm_seg(seg) in _IGNORED_REPO_SEGMENTS for seg in rel_parts):
             return True
         return _matches_repo_gitignore(repo_root, rel_parts, os.path.isdir(abs_path))
     except OSError:
@@ -361,6 +369,25 @@ def _is_in_guard_scope(path_str: str, eff_roots: Sequence[str]) -> bool:
     return False
 
 
+def is_shell_edit_bypass_target(
+    path_str: str,
+    tracked_paths: Collection[str],
+    bypass_candidates: Collection[str],
+    eff_roots: Sequence[str] = (),
+    *,
+    check_existing_repo_file: bool = False,
+) -> bool:
+    """Return True if writing `path_str` via shell inline/redirect constitutes an edit bypass."""
+    variants = _path_variants(path_str)
+    if any(v in bypass_candidates for v in variants):
+        return True
+    if is_ignored_repo_path(path_str):
+        return False
+    if any(v in tracked_paths for v in variants) and _is_in_guard_scope(path_str, eff_roots):
+        return True
+    return check_existing_repo_file and _is_existing_git_repo_file(path_str)
+
+
 def evaluate_shell_edit_guard(ctx: PolicyContext, mode: str) -> PolicyDecision | None:
     """Guard against inline/redirect shell writes targeting tracked or repository-existing files."""
     clean_mode = str(mode or "off").strip().lower()
@@ -381,16 +408,10 @@ def evaluate_shell_edit_guard(ctx: PolicyContext, mode: str) -> PolicyDecision |
         return None
     bypass_cands = _snapshot_paths_for_keys(ctx.session_state_snapshot, ("edit_bypass_candidates",), ctx.cwd, ws_roots)
     session_tracked = _snapshot_paths_for_keys(ctx.session_state_snapshot, ("tracked_files",), ctx.cwd, ws_roots)
-    matched: list[str] = []
-    for tgt in inline_targets:
-        variants = _path_variants(tgt)
-        if any(v in bypass_cands for v in variants):
-            matched.append(tgt)
-            continue
-        if is_ignored_repo_path(tgt):
-            continue
-        if (any(v in session_tracked for v in variants) and _is_in_guard_scope(tgt, eff_roots)) or _is_existing_git_repo_file(tgt):
-            matched.append(tgt)
+    matched = [
+        tgt for tgt in inline_targets
+        if is_shell_edit_bypass_target(tgt, session_tracked, bypass_cands, eff_roots, check_existing_repo_file=True)
+    ]
     if not matched:
         return None
     sample = ", ".join(f"`{p}`" for p in matched[:3]) + (" ..." if len(matched) > 3 else "")
