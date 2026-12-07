@@ -2,7 +2,7 @@
 """Context-Guard PreToolUse hook engine: Policy API v1 enforcement, silent trims, and telemetry."""
 from __future__ import annotations
 
-import argparse, copy, dataclasses, json, os, re, sys
+import copy, dataclasses, importlib, json, os, re, sys
 from pathlib import Path
 from typing import Any, Mapping, Sequence
 
@@ -19,7 +19,6 @@ from hooks.outcomes import (close_outcome_windows, consume_outcome_windows, disp
                             open_outcome_window, read_session_archived_max_step, reconcile_mutation_windows,
                             record_cli_verbose_regret, record_direct_outcome, record_range_trim_regret,
                             record_spool_command_repeat, record_spool_followup_request)
-from hooks.outline import generate_outline  # noqa: E402 -- sys.path setup precedes local imports
 from hooks.policy_engine import (apply_overwrite_to_call, apply_policy_packs_with_records, reconcile_post_transform,  # noqa: E402 -- sys.path setup precedes local imports
                                  run_pre_decision_hooks, verify_security_policies_post_transform)
 from hooks.read_planner import FOLLOWUP_TARGETED_MAX_LINES, FileReadOutcome, PlannedFileRead, commit_planned_file_read, plan_file_read_verdict  # noqa: E402 -- sys.path setup precedes local imports
@@ -72,9 +71,7 @@ def _format_deny_safely(dec: dict[str, Any], norm: NormalizedToolCall, fallback:
     try: return format_pre_tool_output(dec, norm)
     except Exception: return _static_harness_deny_output(norm.harness, str(dec.get("reason") or fallback))
 
-def _memoize_session_model(
-    state_dir_path: Path, norm: NormalizedToolCall, transcript_path: str | None, step_hint: int = 1, call_id: str = "",
-) -> str:
+def _memoize_session_model(state_dir_path: Path, norm: NormalizedToolCall, transcript_path: str | None, step_hint: int = 1, call_id: str = "") -> str:
     try:
         with locked_state(state_dir_path) as txn:
             prev = (txn.state.get("model"), txn.state.get("model_step"))
@@ -144,10 +141,7 @@ def _is_non_self_mcp(norm: NormalizedToolCall) -> bool:
 def _apply_spool_followup(outcomes_sess_id: str, norm: NormalizedToolCall, step_idx: int, sp_dir: str | None, outcomes_path: Path | None) -> bool:
     fu = classify_pre_tool_spool_followup(norm.original_tool_name, norm.original_tool_input, spool_dir=resolve_spool_dir(sp_dir),
                                           workspace_root=norm.cwd, workspace_roots=norm.workspace_roots, session_id=norm.session_id)
-    return fu is not None and record_spool_followup_request(
-        outcomes_sess_id, str(fu["spool_id"]), {"call_id": norm.call_id, "recovery": fu["recovery"], "regret": fu["regret"], "step_idx": step_idx}, ledger_path=outcomes_path
-    )
-
+    return fu is not None and record_spool_followup_request(outcomes_sess_id, str(fu["spool_id"]), {"call_id": norm.call_id, "recovery": fu["recovery"], "regret": fu["regret"], "step_idx": step_idx}, ledger_path=outcomes_path)
 
 def _emit_spool_reversals(revs: list[dict[str, Any]], fallback_harness: str, stats_path: Path | None, eff_cid: str | None) -> None:
     for idx, rev in enumerate(revs):
@@ -320,20 +314,16 @@ def evaluate_hook(payload: dict[str, Any], state_dir: str | None = None, cli_har
                 def _record_pull() -> None:
                     total_base, total_saved = 0, 0
                     if pull_targets:
+                        generate_outline = importlib.import_module("hooks.outline").generate_outline
                         max_b = HARNESS_CAPABILITIES.get(norm.harness, HARNESS_CAPABILITIES["claude"]).max_slice_bytes
                         end_cap = cap_end_line_for_harness(norm.harness, 1, -1)
                         for target, _ in pull_targets:
                             base_t = estimate_slice_bytes(target, 1, end_cap, byte_cap=max_b)
-                            try:
-                                out_len = len(generate_outline(target).encode("utf-8", errors="ignore"))
-                            except OSError:
-                                out_len = base_t
-                            total_base += base_t
-                            total_saved += max(0, base_t - out_len)
-                    if total_base > 0:
-                        record_telemetry_event(norm.harness, "outline_pulls", total_base, total_saved, stats_path=stats_path, event_id=eff_cid)
-                    else:
-                        record_telemetry_count(norm.harness, "outline_pulls", stats_path)
+                            try: out_len = len(generate_outline(target).encode("utf-8", errors="ignore"))
+                            except OSError: out_len = base_t
+                            total_base, total_saved = total_base + base_t, total_saved + max(0, base_t - out_len)
+                    if total_base > 0: record_telemetry_event(norm.harness, "outline_pulls", total_base, total_saved, stats_path=stats_path, event_id=eff_cid)
+                    else: record_telemetry_count(norm.harness, "outline_pulls", stats_path)
                     mod = _memoize_session_model(state_dir_path, norm, transcript_path, pull_step[0])
                     dispatch_direct_outcome(record_direct_outcome, norm.harness, mod, "outline_pull", "applied", outcomes_path, count=pull_count, session_id=outcomes_sess_id, step_idx=pull_step[0], call_id=eff_cid)
                     for target, _ in pull_targets: open_outcome_window(norm.harness, mod, "outline_pull", outcomes_sess_id, target, pull_step[0], regret_window_steps=reg_win, ledger_path=outcomes_path)
@@ -394,9 +384,9 @@ def evaluate_hook(payload: dict[str, Any], state_dir: str | None = None, cli_har
 
             enable_twg = runtime_cfg.get("integrations", {}).get("atlassian_twg") == "active"
             cli_mode = str(runtime_cfg.get("optimizers", {}).get("cli_rewrites", "auto"))
-            rtk_yield = command_uses_rtk(cmd_line) or (cli_mode == "auto" and config.scan_hooks_for_rtk(cwd=cmd_cwd))
-            if not is_verb and cli_mode in ("auto", "force") and not rtk_yield and can_rewrite_shell_command(norm):
-                rewritten = rewrite_quiet_cli_flags(cmd_line, enable_atlassian_twg=enable_twg)
+            rtk_yield = command_uses_rtk(cmd_line) or (cli_mode in ("auto", "scoped") and config.scan_hooks_for_rtk(cwd=cmd_cwd))
+            if not is_verb and cli_mode in ("auto", "scoped", "force") and not rtk_yield and can_rewrite_shell_command(norm):
+                rewritten = rewrite_quiet_cli_flags(cmd_line, enable_atlassian_twg=enable_twg, include_scope_filters=(cli_mode == "scoped"))
                 if rewritten is not None and rewritten != cmd_line:
                     cand_ow = {"CommandLine": rewritten}
                     p2_act, p2_dec = reconcile_post_transform(apply_overwrite_to_call(norm, cand_ow), runtime_cfg, fallback_norm=norm, state_dir_path=state_dir_path, session_state_snapshot=snapshot, verify_fn=verify_security_policies_post_transform)
@@ -447,9 +437,13 @@ def main(argv: list[str] | None = None) -> int:
     """CLI entrypoint reading PreToolUse JSON from stdin and printing decision JSON to stdout."""
     harness_hint: str | None = None
     try:
-        parser = argparse.ArgumentParser(add_help=False)
-        parser.add_argument("--harness", default=None)
-        harness_hint = parser.parse_known_args(argv)[0].harness
+        raw_argv, i = list(sys.argv[1:] if argv is None else argv), 0
+        while i < len(raw_argv):
+            if raw_argv[i] == "--": break
+            if raw_argv[i] == "--harness" and i + 1 < len(raw_argv): harness_hint, i = raw_argv[i + 1], i + 2
+            else:
+                if raw_argv[i].startswith("--harness="): harness_hint = raw_argv[i].split("=", 1)[1]
+                i += 1
         if not (raw_in := sys.stdin.read()).strip(): return _fail_closed_exit(harness_hint, "pre_tool_use main fallback (empty stdin)")
         if not isinstance((pl := json.loads(raw_in)), dict): return _fail_closed_exit(harness_hint, "pre_tool_use main fallback (non-dict payload)")
         out_obj = evaluate_hook(pl, cli_harness=harness_hint)

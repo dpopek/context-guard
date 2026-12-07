@@ -15,6 +15,7 @@ import uuid
 
 from core.platform_io import check_unsafe_link
 from spool.classifier import entry_scope_error, prune_evicted_tombstones
+from spool.spans import DEFAULT_SPOOL_GREP_MAX_BYTES, DEFAULT_SPOOL_SLICE_MAX_BYTES
 
 _BLOB_NAME_RE = re.compile(r"^(sp_[0-9a-f]{12})\.txt$")
 if sys.platform == "win32":
@@ -46,6 +47,46 @@ class GcPostLockOptions:
     spool_lock: Callable[[Path], Any]
     open_index: Callable[[Path], dict[str, Any]]
     save_index: Callable[[Path, dict[str, Any]], None]
+
+
+@dataclass(frozen=True)
+class SpoolReadScope:
+    """Authorization scope and receipt correlation context for spool reads."""
+
+    workspace_root: str | Path | None = None
+    workspace_roots: Sequence[str] | None = None
+    session_id: str | None = None
+    isolation: str | None = None
+    harness: str = "cli"
+    receipts_path: Path | None = None
+    on_reliability_failure: Callable[[], None] | None = None
+    spool_dir: Path | None = None
+    now_ts: float | None = None
+    turn_key: str = ""
+    turn_correlation: str = "unobserved"
+    call_id: str = ""
+
+
+@dataclass(frozen=True)
+class SpoolSliceQuery:
+    """Line and UTF-8 byte window parameters for `query_spool_slice`."""
+
+    start_line: int = 1
+    limit: int = 120
+    end_line: int | None = None
+    byte_offset: int = 0
+    max_bytes: int = DEFAULT_SPOOL_SLICE_MAX_BYTES
+
+
+@dataclass(frozen=True)
+class SpoolGrepQuery:
+    """Pattern and byte cap parameters for `query_spool_grep`."""
+
+    pattern: str
+    ignore_case: bool = False
+    max_matches: int = 50
+    context_lines: int = 0
+    max_bytes: int = DEFAULT_SPOOL_GREP_MAX_BYTES
 
 
 def safe_unlink(path: Path) -> None:

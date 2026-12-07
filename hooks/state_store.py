@@ -152,9 +152,9 @@ def resolve_state_dir(payload: dict[str, Any], state_dir: str | None) -> Path:
     """Session ledger directory: explicit override, harness artifact dir, or temp dir."""
     if state_dir:
         base = Path(state_dir)
+    elif isinstance((art := payload.get("artifactDirectoryPath")), str) and art.strip():
+        return Path(art.strip())
     else:
-        if isinstance((art := payload.get("artifactDirectoryPath")), str) and art.strip():
-            return Path(art.strip())
         conv_id = str(payload.get("conversationId") or payload.get("session_id") or payload.get("conversation_id") or "default")
         base = Path(tempfile.gettempdir()) / f"context-guard-{re.sub(r'[^a-zA-Z0-9_.-]', '_', conv_id)}"
     if isinstance((raw_agent := payload.get("agent_id")), str) and raw_agent.strip():

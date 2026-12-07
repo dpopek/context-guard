@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import io
 import json
+import subprocess
 import sys
 from pathlib import Path
 from typing import Any
@@ -24,10 +25,12 @@ from tests.helpers import read_outcomes_ledger
 
 
 def test_grep_inside_an_excluded_directory_is_left_alone() -> None:
-    assert rewrite_quiet_cli_flags("grep -rn useState node_modules/react/index.js") is None
-    assert rewrite_quiet_cli_flags("grep -rn foo ./.venv/lib/python3.11/site-packages/pkg") is None
-    assert rewrite_quiet_cli_flags('grep -rn "node_modules" src') is not None
-    assert "--exclude-dir=node_modules" in (rewrite_quiet_cli_flags("grep -rn foo src") or "")
+    assert rewrite_quiet_cli_flags("grep -rn foo src") is None
+    assert rewrite_quiet_cli_flags('grep -rn "node_modules" src') is None
+    assert rewrite_quiet_cli_flags("grep -rn useState node_modules/react/index.js", include_scope_filters=True) is None
+    assert rewrite_quiet_cli_flags("grep -rn foo ./.venv/lib/python3.11/site-packages/pkg", include_scope_filters=True) is None
+    assert rewrite_quiet_cli_flags('grep -rn "node_modules" src', include_scope_filters=True) is not None
+    assert "--exclude-dir=node_modules" in (rewrite_quiet_cli_flags("grep -rn foo src", include_scope_filters=True) or "")
 
 
 def test_package_manager_test_commands_pass_through_without_silent_flag() -> None:
@@ -558,8 +561,9 @@ def test_unquoted_text_handles_escaped_quotes_in_outline_and_cli_rewrites() -> N
     assert is_outline_pull('cg-outline "a\\" && cat b.py"') is True
     assert is_outline_pull('cg-outline \\"a && cat b.py" \\"') is False
     assert rewrite_quiet_cli_flags('pytest \\"a && echo hi" \\"') is None
-    assert rewrite_quiet_cli_flags('grep -n "\\" -r \\"" src/main.py') is None
-    assert rewrite_quiet_cli_flags('grep -rn "foo\\"bar" src/') is not None
+    assert rewrite_quiet_cli_flags('grep -n "\\" -r \\"" src/main.py', include_scope_filters=True) is None
+    assert rewrite_quiet_cli_flags('grep -rn "foo\\"bar" src/') is None
+    assert rewrite_quiet_cli_flags('grep -rn "foo\\"bar" src/', include_scope_filters=True) is not None
 
 
 def test_rtk_three_tier_coexistence_and_cli_rewrites_shadow_parity(
@@ -652,10 +656,16 @@ def test_rewrite_standard_cli_flags_comprehensive() -> None:
     assert rewrite_standard_cli_flags("git status") == "git status -sb"
     assert rewrite_standard_cli_flags("FOO=1 env -u BAR git -C sub status") == "FOO=1 env -u BAR git -C sub status -sb"
     assert rewrite_standard_cli_flags("git status --short") is None
-    assert rewrite_standard_cli_flags("find src -name '*.py'") == "find src -not -path '*/.git/*' -not -path '*/node_modules/*' -not -path '*/__pycache__/*' -not -path '*/.venv/*' -name '*.py'"
-    assert rewrite_standard_cli_flags("find . -maxdepth 2 -delete") is None
-    assert rewrite_standard_cli_flags("tree src") == "tree src -I '.git|node_modules|__pycache__|.venv'"
-    assert rewrite_standard_cli_flags("tree --gitignore src") is None
+    assert rewrite_standard_cli_flags("grep -rn foo src") is None
+    assert rewrite_standard_cli_flags("find src -name '*.py'") is None
+    assert rewrite_standard_cli_flags("tree src") is None
+    assert (rewrite_standard_cli_flags("grep -rn foo src", include_scope_filters=True) or "").startswith(
+        "grep -I --exclude-dir=.git "
+    )
+    assert rewrite_standard_cli_flags("find src -name '*.py'", include_scope_filters=True) == "find src -not -path '*/.git/*' -not -path '*/node_modules/*' -not -path '*/__pycache__/*' -not -path '*/.venv/*' -name '*.py'"
+    assert rewrite_standard_cli_flags("find . -maxdepth 2 -delete", include_scope_filters=True) is None
+    assert rewrite_standard_cli_flags("tree src", include_scope_filters=True) == "tree src -I '.git|node_modules|__pycache__|.venv'"
+    assert rewrite_standard_cli_flags("tree --gitignore src", include_scope_filters=True) is None
     assert rewrite_standard_cli_flags("cargo build") == "cargo build -q"
     assert rewrite_standard_cli_flags("cargo check --all-targets") == "cargo check --all-targets -q"
     assert rewrite_standard_cli_flags("cargo clippy") == "cargo clippy -q"
@@ -663,8 +673,13 @@ def test_rewrite_standard_cli_flags_comprehensive() -> None:
     assert rewrite_standard_cli_flags("pip install pytest") == "pip install pytest -q"
     assert rewrite_standard_cli_flags("uv pip install -r req.txt") == "uv pip install -r req.txt -q"
     assert rewrite_standard_cli_flags("python3 -m pip install -q requests") is None
-    assert rewrite_standard_cli_flags("npm install") == "npm install --no-fund --no-audit"
-    assert rewrite_standard_cli_flags("npm ci") == "npm ci --no-fund --no-audit"
+    assert rewrite_standard_cli_flags("npm install") == "npm install --no-fund"
+    assert rewrite_standard_cli_flags("npm ci") == "npm ci --no-fund"
+    assert rewrite_standard_cli_flags("npm ci --no-audit") == "npm ci --no-audit --no-fund"
+    assert rewrite_standard_cli_flags("npm install --audit") == "npm install --audit --no-fund"
+    assert rewrite_standard_cli_flags("npm ci --no-fund") is None
+    assert rewrite_standard_cli_flags("npm install --fund") is None
+    assert rewrite_standard_cli_flags("npm install --loglevel verbose") is None
     assert rewrite_standard_cli_flags("ruff check .") == "ruff check . --output-format concise"
     assert rewrite_standard_cli_flags("uv run ruff check src") == "uv run ruff check src --output-format concise"
     assert rewrite_standard_cli_flags("ruff check --output-format json .") is None
@@ -675,4 +690,95 @@ def test_rewrite_standard_cli_flags_comprehensive() -> None:
         assert rewrite_standard_cli_flags(untouchable) is None
     vitest_rw = rewrite_standard_cli_flags("vitest run") or ""
     assert vitest_rw == "vitest run --reporter=dot" and "--silent" not in vitest_rw
+
+
+def _eval_shell(harness: str, cmd: str, state_dir: str, *, cwd: Path, perm_mode: str = "bypassPermissions") -> dict[str, Any]:
+    if harness == "antigravity":
+        return evaluate_hook({"conversationId": "ag-cli", "stepIdx": 1, "cwd": str(cwd), "toolCall": {"name": "run_command", "args": {"CommandLine": cmd}}}, state_dir=state_dir)
+    tool = "Bash" if harness == "claude" else ("Shell" if harness == "cursor" else "exec_command")
+    inp = {"cmd": cmd} if harness == "codex" else {"command": cmd}
+    return evaluate_hook({"session_id": f"s-{harness}", "cwd": str(cwd), "tool_name": tool, "tool_input": inp, "permission_mode": perm_mode}, state_dir=state_dir, cli_harness=harness)
+
+
+def test_auto_and_force_skip_scope_filters_and_npm_preserves_audit(isolated_user_env: Path, tmp_path: Path) -> None:
+    assert guard_config.CLI_REWRITE_MODES == frozenset({"auto", "scoped", "force", "shadow", "off"})
+    assert guard_config.default_runtime_config()["optimizers"]["cli_rewrites"] == "auto"
+
+    ws = tmp_path / "ws"
+    ws.mkdir()
+    cfg_path = isolated_user_env / ".config" / "context-guard" / "config.json"
+    cfg_path.parent.mkdir(parents=True, exist_ok=True)
+    sd = str(tmp_path / "sd")
+
+    for mode in ("auto", "force"):
+        cfg_path.write_text(json.dumps({"optimizers": {"cli_rewrites": mode}}), encoding="utf-8")
+        guard_config.clear_config_cache()
+        for harness in ("antigravity", "claude", "cursor"):
+            perm = "auto" if harness == "cursor" else "bypassPermissions"
+            for cmd in ("grep -r foo src", "grep -rn foo src", "find src -name '*.py'", "tree src", "npm ci --no-fund"):
+                res = _eval_shell(harness, cmd, sd, cwd=ws, perm_mode=perm)
+                assert res == ({"decision": "allow"} if harness == "antigravity" else {}), (mode, harness, cmd, res)
+            for npm_cmd, expected in (
+                ("npm install", "npm install --no-fund"),
+                ("npm ci", "npm ci --no-fund"),
+                ("npm ci --no-audit", "npm ci --no-audit --no-fund"),
+            ):
+                res_npm = _eval_shell(harness, npm_cmd, sd, cwd=ws, perm_mode=perm)
+                got = res_npm["overwrite"]["CommandLine"] if harness == "antigravity" else res_npm["hookSpecificOutput"]["updatedInput"]["command"]
+                assert got == expected
+
+
+def test_scoped_cli_rewrites_mode_applies_filters_with_rtk_and_permission_gates(isolated_user_env: Path, tmp_path: Path) -> None:
+    assert "-not -path '*/.git/*'" in (rewrite_quiet_cli_flags("find src -name '*.py'", include_scope_filters=True) or "")
+    assert rewrite_quiet_cli_flags("tree src", include_scope_filters=True) == "tree src -I '.git|node_modules|__pycache__|.venv'"
+    cfg_path = isolated_user_env / ".config" / "context-guard" / "config.json"
+    cfg_path.parent.mkdir(parents=True, exist_ok=True)
+    cfg_path.write_text(json.dumps({"optimizers": {"cli_rewrites": "scoped"}}), encoding="utf-8")
+    guard_config.clear_config_cache()
+    assert guard_config.load_runtime_config()["optimizers"]["cli_rewrites"] == "scoped"
+
+    ws_plain = tmp_path / "ws_plain"
+    ws_plain.mkdir()
+    sd = str(tmp_path / "sd_scoped")
+    _cmd_of = lambda h, r: r["overwrite"]["CommandLine"] if h == "antigravity" else r["hookSpecificOutput"]["updatedInput"]["command"]
+    for harness in ("antigravity", "claude", "cursor"):
+        perm = "auto" if harness == "cursor" else "bypassPermissions"
+        assert "--exclude-dir=node_modules" in _cmd_of(harness, _eval_shell(harness, "grep -rn foo src", sd, cwd=ws_plain, perm_mode=perm))
+        assert "-not -path '*/.git/*'" in _cmd_of(harness, _eval_shell(harness, "find src -name '*.py'", sd, cwd=ws_plain, perm_mode=perm))
+        assert _cmd_of(harness, _eval_shell(harness, "tree src", sd, cwd=ws_plain, perm_mode=perm)) == "tree src -I '.git|node_modules|__pycache__|.venv'"
+
+    # Permission-mode gating and Codex approval preservation remain active in "scoped"
+    assert _eval_shell("claude", "grep -rn foo src", sd, cwd=ws_plain, perm_mode="default") == {}
+    assert _eval_shell("cursor", "find src -name '*.py'", sd, cwd=ws_plain, perm_mode="plan") == {}
+    assert _eval_shell("codex", "tree src", sd, cwd=ws_plain, perm_mode="bypassPermissions") == {}
+
+    # Yield to both command-level RTK and workspace RTK hooks in "scoped"
+    assert _eval_shell("claude", "rtk grep -rn foo src", sd, cwd=ws_plain, perm_mode="bypassPermissions") == {}
+    ws_rtk = tmp_path / "ws_rtk"
+    (ws_rtk / ".claude").mkdir(parents=True)
+    (ws_rtk / ".claude" / "settings.local.json").write_text(
+        json.dumps({"hooks": {"PreToolUse": [{"hooks": [{"type": "command", "command": "/usr/local/bin/rtk proxy"}]}]}}),
+        encoding="utf-8",
+    )
+    for scoped_cmd in ("grep -rn foo src", "find src -name '*.py'", "tree src"):
+        assert _eval_shell("claude", scoped_cmd, sd, cwd=ws_rtk, perm_mode="bypassPermissions") == {}
+
+
+def test_pre_tool_use_main_equals_harness_and_lazy_startup_imports(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    monkeypatch.setattr(sys, "stdin", io.StringIO(json.dumps({"conversation_id": "cur-eq", "tool_name": "Shell", "tool_input": {"command": "git status"}, "permissionMode": "auto"})))
+    assert pre_tool_use_main(["--harness=cursor"]) == 0
+    assert json.loads(capsys.readouterr().out)["hookSpecificOutput"]["updatedInput"] == {"command": "git status -sb"}
+
+    monkeypatch.setattr(sys, "stdin", io.StringIO(json.dumps({"conversationId": "ag-stop", "stepIdx": 1, "toolCall": {"name": "run_command", "args": {"CommandLine": "git status"}}})))
+    assert pre_tool_use_main(["--", "--harness", "cursor"]) == 0
+    assert json.loads(capsys.readouterr().out) == {"decision": "allow", "overwrite": {"CommandLine": "git status -sb"}}
+
+    repo_root = Path(__file__).resolve().parent.parent
+    proc = subprocess.run(
+        [sys.executable, "-c", "import sys, hooks.pre_tool_use as p; print('argparse' in sys.modules, 'hooks.outline' in sys.modules, 'hooks.markup_outliners' in sys.modules, hasattr(p, 'argparse'), hasattr(p, 'generate_outline'))"],
+        cwd=str(repo_root), capture_output=True, text=True, check=True,
+    )
+    assert proc.stdout.strip() == "False False False False False"
 

@@ -260,6 +260,7 @@ def run_adapter_conformance_suite() -> dict[str, dict[str, Any]]:
     ag_mut = normalize_pre_tool_payload({"toolCall": {"name": "write_file", "args": {"Path": "src/b.py"}, "id": "ag-3"}, "cwd": ws})
     ag_sh = normalize_pre_tool_payload({"toolCall": {"name": "run_command", "args": {"CommandLine": "pytest -q"}, "id": "ag-4"}, "cwd": ws})
     ag_mcp = normalize_pre_tool_payload({"toolCall": {"name": "mcp_srv_tool", "args": {"q": "1"}, "id": "ag-5"}, "cwd": ws})
+    ag_wp = normalize_pre_tool_payload({"toolCall": {"name": "read_file", "args": {"Path": "src/a.py"}, "id": "ag-wp"}, "cwd": "", "workspacePaths": [ws]})
     ag_rc, ag_st = probe_runtime_capabilities("antigravity"), HARNESS_OUTPUT_CAPABILITIES["antigravity"]
     ag_checks = {
         "detect_harness": detect_harness({"toolCall": {"name": "read_file", "args": {}}, "stepIdx": 1}, env={}) == "antigravity",
@@ -274,6 +275,7 @@ def run_adapter_conformance_suite() -> dict[str, dict[str, Any]]:
         ),
         "rewrite_permission_gate": can_rewrite_shell_command(ag_sh) is True,
         "runtime_capabilities": ag_rc.native_fail_closed_supported == ag_st.has_native_fail_closed_hook and ag_rc.content_verified_reads_supported == ag_st.supports_content_verified_reads,
+        "workspace_paths": ag_wp.harness == "antigravity" and ag_wp.cwd == ws and ag_wp.workspace_roots == (ws,) and ag_wp.canonical_args.get("Path") == exp_a,
     }
     cl_rd = normalize_pre_tool_payload({"tool_name": "Read", "tool_input": {"file_path": "src/a.py", "offset": 10, "limit": 20}, "cwd": ws, "tool_use_id": "cl-1"}, cli_harness="claude")
     cl_nb = normalize_pre_tool_payload({"tool_name": "NotebookRead", "tool_input": {"notebook_path": "src/a.py", "cell_id": "cell-1"}, "cwd": ws}, cli_harness="claude")

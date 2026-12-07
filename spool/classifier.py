@@ -16,17 +16,12 @@ from typing import Any, Callable, Mapping, Sequence
 
 from core.platform_io import check_unsafe_link
 from spool.receipts import (
-    DEFAULT_MAX_SPOOL_ENTRY_BYTES,
-    VALID_SPOOL_ISOLATIONS,
-    compute_scope_key,
-    compute_scoped_spool_id,
-    read_spool_config,
-    receipts_path_for,
-    resolve_workspace_identity,
-    same_workspace_dir,
-    summarize_receipts,
+    DEFAULT_MAX_SPOOL_ENTRY_BYTES, VALID_SPOOL_ISOLATIONS, compute_scope_key, compute_scoped_spool_id,
+    read_spool_config, receipts_path_for, resolve_workspace_identity, same_workspace_dir, summarize_receipts,
 )
-from spool.spans import grep_lines_with_spans
+from spool.spans import (
+    DEFAULT_SPOOL_GREP_MAX_BYTES, MAX_SPOOL_SLICE_MAX_BYTES, SpoolBytePage, grep_lines_with_spans, utf8_slice_window,
+)
 
 SPOOL_ID_RE = re.compile(r"^sp_[0-9a-f]{12}$")
 _SCHEMA_VERSION = 2
@@ -179,11 +174,8 @@ _INDEX_KEYS = (
 
 def _extract_blob_identity(record: Mapping[str, Any]) -> tuple[int, int, int] | None:
     dev, ino, mtime_ns = record.get("blob_dev"), record.get("blob_ino"), record.get("blob_mtime_ns")
-    if (
-        isinstance(dev, int) and not isinstance(dev, bool)
-        and isinstance(ino, int) and not isinstance(ino, bool)
-        and isinstance(mtime_ns, int) and not isinstance(mtime_ns, bool)
-    ):
+    if (isinstance(dev, int) and not isinstance(dev, bool) and isinstance(ino, int)
+            and not isinstance(ino, bool) and isinstance(mtime_ns, int) and not isinstance(mtime_ns, bool)):
         return (int(dev), int(ino), int(mtime_ns))
     return None
 
@@ -229,17 +221,8 @@ def _ro_index_state(eff_dir: Path) -> tuple[dict[str, dict[str, Any]], dict[str,
 
 
 def _eval_followup(
-    sid: str,
-    kind: str,
-    eff_dir: Path,
-    mode: str,
-    ws_id: str,
-    canon_root: str,
-    sess_id: str,
-    s_l: int = 1,
-    e_l: int | None = None,
-    lim: int | None = None,
-    default_lim: int | None = None,
+    sid: str, kind: str, eff_dir: Path, mode: str, ws_id: str, canon_root: str, sess_id: str,
+    s_l: int = 1, e_l: int | None = None, lim: int | None = None, default_lim: int | None = None,
 ) -> dict[str, Any] | None:
     entries, _tombstones, idx_valid = _ro_index_state(eff_dir)
     ent = entries.get(sid)
@@ -262,12 +245,9 @@ def _eval_followup(
     if not full and kind != "grep" and req_lines is not None and req_lines > 200:
         full = total is not None and total > 0 and min(req_lines, max(0, total - max(1, s_l) + 1)) > max(200, 0.8 * total)
     return {
-        "spool_id": sid,
-        "kind": kind,
-        "recovery": "full" if full else "targeted",
+        "spool_id": sid, "kind": kind, "recovery": "full" if full else "targeted",
         "regret": ("confirmed" if kind == "direct_read" and req_lines is None else "suspected") if full else "none",
-        "evidence": "observed",
-        "requested_lines": req_lines,
+        "evidence": "observed", "requested_lines": req_lines,
     }
 
 
@@ -299,14 +279,9 @@ def _cli_int(tokens: list[str], flag: str) -> int | None:
 
 
 def classify_pre_tool_spool_followup(
-    tool_name: str,
-    tool_input: Mapping[str, Any],
-    *,
-    spool_dir: Path | None = None,
-    workspace_root: str | Path | None = None,
-    workspace_roots: Sequence[str] | None = None,
-    session_id: str | None = None,
-    isolation: str | None = None,
+    tool_name: str, tool_input: Mapping[str, Any], *, spool_dir: Path | None = None,
+    workspace_root: str | Path | None = None, workspace_roots: Sequence[str] | None = None,
+    session_id: str | None = None, isolation: str | None = None,
 ) -> dict[str, Any] | None:
     """Pure read-only PreToolUse classifier for spool slice/grep/direct-read follow-ups."""
     try:
@@ -491,6 +466,8 @@ def extract_tool_payload_text(harness: str, resp: Any, is_shell: bool) -> tuple[
     if isinstance(resp, (str, bytes)):
         return resp, ("bytes" if isinstance(resp, bytes) else "str")
     if isinstance(resp, Mapping):
+        if resp.get("structuredContent") is not None:
+            return None, None
         if harness == "cursor" and (any(resp.get(k) is True for k in ("redacted", "truncated", "is_truncated", "unavailable")) or has_tool_error_signal({}, resp)):
             return None, None
         if isinstance((content := resp.get("content")), list):
@@ -505,7 +482,7 @@ def extract_tool_payload_text(harness: str, resp: Any, is_shell: bool) -> tuple[
 def format_spooled_tool_output(harness: str, shape: str | None, raw_resp: Any, summary: str) -> Any:
     """Shape a spooled summary back into the harness's native tool-output structure."""
     if shape == "mcp_content" and isinstance(raw_resp, Mapping):
-        return {**{k: v for k, v in raw_resp.items() if k not in ("content", "structuredContent")}, "content": [{"type": "text", "text": summary}]}
+        return {**{k: v for k, v in raw_resp.items() if k != "content"}, "content": [{"type": "text", "text": summary}]}
     if harness == "cursor":
         if isinstance(raw_resp, Mapping) and shape in ("text", "output", "content", "stdout"):
             return {**raw_resp, str(shape): summary}
@@ -524,27 +501,61 @@ def byte_offset_for_line(lines: list[str], idx: int) -> int:
 
 def slice_verified_lines(
     lines: list[str], start_line: int, limit: int, end_line: int | None,
+    page: SpoolBytePage = SpoolBytePage(),
 ) -> tuple[dict[str, Any], tuple[int, int], tuple[int, int]]:
     """Compute bounded slice result fields and half-open `(line_span, byte_span)` purely."""
     total_lines, s_line = len(lines), max(1, int(start_line))
     e_clamped = min(total_lines, int(end_line) if end_line is not None else (s_line + max(1, int(limit)) - 1))
-    empty = total_lines == 0 or s_line > total_lines or e_clamped < s_line
-    sel = [] if empty else lines[s_line - 1 : e_clamped]
-    content = "\n".join(sel)
-    lspan = (0, 0) if empty else (s_line - 1, e_clamped)
-    bspan = (0, 0) if empty else ((sb := byte_offset_for_line(lines, s_line - 1)), sb + len(content.encode("utf-8")))
+    eff_offset, eff_max = max(0, int(page.byte_offset)), max(1, min(MAX_SPOOL_SLICE_MAX_BYTES, int(page.max_bytes)))
+
+    def _empty(trunc: bool) -> tuple[dict[str, Any], tuple[int, int], tuple[int, int]]:
+        return {
+            "start_line": s_line, "end_line": s_line - 1, "returned_lines": 0, "returned_bytes": 0,
+            "total_lines": total_lines, "byte_offset": eff_offset, "next_byte_offset": None,
+            "truncated": trunc, "content": "",
+        }, (0, 0), (0, 0)
+
+    if total_lines == 0 or s_line > total_lines or e_clamped < s_line:
+        return _empty(False)
+    line0_bytes = lines[s_line - 1].encode("utf-8")
+    if eff_offset >= len(line0_bytes) and (len(line0_bytes) > 0 or eff_offset > 0):
+        return _empty(s_line < total_lines)
+    actual_start_b, actual_end_b, chunk_b = utf8_slice_window(line0_bytes, eff_offset, eff_max)
+    sb = byte_offset_for_line(lines, s_line - 1)
+    if (len(line0_bytes) - actual_start_b) > eff_max:
+        ret_b, has_more = len(chunk_b), actual_end_b < len(line0_bytes)
+        fields = {
+            "start_line": s_line, "end_line": s_line, "returned_lines": 1, "returned_bytes": ret_b,
+            "total_lines": total_lines, "byte_offset": actual_start_b,
+            "next_byte_offset": actual_end_b if has_more else None,
+            "truncated": True if has_more else (s_line < total_lines), "content": chunk_b.decode("utf-8"),
+        }
+        return fields, (s_line - 1, s_line), (sb + actual_start_b, sb + actual_start_b + ret_b)
+    parts = [line0_bytes[actual_start_b:].decode("utf-8")]
+    cum_b, last_line, stopped_early = len(line0_bytes) - actual_start_b, s_line, False
+    for ln in range(s_line + 1, e_clamped + 1):
+        nxt = lines[ln - 1]
+        if cum_b + (add_b := 1 + len(nxt.encode("utf-8"))) > eff_max:
+            stopped_early = True
+            break
+        parts.append(nxt)
+        cum_b += add_b
+        last_line = ln
     fields = {
-        "start_line": s_line, "end_line": (s_line - 1 if empty else e_clamped), "returned_lines": len(sel),
-        "total_lines": total_lines, "truncated": (False if empty else e_clamped < total_lines), "content": content,
+        "start_line": s_line, "end_line": last_line, "returned_lines": last_line - s_line + 1,
+        "returned_bytes": cum_b, "total_lines": total_lines, "byte_offset": actual_start_b,
+        "next_byte_offset": None, "truncated": True if stopped_early else (e_clamped < total_lines),
+        "content": "\n".join(parts),
     }
-    return fields, lspan, bspan
+    return fields, (s_line - 1, last_line), (sb + actual_start_b, sb + actual_start_b + cum_b)
 
 
 def grep_verified_lines(
-    lines: list[str], rx: re.Pattern[str], max_matches: int, context_lines: int,
+    lines: list[str], rx: re.Pattern[str], max_matches: int, context_lines: int, *,
+    max_bytes: int = DEFAULT_SPOOL_GREP_MAX_BYTES,
 ) -> tuple[list[dict[str, Any]], bool, tuple[int, int], tuple[int, int]]:
     """Run bounded regex search on lines and return `(matches, truncated, line_span, byte_span)`."""
-    matches, truncated, metrics = grep_lines_with_spans(lines, rx, max_matches, context_lines)
+    matches, truncated, metrics = grep_lines_with_spans(lines, rx, max_matches, context_lines, max_bytes=max_bytes)
     return matches, truncated, metrics["line_span"], metrics["byte_span"]
 
 
@@ -574,6 +585,8 @@ def prepare_post_tool_spool_candidate(
     raw_resp = payload.get("tool_output") if harness == "cursor" else payload.get("tool_response", payload.get("tool_output"))
     if harness == "cursor":
         raw_resp = _decode_cursor_tool_output(raw_resp)
+    if isinstance(raw_resp, Mapping) and raw_resp.get("structuredContent") is not None:
+        return None
     eligible = is_shell or tool_name.startswith(("mcp__", "MCP:")) or tool_name == "call_mcp_tool"
     is_self = inner.rsplit("__", 1)[-1].rsplit(":", 1)[-1] in _SELF_MCP_LEAVES or (is_shell and bool(_SELF_CLI_RE.search(shell_cmd)))
     if not tool_name or tool_name in _SKIP_SPOOL_TOOLS or not eligible or is_self or has_tool_error_signal(payload, raw_resp):
@@ -609,7 +622,6 @@ def prune_evicted_tombstones(
 @dataclass(frozen=True)
 class GcEvictionPolicy:
     """Parameters and blob probes for planning locked spool GC evictions."""
-
     max_age: float
     max_entries: int
     max_bytes: int
@@ -621,11 +633,7 @@ class GcEvictionPolicy:
     max_corrupt_entries: int = 64
     probe_blob_identity: Callable[[str], tuple[int, int, int] | None] | None = None
 
-
-def plan_gc_evictions(
-    index: dict[str, Any],
-    policy: GcEvictionPolicy,
-) -> tuple[list[tuple[str, int, tuple[int, int, int] | None]], set[str], bool]:
+def plan_gc_evictions(index: dict[str, Any], policy: GcEvictionPolicy) -> tuple[list[tuple[str, int, tuple[int, int, int] | None]], set[str], bool]:
     """Plan corrupt marks, TTL/LRU evictions, and bounded tombstones inside the spool lock."""
     entries, tombstones, dirty, pruned_any = index["entries"], index.setdefault("tombstones", {}), False, False
     for s, ent in entries.items():
@@ -654,12 +662,8 @@ def plan_gc_evictions(
         if ident is None and policy.probe_blob_identity is not None:
             ident = policy.probe_blob_identity(sid)
         tomb: dict[str, Any] = {
-            "spool_id": sid,
-            "state": "evicting",
-            "reason": reason,
-            "evicted_at": policy.now_ts,
-            "workspace_id": str(ent.get("workspace_id") or ""),
-            "session_id": str(ent.get("session_id") or ""),
+            "spool_id": sid, "state": "evicting", "reason": reason, "evicted_at": policy.now_ts,
+            "workspace_id": str(ent.get("workspace_id") or ""), "session_id": str(ent.get("session_id") or ""),
             "total_bytes": max(0, int(ent.get("total_bytes") or 0)),
         }
         if isinstance(ent.get("canon_root"), str) and ent["canon_root"].strip():
@@ -671,11 +675,7 @@ def plan_gc_evictions(
         dirty, pruned_any = True, True
     if pruned_any:
         index["id_epoch"] = max(0, int(index.get("id_epoch") or 0)) + 1
-    evicting_targets = [
-        (sid, max(0, int(t.get("total_bytes") or 0)), _extract_blob_identity(t))
-        for sid, t in tombstones.items()
-        if t.get("state") == "evicting"
-    ]
+    evicting_targets = [(sid, max(0, int(t.get("total_bytes") or 0)), _extract_blob_identity(t)) for sid, t in tombstones.items() if t.get("state") == "evicting"]
     return evicting_targets, set(entries) | set(tombstones), dirty
 
 
@@ -694,18 +694,15 @@ def read_spool_index_readonly(idx_path: Path) -> tuple[dict[str, Any] | None, st
 def _num_f(d: Mapping[str, Any], k: str) -> float | None:
     return float(d[k]) if isinstance(d.get(k), (int, float)) and not isinstance(d.get(k), bool) else None
 
-
 def _num_i(d: Mapping[str, Any], k: str) -> int:
     return max(0, int(d[k])) if isinstance(d.get(k), int) and not isinstance(d.get(k), bool) else 0
-
 
 def inspect_spool_entry_readonly(spool_id: str, eff_dir: Path) -> dict[str, Any]:
     """Pure read-only inspection of one `spool_id` without locks, writes, warnings, or blob reads."""
     base: dict[str, Any] = {
         "spool_id": str(spool_id or ""), "found": False, "current_state": "unknown", "eviction_reason": None,
         "corrupt_reason": None, "created_at": None, "last_accessed_at": None, "evicted_at": None,
-        "corrupted_at": None, "total_bytes": 0, "total_lines": 0, "blob_present": False,
-        "workspace_id": "", "session_id": "",
+        "corrupted_at": None, "total_bytes": 0, "total_lines": 0, "blob_present": False, "workspace_id": "", "session_id": "",
     }
     idx_path = eff_dir / "spool_index.json"
     if check_unsafe_link(eff_dir) or (eff_dir.exists() and not eff_dir.is_dir()) or (eff_dir.is_dir() and check_unsafe_link(idx_path)):
@@ -731,10 +728,7 @@ def inspect_spool_entry_readonly(spool_id: str, eff_dir: Path) -> dict[str, Any]
         raw_st, ent_cr = str(ent.get("state") or "available"), ent.get("corrupt_reason")
         if raw_st == "corrupt" or (raw_st == "available" and (blob_unsafe or not blob_is_reg)):
             cur_st = "corrupt"
-            c_rsn: str | None = (
-                str(ent_cr) if isinstance(ent_cr, str) and ent_cr
-                else ("unsafe_path" if blob_unsafe else ("unexpectedly_missing" if not blob_is_reg else "corrupt"))
-            )
+            c_rsn: str | None = str(ent_cr) if isinstance(ent_cr, str) and ent_cr else ("unsafe_path" if blob_unsafe else ("unexpectedly_missing" if not blob_is_reg else "corrupt"))
         else:
             cur_st, c_rsn = ("available" if raw_st == "available" else "unknown"), None
         return {
@@ -750,15 +744,12 @@ def inspect_spool_entry_readonly(spool_id: str, eff_dir: Path) -> dict[str, Any]
             **base, "spool_id": spool_id, "found": True, "blob_present": blob_is_reg,
             "current_state": t_st if t_st in ("evicting", "evicted") else "evicted",
             "eviction_reason": str(tomb.get("reason") or "ttl_expired"), "evicted_at": _num_f(tomb, "evicted_at"),
-            "total_bytes": _num_i(tomb, "total_bytes"),
-            "workspace_id": str(tomb.get("workspace_id") or ""), "session_id": str(tomb.get("session_id") or ""),
+            "total_bytes": _num_i(tomb, "total_bytes"), "workspace_id": str(tomb.get("workspace_id") or ""), "session_id": str(tomb.get("session_id") or ""),
         }
     return base
 
-
 def inspect_spool_health_readonly(
-    eff_dir: Path, *, receipts_path: Path | None = None,
-    now_ts: float | None = None, ttl_seconds: float = 86_400.0,
+    eff_dir: Path, *, receipts_path: Path | None = None, now_ts: float | None = None, ttl_seconds: float = 86_400.0,
 ) -> dict[str, Any]:
     """Pure read-only spool health summary for `cg_status --doctor` (no locks/writes/warnings)."""
     rcpt_summary = summarize_receipts(receipts_path or receipts_path_for(eff_dir), now_ts=now_ts)
@@ -767,8 +758,7 @@ def inspect_spool_health_readonly(
         return {
             "spool_dir_exists": False, "entry_count": 0, "total_bytes": 0, "expired_count": 0,
             "orphan_count": 0, "eviction_count": 0, "receipts": rcpt_summary,
-            "delivery_verified": verified, "reliability_failures": rel_fail,
-            "summary_line": "0 entries, 0 B (dir absent)",
+            "delivery_verified": verified, "reliability_failures": rel_fail, "summary_line": "0 entries, 0 B (dir absent)",
         }
     ts = float(now_ts) if now_ts is not None else time.time()
     parsed, _ = read_spool_index_readonly(eff_dir / "spool_index.json")
@@ -778,17 +768,10 @@ def inspect_spool_health_readonly(
     expired = sum(1 for e in avail if (ts - float(e.get("last_accessed_at", e.get("created_at", 0.0)))) > ttl_seconds)
     evicted = len(tombstones)
     try:
-        orphans = sum(
-            1 for item in eff_dir.iterdir()
-            if (m := _BLOB_NAME_RE.fullmatch(item.name)) and m.group(1) not in entries
-            and not check_unsafe_link(item) and item.is_file()
-        )
+        orphans = sum(1 for item in eff_dir.iterdir() if (m := _BLOB_NAME_RE.fullmatch(item.name)) and m.group(1) not in entries and not check_unsafe_link(item) and item.is_file())
     except OSError:
         orphans = 0
-    summary_line = (
-        f"{len(avail)} entries, {total_b} B ({expired} expired, {orphans} orphans, "
-        f"{evicted} evicted, {verified} verified, {rel_fail} integrity failures)"
-    )
+    summary_line = f"{len(avail)} entries, {total_b} B ({expired} expired, {orphans} orphans, {evicted} evicted, {verified} verified, {rel_fail} integrity failures)"
     return {
         "spool_dir_exists": True, "entry_count": len(avail), "total_bytes": total_b, "expired_count": expired,
         "orphan_count": orphans, "eviction_count": evicted, "receipts": rcpt_summary,

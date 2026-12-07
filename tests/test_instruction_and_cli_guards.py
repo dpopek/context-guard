@@ -152,18 +152,19 @@ def test_antigravity_mutation_tools_and_claude_bash_no_rewrite(
 
 
 def test_cli_grep_single_quoted_exclusions_and_double_dash_runner_guard() -> None:
-    rewritten = rewrite_quiet_cli_flags("grep -rn pattern src/")
+    assert rewrite_quiet_cli_flags("grep -rn pattern src/") is None
+    rewritten = rewrite_quiet_cli_flags("grep -rn pattern src/", include_scope_filters=True)
     assert rewritten is not None
     assert "'--exclude=*.min.js'" in rewritten
     assert "'--exclude=*.min.css'" in rewritten
     assert "'--exclude=*.map'" in rewritten
     assert "'--exclude=package-lock.json'" in rewritten
-    assert rewrite_quiet_cli_flags(rewritten) is None
+    assert rewrite_quiet_cli_flags(rewritten, include_scope_filters=True) is None
 
     # Explicit --include, --exclude, or lockfile target skips file exclusions
-    inc_rewritten = rewrite_quiet_cli_flags("grep -rn --include='*.min.js' pat src/")
+    inc_rewritten = rewrite_quiet_cli_flags("grep -rn --include='*.min.js' pat src/", include_scope_filters=True)
     assert inc_rewritten is not None and "'--exclude=*.min.js'" not in inc_rewritten
-    lock_rewritten = rewrite_quiet_cli_flags("grep -rn lodash package-lock.json")
+    lock_rewritten = rewrite_quiet_cli_flags("grep -rn lodash package-lock.json", include_scope_filters=True)
     assert lock_rewritten is not None and "'--exclude=package-lock.json'" not in lock_rewritten
 
     # "--" separator prevents appending runner flags

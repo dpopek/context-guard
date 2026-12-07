@@ -290,7 +290,7 @@ def test_antigravity_cold_hint_replaces_soft_reminder_but_not_hard_stop(tmp_path
     soft = _messages(_ag(tmp_path / "soft", [_planner(5, SOFT_CONTEXT_TOKENS, AG_TS)], base + 31 * 60))
     assert len(soft) == 1 and soft[0].startswith("CONTEXT-GUARD COLD CACHE:")
     hard = _messages(_ag(tmp_path / "hard", [_planner(5, HARD_CONTEXT_TOKENS, AG_TS)], base + 31 * 60))
-    assert len(hard) == 1 and "AUTO-COMPACT HARD STOP" in hard[0]
+    assert len(hard) == 1 and "AUTO-COMPACT HIGH-WATERMARK WARNING" in hard[0]
 
 
 def test_antigravity_no_hint_for_subagent_missing_timestamp_or_after_checkpoint(tmp_path: Path) -> None:
@@ -401,7 +401,7 @@ def test_pre_invocation_profiles_200k_fast_1m_and_model_churn(tmp_path: Path) ->
     w_soft = _messages(_ag(tmp_path / "w200_soft", [_m_planner(1, 145_000, "claude-sonnet-4-6")], base))
     assert len(w_soft) == 1 and "AUTO-COMPACT SENSOR" in w_soft[0]
     w_hard = _messages(_ag(tmp_path / "w200_hard", [_m_planner(1, 180_000, "claude-sonnet-4-6")], base))
-    assert len(w_hard) == 1 and "AUTO-COMPACT HARD STOP" in w_hard[0] and "(175k tokens / 1024 KB)" in w_hard[0]
+    assert len(w_hard) == 1 and "AUTO-COMPACT HIGH-WATERMARK WARNING" in w_hard[0] and "(175k tokens / 1024 KB)" in w_hard[0]
     sub_head = json.dumps({"step_index": 0, "type": "USER_INPUT", "content": "<SYSTEM_MESSAGE>task</SYSTEM_MESSAGE>"})
     w_sub = _messages(_ag(tmp_path / "w200_sub", [sub_head, _m_planner(1, 180_000, "claude-sonnet-4-6")], base))
     assert len(w_sub) == 1 and "SUBAGENT CONTEXT CEILING" in w_sub[0]
@@ -412,7 +412,7 @@ def test_pre_invocation_profiles_200k_fast_1m_and_model_churn(tmp_path: Path) ->
     f_soft = _messages(_ag(tmp_path / "fast_soft", [_m_planner(1, 265_000, "gemini-flash-worker-agy", AG_TS)], base + 60))
     assert len(f_soft) == 1 and "AUTO-COMPACT SENSOR" in f_soft[0]
     f_hard = _messages(_ag(tmp_path / "fast_hard", [_m_planner(1, 405_000, "gemini-flash-worker-agy", AG_TS)], base + 60))
-    assert len(f_hard) == 1 and "AUTO-COMPACT HARD STOP" in f_hard[0] and "(400k tokens / 1024 KB)" in f_hard[0]
+    assert len(f_hard) == 1 and "AUTO-COMPACT HIGH-WATERMARK WARNING" in f_hard[0] and "(400k tokens / 1024 KB)" in f_hard[0]
 
     # model_churn persists at 150k soft until CHECKPOINT resets post_cp_models and post_cp_model_churn
     churn_tr = tmp_path / "churn" / "transcript.jsonl"
@@ -456,13 +456,13 @@ def test_antigravity_1m_display_names_ui_switch_and_post_cp_reset(tmp_path: Path
     sd_1m.mkdir(parents=True)
     tr_1m.write_text("\n".join([_ui(1, "Claude Opus 4.6 (1M)"), _pr(2, 185_000)]) + "\n", encoding="utf-8")
     m_1m = _messages(handle_pre_invocation({"conversationId": "o1m", "initialNumSteps": 3, "transcriptPath": str(tr_1m)}, state_dir=str(sd_1m), now=base))
-    assert len(m_1m) == 1 and "AUTO-COMPACT SENSOR" in m_1m[0] and "HARD STOP" not in m_1m[0]
+    assert len(m_1m) == 1 and "AUTO-COMPACT SENSOR" in m_1m[0] and "HIGH-WATERMARK WARNING" not in m_1m[0]
     tr_b1m = tmp_path / "b1m" / "transcript.jsonl"
     sd_b1m = tmp_path / "b1m" / "state"
     sd_b1m.mkdir(parents=True)
     tr_b1m.write_text(_pr(1, 185_000, "claude-opus-4-6[1m]") + "\n", encoding="utf-8")
     m_b1m = _messages(handle_pre_invocation({"conversationId": "b1m", "initialNumSteps": 2, "transcriptPath": str(tr_b1m)}, state_dir=str(sd_b1m), now=base))
-    assert len(m_b1m) == 1 and "AUTO-COMPACT SENSOR" in m_b1m[0] and "HARD STOP" not in m_b1m[0]
+    assert len(m_b1m) == 1 and "AUTO-COMPACT SENSOR" in m_b1m[0] and "HIGH-WATERMARK WARNING" not in m_b1m[0]
 
     # 2. "GPT 4o" display slug resolves window_200k (hard 175k).
     tr_4o = tmp_path / "gpt4o" / "transcript.jsonl"
@@ -470,7 +470,7 @@ def test_antigravity_1m_display_names_ui_switch_and_post_cp_reset(tmp_path: Path
     sd_4o.mkdir(parents=True)
     tr_4o.write_text("\n".join([_ui(1, "GPT 4o"), _pr(2, 180_000)]) + "\n", encoding="utf-8")
     m_4o = _messages(handle_pre_invocation({"conversationId": "g4o", "initialNumSteps": 3, "transcriptPath": str(tr_4o)}, state_dir=str(sd_4o), now=base))
-    assert len(m_4o) == 1 and "AUTO-COMPACT HARD STOP" in m_4o[0] and "(175k tokens / 1024 KB)" in m_4o[0]
+    assert len(m_4o) == 1 and "AUTO-COMPACT HIGH-WATERMARK WARNING" in m_4o[0] and "(175k tokens / 1024 KB)" in m_4o[0]
 
     def _pm(obj: dict[str, Any]) -> Any:
         m = parse_antigravity_step_metrics(obj)

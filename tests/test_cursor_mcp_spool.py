@@ -47,7 +47,7 @@ def _run_cursor_spool(
 
 
 def test_cursor_mcp_json_stringified_call_tool_result_spools_and_recovers(tmp_path: Path) -> None:
-    """Decode JSON-stringified MCP CallToolResult, omit stale structuredContent, and recover via slice."""
+    """Decode JSON-stringified MCP CallToolResult without structuredContent and recover via slice."""
     repo = _repo(tmp_path, "call_res")
     spool_dir = tmp_path / "spool"
     big = _make_lines(220, prefix="mcp")
@@ -55,7 +55,7 @@ def test_cursor_mcp_json_stringified_call_tool_result_spools_and_recovers(tmp_pa
         {
             "content": [{"type": "text", "text": big}],
             "isError": False,
-            "structuredContent": {"rows": 999},
+            "structuredContent": None,
         }
     )
 
@@ -74,7 +74,7 @@ def test_cursor_mcp_json_stringified_call_tool_result_spools_and_recovers(tmp_pa
     out = resp["updated_mcp_tool_output"]
     assert isinstance(out, dict)
     assert out["isError"] is False
-    assert "structuredContent" not in out
+    assert out["structuredContent"] is None
     assert isinstance(out["content"], list) and len(out["content"]) == 1
     block = out["content"][0]
     assert block["type"] == "text"
@@ -215,10 +215,19 @@ def test_cursor_extract_format_helpers_and_claude_truncation_parity(tmp_path: Pa
         "mcp_content",
     )
 
+    assert extract_tool_payload_text("cursor", json.dumps({"content": [{"type": "text", "text": big}], "structuredContent": {"k": 1}}), False) == (
+        None,
+        None,
+    )
+    assert extract_tool_payload_text("claude", {"content": [{"type": "text", "text": big}], "structuredContent": {"k": 1}}, False) == (
+        None,
+        None,
+    )
+
     mcp_out = format_spooled_tool_output(
         "cursor", "mcp_content", {"content": [{"type": "text", "text": "x"}], "isError": False, "structuredContent": {"k": 1}}, "sum"
     )
-    assert mcp_out == {"isError": False, "content": [{"type": "text", "text": "sum"}]}
+    assert mcp_out == {"isError": False, "structuredContent": {"k": 1}, "content": [{"type": "text", "text": "sum"}]}
     assert format_spooled_tool_output("cursor", "output", {"output": "x", "extra": 2}, "sum") == {
         "output": "sum",
         "extra": 2,
@@ -279,7 +288,6 @@ def test_end_to_end_handle_post_tool_use_cursor_mcp_json_spool_and_slice(
                 {
                     "content": [{"type": "text", "text": big}],
                     "isError": False,
-                    "structuredContent": {"count": 220},
                 }
             ),
             "cwd": str(repo),
@@ -290,7 +298,6 @@ def test_end_to_end_handle_post_tool_use_cursor_mcp_json_spool_and_slice(
     out = res["updated_mcp_tool_output"]
     assert isinstance(out, dict)
     assert out["isError"] is False
-    assert "structuredContent" not in out
     summary_text = out["content"][0]["text"]
     assert summary_text.startswith("[CONTEXT-GUARD OUTPUT SPOOL:")
     sid = next(tok for tok in summary_text.split() if tok.startswith("sp_"))
@@ -298,6 +305,27 @@ def test_end_to_end_handle_post_tool_use_cursor_mcp_json_spool_and_slice(
     sliced = slice_spool(sid, start_line=1, limit=250, workspace_root=repo, spool_dir=spool_dir)
     assert sliced["ok"] is True
     assert sliced["content"] + "\n" == big
+
+    structured_res = handle_post_tool_use(
+        "cursor",
+        {
+            "hook_event_name": "PostToolUse",
+            "session_id": "cur-e2e",
+            "call_id": "call-e2e-structured",
+            "tool_name": "MCP:analytics:query",
+            "tool_input": {"sql": "select 2"},
+            "tool_output": json.dumps(
+                {
+                    "content": [{"type": "text", "text": big}],
+                    "isError": False,
+                    "structuredContent": {"count": 220},
+                }
+            ),
+            "cwd": str(repo),
+        },
+        state_dir=str(state_dir),
+    )
+    assert structured_res == {}
 
     err_res = handle_post_tool_use(
         "cursor",
@@ -367,3 +395,93 @@ def test_antigravity_cursor_shell_formats_step_advance_subagent_and_tmp_floor(
     handle_post_tool_use("cursor", {"hook_event_name": "PostToolUse", "session_id": "sess-floor", "call_id": "cf-1", "tool_name": "MCP:analytics:query", "tool_input": {"sql": "qf"}, "tool_output": json.dumps({"content": [{"type": "text", "text": big}], "isError": False}), "cwd": str(repo)}, state_dir=str(fresh_sd))
     fresh_st = json.loads((fresh_sd / ".context_guard_state.json").read_text(encoding="utf-8"))
     assert fresh_st["auto_step_seq"] >= 15
+
+
+def test_mcp_structured_content_bypass_claude_and_cursor_active_and_shadow(tmp_path: Path) -> None:
+    """Bypass MCP responses with non-None structuredContent in both active and shadow modes for Claude and Cursor."""
+    repo = _repo(tmp_path, "sc_bypass")
+    spool_dir = tmp_path / "sc_spool"
+    big = _make_lines(220, prefix="sc")
+
+    for sc_val in ({"rows": [1, 2]}, {}, False, 0):
+        claude_pay = {
+            "tool_name": "mcp__analytics__query",
+            "tool_input": {"sql": "select 1"},
+            "tool_response": {"content": [{"type": "text", "text": big}], "structuredContent": sc_val},
+            "cwd": str(repo),
+        }
+        cursor_dict_pay = {
+            "tool_name": "MCP:analytics:query",
+            "tool_input": {"sql": "select 1"},
+            "tool_output": {"content": [{"type": "text", "text": big}], "structuredContent": sc_val},
+            "cwd": str(repo),
+        }
+        cursor_json_pay = {
+            "tool_name": "MCP:analytics:query",
+            "tool_input": {"sql": "select 1"},
+            "tool_output": json.dumps({"content": [{"type": "text", "text": big}], "structuredContent": sc_val}),
+            "cwd": str(repo),
+        }
+        for harness, pay in (("claude", claude_pay), ("cursor", cursor_dict_pay), ("cursor", cursor_json_pay)):
+            assert prepare_post_tool_spool_candidate(harness, pay) is None
+            assert prepare_post_tool_spool_candidate(harness, pay, raw_text=big) is None
+            for mode in ("active", "shadow"):
+                dec, meta = spool_post_tool_output(
+                    harness,
+                    pay,
+                    mode=mode,
+                    session_id="sc-sess",
+                    call_id=f"c-{harness}-{mode}",
+                    spool_dir=spool_dir,
+                    now_ts=1_000.0,
+                )
+                assert dec is None and meta is None
+                dec_raw, meta_raw = spool_post_tool_output(
+                    harness,
+                    pay,
+                    mode=mode,
+                    session_id="sc-sess",
+                    call_id=f"c-{harness}-{mode}-raw",
+                    raw_text=big,
+                    spool_dir=spool_dir,
+                    now_ts=1_001.0,
+                )
+                assert dec_raw is None and meta_raw is None
+    assert not spool_dir.exists()
+
+
+def test_spool_post_tool_output_antigravity_workspace_paths_fallback(tmp_path: Path) -> None:
+    """Resolve Antigravity workspacePaths when workspace_roots is None and cwd is empty."""
+    repo = _repo(tmp_path, "ag_ws")
+    spool_dir = tmp_path / "ag_spool"
+    big = _make_lines(220, prefix="ag")
+    payload: dict[str, Any] = {
+        "tool_name": "mcp__demo__dump",
+        "tool_input": {"q": "all"},
+        "tool_response": [{"type": "text", "text": big}],
+        "cwd": "",
+        "workspacePaths": [str(repo)],
+    }
+    dec_sh, meta_sh = spool_post_tool_output(
+        "claude",
+        payload,
+        mode="shadow",
+        session_id="ag-s1",
+        call_id="ag-c1",
+        spool_dir=spool_dir,
+        now_ts=2_000.0,
+    )
+    assert dec_sh is None and meta_sh is not None and meta_sh["workspace_id"].startswith("ws_")
+    dec_act, meta_act = spool_post_tool_output(
+        "claude",
+        payload,
+        mode="active",
+        session_id="ag-s1",
+        call_id="ag-c2",
+        spool_dir=spool_dir,
+        now_ts=2_001.0,
+    )
+    assert dec_act is not None and meta_act is not None
+    assert meta_act["workspace_id"] == meta_sh["workspace_id"]
+    recovered = slice_spool(meta_act["spool_id"], start_line=1, limit=250, workspace_root=repo, spool_dir=spool_dir)
+    assert recovered["ok"] is True and recovered["content"] + "\n" == big

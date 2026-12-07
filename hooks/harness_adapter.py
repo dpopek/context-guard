@@ -7,7 +7,7 @@ from pathlib import Path
 from typing import Any, Literal, Mapping, Sequence
 
 from core.contracts import SpoolDecision
-from core.platform_io import resolve_path_with_roots, safe_finite_int, warn
+from core.platform_io import extract_workspace_roots, resolve_path_with_roots, safe_finite_int, warn
 from hooks.file_io import count_file_lines_streaming
 from policies.api import HARNESS_OUTPUT_CAPABILITIES, RuntimeCapabilities
 
@@ -120,7 +120,7 @@ def detect_harness(payload: dict[str, Any], cli_harness: str | None = None, env:
     for h in harnesses:
         if cli_harness == h:
             return h
-    if any(k in payload for k in ("toolCall", "stepIdx", "artifactDirectoryPath")) or "tool_name" not in payload:
+    if any(k in payload for k in ("toolCall", "stepIdx", "artifactDirectoryPath", "workspacePaths")) or "tool_name" not in payload:
         return "antigravity"
     tr = str(payload.get("transcript_path") or payload.get("transcriptPath") or "")
     for needle, h in (("codex", "codex"), ("cursor", "cursor"), ("claude", "claude")):
@@ -178,13 +178,12 @@ def normalize_pre_tool_payload(
 ) -> NormalizedToolCall:
     """Normalize an incoming PreToolUse JSON payload into a canonical representation."""
     harness = detect_harness(payload, cli_harness=cli_harness, env=env)
-    raw_wr = payload.get("workspace_roots")
-    ws_roots = tuple(r.strip() for r in raw_wr if isinstance(r, str) and r.strip()) if isinstance(raw_wr, (list, tuple)) else ()
+    ws_roots = extract_workspace_roots(payload)
     if harness == "antigravity":
         tc = raw if isinstance((raw := payload.get("toolCall")), dict) else {}
         raw_tool = str(tc.get("name") or "")
         orig_args = dict(raw_a) if isinstance((raw_a := tc.get("args")), dict) else {}
-        cwd = _clean_cwd(payload.get("cwd")) or (ws_roots[0] if ws_roots else None)
+        cwd = _clean_cwd(payload.get("cwd")) or (_clean_cwd(ws_roots[0]) if ws_roots else None)
         art_dir = _clean_str(payload.get("artifactDirectoryPath"))
         ag_args = dict(orig_args)
         for pf in ("Path", "TargetFile", "AbsolutePath"):
@@ -207,7 +206,7 @@ def normalize_pre_tool_payload(
     raw_tool, raw_in = str(payload.get("tool_name") or ""), payload.get("tool_input")
     orig_in: dict[str, Any] = dict(raw_in) if isinstance(raw_in, dict) else ({"patch": raw_in} if isinstance(raw_in, str) else {})
     sess_id = _first_str(payload, "session_id", "conversation_id", "conversationId") or "default"
-    cwd = _clean_cwd(payload.get("cwd")) or _clean_cwd(orig_in.get("working_directory")) or (ws_roots[0] if ws_roots else None)
+    cwd = _clean_cwd(payload.get("cwd")) or _clean_cwd(orig_in.get("working_directory")) or (_clean_cwd(ws_roots[0]) if ws_roots else None)
     step_idx = safe_finite_int(payload.get("stepIdx"), default=0)
     raw_pm = payload.get("permission_mode")
     perm_mode = _clean_str(raw_pm if raw_pm not in (None, "") else payload.get("permissionMode"))

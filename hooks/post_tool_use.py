@@ -10,7 +10,7 @@ from typing import Any, Mapping, Sequence
 sys.path[:0] = [r] if (r := str(Path(__file__).resolve().parent.parent)) not in sys.path else []
 
 from core.contracts import HARNESS_CAPABILITIES, resolve_read_confirm_policy  # noqa: E402 -- sys.path setup precedes local imports
-from core.platform_io import resolve_path_with_roots, warn  # noqa: E402 -- sys.path setup precedes local imports
+from core.platform_io import extract_workspace_roots, resolve_path_with_roots, warn  # noqa: E402 -- sys.path setup precedes local imports
 from core.shell_lexer import extract_shell_write_targets  # noqa: E402 -- sys.path setup precedes local imports
 from hooks import config, file_io, harness_adapter, model_identity, policy_engine, read_planner  # noqa: E402 -- sys.path setup precedes local imports
 from hooks import session_lifecycle, shell_parser, state_store, telemetry, telemetry_core  # noqa: E402 -- sys.path setup precedes local imports
@@ -129,7 +129,6 @@ def _is_redacted_output(val: Any) -> bool:
 def _clean_cwd(raw: Any) -> str | None:
     return raw.strip() if isinstance(raw, str) and raw.strip() not in ("", "/", "\\") else None
 
-
 def _candidate_paths_from_payload(payload: dict[str, Any], cwd: str | None, ws_roots: Sequence[str] = ()) -> tuple[str, ...]:
     srcs = [v for k in ("tool_input", "tool_response") if isinstance((v := payload.get(k)), dict)]
     if isinstance((tc := payload.get("toolCall")), dict) and isinstance(tc.get("args"), dict): srcs.append(tc["args"])
@@ -234,7 +233,6 @@ class _PostCtx:
     ws_roots: tuple[str, ...]
     step_hint: int
 
-
 def _apply_read_confirmation(ctx: _PostCtx, payload: dict[str, Any], cfg: dict[str, Any], *, eff_event: str) -> list[tuple[str, str, int, tuple[tuple[int, int], ...]]]:
     if not state_store.state_file_in(ctx.sdir).is_file(): return []
     min_tier, is_shadow = (1 if resolve_read_confirm_policy(cfg, ctx.harness) == "bounded" else 2), ((cfg.get("optimizers") or {}).get("range_trim") == "shadow")
@@ -242,7 +240,7 @@ def _apply_read_confirmation(ctx: _PostCtx, payload: dict[str, Any], cfg: dict[s
              else ([payload] if eff_event == "PostToolUseFailure" or _tool_name(payload) in _READ_TOOLS else []))
     if not items: return []
     credits, shadow_reads, trims = [], [], []
-    cwd = _clean_cwd(payload.get("cwd")) or (ctx.ws_roots[0] if ctx.ws_roots else None)
+    cwd = _clean_cwd(payload.get("cwd")) or (_clean_cwd(ctx.ws_roots[0]) if ctx.ws_roots else None)
     is_batch, is_fail = eff_event == "PostToolBatch", eff_event == "PostToolUseFailure"
     with state_store.locked_state(ctx.sdir) as txn:
         files_map, state_mod = txn.state.setdefault("files", {}), str(txn.state.get("model") or "unknown")
@@ -285,7 +283,7 @@ def _apply_read_confirmation(ctx: _PostCtx, payload: dict[str, Any], cfg: dict[s
 
 def _extract_mutation_targets(payload: dict[str, Any], ws_roots: Sequence[str] = ()) -> list[str]:
     tn = _tool_name(payload)
-    cwd = _clean_cwd(payload.get("cwd")) or (ws_roots[0] if ws_roots else None)
+    cwd = _clean_cwd(payload.get("cwd")) or (_clean_cwd(ws_roots[0]) if ws_roots else None)
     targets = list(_candidate_paths_from_payload(payload, cwd, ws_roots))
     if tn in ("apply_patch", "ApplyPatch"):
         src = payload.get("tool_input")
@@ -304,7 +302,7 @@ def _apply_mutation_invalidation(ctx: _PostCtx, payload: dict[str, Any], *, edit
 
 def _batch_items(payload: dict[str, Any]) -> list[dict[str, Any]]:
     if not isinstance((raw_c := payload.get("tool_calls")), list): return []
-    inherited: dict[str, Any] = {k: payload[k] for k in ("cwd", "session_id", "conversation_id", "conversationId", "workspace_roots") if k in payload}
+    inherited: dict[str, Any] = {k: payload[k] for k in ("cwd", "session_id", "conversation_id", "conversationId", "workspace_roots", "workspacePaths") if k in payload}
     return [{**inherited, **item} for item in raw_c if isinstance(item, dict)]
 
 def _run_post_hook_for_item(harness: str, item: dict[str, Any], cfg: dict[str, Any], sdir: Path, *, is_failure: bool) -> None:
@@ -368,7 +366,7 @@ def _track_shell_writes_locked(state: dict[str, Any], w_targets: tuple[str, ...]
 
 def _apply_shell_post_telemetry(ctx: _PostCtx, item: dict[str, Any], sc: ShellCall, *, has_pending_cli: bool) -> None:
     item_cid, has_state = _extract_item_call_id(item), state_store.state_file_in(ctx.sdir).is_file()
-    item_cwd = _clean_cwd(item.get("cwd")) or (ctx.ws_roots[0] if ctx.ws_roots else None)
+    item_cwd = _clean_cwd(item.get("cwd")) or (_clean_cwd(ctx.ws_roots[0]) if ctx.ws_roots else None)
     w_pairs = () if sc.outcome == "fail" or not sc.command else extract_shell_write_targets(sc.command, cwd=item_cwd, workspace_roots=ctx.ws_roots)
     w_targets = tuple(dict.fromkeys(p for p, _ in w_pairs))
     popped: dict[str, Any] | None = None
@@ -431,7 +429,7 @@ def handle_post_tool_use(harness: str, payload: dict[str, Any], stats_path: Path
         sess_id = str(payload.get("session_id") or payload.get("conversation_id") or payload.get("conversationId") or "default")
         outcomes_sess_id, cid = state_store.outcomes_session_id(payload, sess_id), _extract_item_call_id(payload)
         out_mode, eff_spool_dir = str((cfg.get("optimizers") or {}).get("output_spool") or "off"), spool_store.resolve_spool_dir(str(sdir) if state_dir is not None else None)
-        ws_roots = tuple(str(r) for r in raw_wr) if isinstance((raw_wr := payload.get("workspace_roots")), (list, tuple)) else ()
+        ws_roots = extract_workspace_roots(payload)
         snap = state_store.read_state_snapshot(sdir) if state_store.state_file_in(sdir).is_file() else {}
         spool_resp, spool_meta = {}, None
         if ev == "PostToolUse" and out_mode in ("active", "shadow"):

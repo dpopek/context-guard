@@ -493,7 +493,7 @@ def _has_opt(tokens: Sequence[str], exact: tuple[str, ...], prefixes: tuple[str,
     return any(t in exact or (prefixes and t.startswith(prefixes)) for t in tokens)
 
 
-def rewrite_standard_cli_flags(command_line: str) -> str | None:
+def rewrite_standard_cli_flags(command_line: str, *, include_scope_filters: bool = False) -> str | None:
     """Append lossless output-trimming flags to single-statement CLI commands when safe."""
     if not isinstance(command_line, str) or not command_line.strip():
         return None
@@ -507,7 +507,7 @@ def rewrite_standard_cli_flags(command_line: str) -> str | None:
     if not (tokens := tokenize_shell_segment(body, os_name=os.name)):
         return None
     pfx = f"{cd_prefix}{env_prefix}"
-    if (grep_rw := _rewrite_grep_cmd(body)) is not None:
+    if include_scope_filters and (grep_rw := _rewrite_grep_cmd(body)) is not None:
         return f"{pfx}{grep_rw}"
     if "--" in tokens:
         return None
@@ -517,7 +517,7 @@ def rewrite_standard_cli_flags(command_line: str) -> str | None:
         while i + 1 < len(tokens) and tokens[i] == "-C":
             i += 2
         suffix = "-sb" if i == len(tokens) - 1 and tokens[i] == "status" else ""
-    elif b0 == "find":
+    elif include_scope_filters and b0 == "find":
         return f"{pfx}{rw}" if (rw := _rewrite_find_cmd(body, tokens)) else None
     elif _PYTEST_SINGLE_CMD_RE.match(body) and not _has_opt(tokens, ("--quiet", "--verbose"), ("--tb", "--verbosity")) and not any(re.fullmatch(r"-[a-zA-Z]*[qv][a-zA-Z]*", t) for t in tokens):
         suffix = "-q --tb=short --no-header"
@@ -525,12 +525,12 @@ def rewrite_standard_cli_flags(command_line: str) -> str | None:
         suffix = "-q"
     elif _VITEST_SINGLE_CMD_RE.match(body) and not re.search(r"(?:^|\s)(?:--silent|--reporter)(?:\s|$|=)", body) and not _has_opt(tokens[1:], ("-h", "--help")):
         suffix = "--reporter=dot"
-    elif b0 == "tree" and not _has_opt(tokens[1:], ("--gitignore", "-h", "--help", "--version"), ("-I",)) and not any(_FIND_EXCLUDED_DIRS.intersection(t.replace("\\", "/").split("/")) for t in tokens[1:] if not t.startswith("-")):
+    elif include_scope_filters and b0 == "tree" and not _has_opt(tokens[1:], ("--gitignore", "-h", "--help", "--version"), ("-I",)) and not any(_FIND_EXCLUDED_DIRS.intersection(t.replace("\\", "/").split("/")) for t in tokens[1:] if not t.startswith("-")):
         suffix = "-I '.git|node_modules|__pycache__|.venv'"
     elif (pip_off := 4 if b0.startswith("python") and tokens[1:4] == ["-m", "pip", "install"] else (3 if b0 == "uv" and tokens[1:3] == ["pip", "install"] else (2 if b0 in ("pip", "pip3") and tokens[1:2] == ["install"] else -1))) >= 0 and len(tokens) > pip_off and not _has_opt(tokens[pip_off:], ("--quiet", "--verbose", "--dry-run", "-h", "--help")) and not any(re.fullmatch(r"-[qv]+", t) for t in tokens[pip_off:]):
         suffix = "-q"
-    elif b0 == "npm" and tokens[1:2] in (["install"], ["ci"]) and not _has_opt(tokens[2:], ("--no-fund", "--fund", "--no-audit", "--audit", "--silent", "-s", "--json", "-h", "--help"), ("--loglevel",)):
-        suffix = "--no-fund --no-audit"
+    elif b0 == "npm" and tokens[1:2] in (["install"], ["ci"]) and not _has_opt(tokens[2:], ("--no-fund", "--fund", "--silent", "-s", "--json", "-h", "--help"), ("--loglevel",)):
+        suffix = "--no-fund"
     elif (r_idx := 2 if b0 in ("uv", "poetry", "pdm", "pipenv") and tokens[1:2] == ["run"] and len(tokens) > 2 and normalize_cmd_basename(tokens[2]) == "ruff" else (0 if b0 == "ruff" else -1)) >= 0 and tokens[r_idx + 1 : r_idx + 2] == ["check"] and not _has_opt(tokens[r_idx + 2 :], ("--output-format", "-q", "--quiet", "-s", "--silent", "-v", "--verbose", "--diff", "--show-files", "-h", "--help"), ("--output-format=",)):
         suffix = "--output-format concise"
     elif (b0 == "tsc" or (b0 in ("npx", "bunx") and tokens[1:2] == ["tsc"]) or (b0 == "pnpm" and (tokens[1:2] == ["tsc"] or tokens[1:3] == ["exec", "tsc"]))) and not _has_opt(tokens[1:], ("--pretty", "-h", "--help", "-v", "--version", "--showConfig", "--listFilesOnly"), ("--pretty=",)):

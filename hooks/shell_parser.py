@@ -208,8 +208,8 @@ def cli_rewrite_rule_for(orig_cmd: str, rewritten_cmd: str) -> str:
     return "other"
 
 
-def rewrite_quiet_cli_flags(command_line: str, *, enable_atlassian_twg: bool = False) -> str | None:
-    """Append output-trimming flags to single-statement test runners, CLI tools, git status, or recursive grep."""
+def rewrite_quiet_cli_flags(command_line: str, *, enable_atlassian_twg: bool = False, include_scope_filters: bool = False) -> str | None:
+    """Append output-trimming flags to single-statement test runners, CLI tools, git status, or scoped search."""
     _, remainder = split_leading_cd_prefix(command_line.strip())
     stripped = remainder.strip()
     if any(op in unquoted_text(stripped) for op in (*_SHELL_CHAIN_OPERATORS, "&", *_SHELL_REDIRECTION_OPERATORS)):
@@ -219,7 +219,7 @@ def rewrite_quiet_cli_flags(command_line: str, *, enable_atlassian_twg: bool = F
 
         if (twg_rewritten := rewrite_twg_cli_command(command_line)) is not None:
             return twg_rewritten
-    return rewrite_standard_cli_flags(command_line)
+    return rewrite_standard_cli_flags(command_line, include_scope_filters=include_scope_filters)
 
 
 def command_uses_rtk(command_line: str) -> bool:

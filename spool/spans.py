@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from dataclasses import dataclass
 from datetime import datetime
 import hashlib
 import json
@@ -28,6 +29,18 @@ _SELF_CLI_RE = re.compile(r"(?<![A-Za-z0-9_-])(?:cg-spool(?:\.(?:exe|cmd|bat))?|
 _EXIT_LINE_RE = re.compile(r"(?:^|\n)Exit code (-?\d+)\s*$")
 _TRANSCRIPT_TAIL_BYTES = 65_536
 _PENDING_META_KEYS = ("p_cid", "p_rec", "p_reg", "p_step")
+DEFAULT_SPOOL_SLICE_MAX_BYTES: int = 32_768
+MAX_SPOOL_SLICE_MAX_BYTES: int = 262_144
+DEFAULT_SPOOL_GREP_MAX_BYTES: int = 32_768
+DEFAULT_SPOOL_GREP_LINE_BYTES: int = 4_096
+
+
+@dataclass(frozen=True)
+class SpoolBytePage:
+    """Intra-line byte offset and response byte cap for `slice_verified_lines`."""
+
+    byte_offset: int = 0
+    max_bytes: int = DEFAULT_SPOOL_SLICE_MAX_BYTES
 
 if sys.platform == "win32":
     _O_FLAGS = os.O_BINARY
@@ -37,11 +50,7 @@ else:
 
 def merge_spans(spans: Sequence[tuple[int, int]]) -> list[tuple[int, int]]:
     """Sort and merge overlapping or adjacent half-open spans without bridging gaps."""
-    norm = sorted(
-        (max(0, int(s)), max(0, int(e)))
-        for s, e in spans
-        if int(e) > max(0, int(s))
-    )
+    norm = sorted((max(0, int(s)), max(0, int(e))) for s, e in spans if int(e) > max(0, int(s)))
     if not norm:
         return []
     merged: list[tuple[int, int]] = [norm[0]]
@@ -60,16 +69,13 @@ def interval_union_bytes(spans: Sequence[tuple[int, int]]) -> int:
 
 
 def _line_byte_offsets(lines: Sequence[str]) -> tuple[list[int], list[int]]:
-    offsets: list[int] = []
-    lengths: list[int] = []
-    cur = 0
+    offsets, lengths, cur = [], [], 0  # type: tuple[list[int], list[int], int]
     for line_text in lines:
         offsets.append(cur)
         blen = len(line_text.encode("utf-8"))
         lengths.append(blen)
         cur += blen + 1
     return offsets, lengths
-
 
 def _line_span_bytes(offsets: Sequence[int], lengths: Sequence[int], start: int, end: int) -> tuple[int, int]:
     return (offsets[start], offsets[end - 1] + lengths[end - 1])
@@ -78,29 +84,16 @@ def _line_span_bytes(offsets: Sequence[int], lengths: Sequence[int], start: int,
 def compute_grep_span_metrics(lines: Sequence[str], match_windows: Sequence[tuple[int, int]]) -> dict[str, Any]:
     """Compute disjoint merged spans, envelope spans, unique bytes, and repeated context bytes."""
     n_lines = len(lines)
-    valid = [
-        (max(0, int(s)), min(n_lines, int(e)))
-        for s, e in match_windows
-        if min(n_lines, int(e)) > max(0, int(s))
-    ]
+    valid = [(max(0, int(s)), min(n_lines, int(e))) for s, e in match_windows if min(n_lines, int(e)) > max(0, int(s))]
     if not valid:
-        return {
-            "merged_line_spans": [],
-            "merged_byte_spans": [],
-            "line_span": (0, 0),
-            "byte_span": (0, 0),
-            "unique_bytes": 0,
-            "repeated_context_bytes": 0,
-        }
+        return {"merged_line_spans": [], "merged_byte_spans": [], "line_span": (0, 0), "byte_span": (0, 0), "unique_bytes": 0, "repeated_context_bytes": 0}
     offsets, lengths = _line_byte_offsets(lines)
     win_byte_spans = [_line_span_bytes(offsets, lengths, s, e) for s, e in valid]
-    raw_window_bytes = sum(e - s for s, e in win_byte_spans)
-    unique_win_bytes = interval_union_bytes(win_byte_spans)
+    raw_window_bytes, unique_win_bytes = sum(e - s for s, e in win_byte_spans), interval_union_bytes(win_byte_spans)
     merged_line_spans = merge_spans(valid)
     merged_byte_spans = [_line_span_bytes(offsets, lengths, s, e) for s, e in merged_line_spans]
     return {
-        "merged_line_spans": merged_line_spans,
-        "merged_byte_spans": merged_byte_spans,
+        "merged_line_spans": merged_line_spans, "merged_byte_spans": merged_byte_spans,
         "line_span": (merged_line_spans[0][0], merged_line_spans[-1][1]),
         "byte_span": (merged_byte_spans[0][0], merged_byte_spans[-1][1]),
         "unique_bytes": interval_union_bytes(merged_byte_spans),
@@ -108,32 +101,134 @@ def compute_grep_span_metrics(lines: Sequence[str], match_windows: Sequence[tupl
     }
 
 
+def utf8_slice_window(raw: bytes, start_byte: int, max_bytes: int) -> tuple[int, int, bytes]:
+    """Return `(actual_start, actual_end, slice_bytes)` on UTF-8 boundaries, advancing >= 1 codepoint."""
+    n = len(raw)
+    if n == 0:
+        return 0, 0, b""
+    eff_start = max(0, int(start_byte))
+    if eff_start >= n:
+        return n, n, b""
+    actual_start = eff_start
+    while actual_start > 0 and (raw[actual_start] & 0xC0) == 0x80:
+        actual_start -= 1
+    target_end = min(n, actual_start + max(1, int(max_bytes)))
+    if target_end >= n:
+        actual_end = n
+    else:
+        actual_end = target_end
+        while actual_end > actual_start and (raw[actual_end] & 0xC0) == 0x80:
+            actual_end -= 1
+        if actual_end <= actual_start:
+            actual_end = min(n, actual_start + 1)
+            while actual_end < n and (raw[actual_end] & 0xC0) == 0x80:
+                actual_end += 1
+    return actual_start, actual_end, raw[actual_start:actual_end]
+
+
+def utf8_clip_line(line_text: str, max_bytes: int, match_start: int = 0, match_end: int = 0) -> tuple[str, bool]:
+    """Clip `line_text` around char span `[match_start, match_end)` within `max_bytes` UTF-8 bytes."""
+    raw, eff_max = line_text.encode("utf-8"), max(1, int(max_bytes))
+    if len(raw) <= eff_max:
+        return line_text, False
+    n = len(raw)
+    s_idx = max(0, int(match_start))
+    e_idx = max(s_idx, int(match_end))
+    ms = len(line_text[:s_idx].encode("utf-8"))
+    me = ms + len(line_text[s_idx:e_idx].encode("utf-8"))
+    add_dots = eff_max > 12
+    budget = (eff_max - 6) if add_dots else eff_max
+    if (me - ms) >= budget:
+        cand_start = ms
+    else:
+        cand_start = max(0, ms - (budget - (me - ms)) // 2)
+        if cand_start + budget > n:
+            cand_start = max(0, n - budget)
+    ws, we, chunk = utf8_slice_window(raw, cand_start, budget)
+    prefix = "..." if (add_dots and ws > 0) else ""
+    suffix = "..." if (add_dots and we < n) else ""
+    return f"{prefix}{chunk.decode('utf-8')}{suffix}", True
+
+
+def _clip_ctx_seq(raw_seq: Sequence[str], eff_line_bytes: int) -> tuple[list[str], bool, int]:
+    out: list[str] = []
+    clipped, total_b = False, 0
+    for raw_c in raw_seq:
+        cc, was_c = utf8_clip_line(raw_c, eff_line_bytes)
+        out.append(cc)
+        clipped = clipped or was_c
+        total_b += len(cc.encode("utf-8"))
+    return out, clipped, total_b
+
+
+def _pack_ctx_line(raw_line: str, dst: list[str], eff_line_bytes: int, rem: int) -> tuple[int, bool]:
+    """Append clipped context line within remaining byte budget; return `(rem, clipped)`."""
+    cc, was_c = utf8_clip_line(raw_line, eff_line_bytes)
+    if (cb := len(cc.encode("utf-8"))) <= rem:
+        dst.append(cc)
+        return rem - cb, was_c
+    if rem >= 16:
+        cc2, _ = utf8_clip_line(raw_line, rem)
+        if len(cc2.encode("utf-8")) <= rem:
+            dst.append(cc2)
+    return 0, True
+
+
+def _pack_first_match_ctx(
+    lines: Sequence[str], idx: int, eff_ctx: int, eff_line_bytes: int, rem: int,
+) -> tuple[list[str], list[str], bool, int]:
+    before_rev, after, ctx_clipped = [], [], False  # type: tuple[list[str], list[str], bool]
+    for dist in range(1, eff_ctx + 1):
+        for target_idx, dst in ((idx - dist, before_rev), (idx + dist, after)):
+            if not (0 <= target_idx < len(lines)):
+                continue
+            rem, was_c = _pack_ctx_line(lines[target_idx], dst, eff_line_bytes, rem)
+            ctx_clipped = ctx_clipped or was_c
+            if rem == 0:
+                break
+        if rem == 0:
+            break
+    before = list(reversed(before_rev))
+    total_b = sum(len(x.encode("utf-8")) for x in before) + sum(len(x.encode("utf-8")) for x in after)
+    return before, after, ctx_clipped, total_b
+
+
 def grep_lines_with_spans(
-    lines: Sequence[str],
-    rx: re.Pattern[str],
-    max_matches: int,
-    context_lines: int,
+    lines: Sequence[str], rx: re.Pattern[str], max_matches: int, context_lines: int, *,
+    max_bytes: int = DEFAULT_SPOOL_GREP_MAX_BYTES,
 ) -> tuple[list[dict[str, Any]], bool, dict[str, Any]]:
     """Run bounded regex search on lines and return `(matches, truncated, span_metrics)`."""
-    eff_max = max(1, min(200, int(max_matches)))
-    eff_ctx = max(0, min(10, int(context_lines)))
-    truncated = False
-    matches: list[dict[str, Any]] = []
-    windows: list[tuple[int, int]] = []
+    eff_max, eff_ctx = max(1, min(200, int(max_matches))), max(0, min(10, int(context_lines)))
+    eff_max_bytes = max(1, min(MAX_SPOOL_SLICE_MAX_BYTES, int(max_bytes)))
+    eff_line_bytes = max(1, min(eff_max_bytes, DEFAULT_SPOOL_GREP_LINE_BYTES))
+    truncated, used_bytes, matches, windows = False, 0, [], []  # type: tuple[bool, int, list[dict[str, Any]], list[tuple[int, int]]]
     for idx, line_text in enumerate(lines):
-        if not rx.search(line_text):
+        if (m := rx.search(line_text)) is None:
             continue
         if len(matches) >= eff_max:
             truncated = True
             break
-        b_start, a_end = max(0, idx - eff_ctx), min(len(lines), idx + 1 + eff_ctx)
-        windows.append((b_start, a_end))
-        matches.append({
-            "line": idx + 1,
-            "text": line_text,
-            "before": list(lines[b_start:idx]) if eff_ctx else [],
-            "after": list(lines[idx + 1 : a_end]) if eff_ctx else [],
-        })
+        clipped_line, line_clipped = utf8_clip_line(line_text, eff_line_bytes, m.start(), m.end())
+        line_b = len(clipped_line.encode("utf-8"))
+        if matches and used_bytes + line_b > eff_max_bytes:
+            truncated = True
+            break
+        if not matches:
+            before, after, ctx_clipped, ctx_b = _pack_first_match_ctx(lines, idx, eff_ctx, eff_line_bytes, max(0, eff_max_bytes - line_b))
+            w_start, w_end = idx - len(before), idx + 1 + len(after)
+        else:
+            w_start, w_end = max(0, idx - eff_ctx), min(len(lines), idx + 1 + eff_ctx)
+            before, b_clip, bb = _clip_ctx_seq(lines[w_start:idx], eff_line_bytes) if eff_ctx else ([], False, 0)
+            after, a_clip, ab = _clip_ctx_seq(lines[idx + 1 : w_end], eff_line_bytes) if eff_ctx else ([], False, 0)
+            ctx_clipped, ctx_b = (b_clip or a_clip), (bb + ab)
+            if used_bytes + line_b + ctx_b > eff_max_bytes:
+                truncated = True
+                break
+        if line_clipped or ctx_clipped:
+            truncated = True
+        used_bytes += line_b + ctx_b
+        windows.append((w_start, w_end))
+        matches.append({"line": idx + 1, "text": clipped_line, "before": before, "after": after})
     return matches, truncated, compute_grep_span_metrics(lines, windows)
 
 
@@ -145,9 +240,7 @@ def _normalize_span_list(raw: Any) -> list[tuple[int, int]] | None:
         if not isinstance(item, (list, tuple)) or len(item) != 2:
             return None
         s, e = item[0], item[1]
-        if isinstance(s, bool) or not isinstance(s, int) or isinstance(e, bool) or not isinstance(e, int):
-            return None
-        if s < 0 or e < s:
+        if isinstance(s, bool) or not isinstance(s, int) or isinstance(e, bool) or not isinstance(e, int) or s < 0 or e < s:
             return None
         out.append((int(s), int(e)))
     return out
@@ -160,8 +253,7 @@ def extract_optional_receipt_fields(row: Mapping[str, Any]) -> dict[str, Any]:
         if span_key in row and (parsed := _normalize_span_list(row.get(span_key))) is not None:
             extra[span_key] = parsed
     for int_key in ("recovered_context_bytes", "blob_bytes"):
-        val = row.get(int_key)
-        if isinstance(val, int) and not isinstance(val, bool) and val >= 0:
+        if isinstance((val := row.get(int_key)), int) and not isinstance(val, bool) and val >= 0:
             extra[int_key] = int(val)
     if isinstance((b_sha := row.get("blob_sha256")), str) and b_sha:
         extra["blob_sha256"] = b_sha
@@ -175,12 +267,8 @@ def measure_raw_source_bytes(raw_text: str | bytes) -> tuple[str, int] | None:
             decoded = raw_text.decode("utf-8", errors="strict")
         except UnicodeDecodeError:
             return None
-        if "\x00" in decoded:
-            return None
-        return hashlib.sha256(raw_text).hexdigest(), len(raw_text)
-    if isinstance(raw_text, str):
-        if "\x00" in raw_text:
-            return None
+        return None if "\x00" in decoded else (hashlib.sha256(raw_text).hexdigest(), len(raw_text))
+    if isinstance(raw_text, str) and "\x00" not in raw_text:
         try:
             encoded = raw_text.encode("utf-8", errors="strict")
         except UnicodeEncodeError:
@@ -194,11 +282,8 @@ def _read_regular_tail_bytes(path: Path, max_bytes: int) -> tuple[bytes | None, 
         return None, False
     try:
         l_st = os.lstat(str(path))
-    except OSError:
-        return None, False
-    if not stat.S_ISREG(l_st.st_mode) or l_st.st_size <= 0:
-        return None, False
-    try:
+        if not stat.S_ISREG(l_st.st_mode) or l_st.st_size <= 0:
+            return None, False
         fd = os.open(str(path), os.O_RDONLY | _O_FLAGS)
     except OSError:
         return None, False
@@ -209,8 +294,7 @@ def _read_regular_tail_bytes(path: Path, max_bytes: int) -> tuple[bytes | None, 
                 return None, False
             if (l_st.st_ino != 0 or f_st.st_ino != 0) and (f_st.st_dev, f_st.st_ino) != (l_st.st_dev, l_st.st_ino):
                 return None, False
-            trimmed = int(f_st.st_size) > max_bytes
-            if trimmed:
+            if (trimmed := int(f_st.st_size) > max_bytes):
                 fh.seek(int(f_st.st_size) - max_bytes)
             return fh.read(max_bytes), trimmed
     except OSError:
@@ -261,16 +345,14 @@ def _verified_transcript_token(raw_path: str) -> str | None:
 def resolve_verified_turn_key(payload: Mapping[str, Any], snap: Mapping[str, Any], sess_id: str) -> tuple[str, str]:
     """Resolve `(turn_correlation, turn_key)` strictly from verified native or transcript evidence."""
     clean_sess = str(sess_id or "default")
-    rs = payload.get("stepIdx")
-    if isinstance(rs, int) and not isinstance(rs, bool) and rs > 0:
+    if isinstance((rs := payload.get("stepIdx")), int) and not isinstance(rs, bool) and rs > 0:
         return "harness_native", f"{clean_sess}:step:{rs}"
     tid_raw = payload.get("turn_id") if payload.get("turn_id") is not None else payload.get("turnId")
     if isinstance(tid_raw, str) and tid_raw.strip():
         return "harness_native", f"{clean_sess}:turn:{' '.join(tid_raw.split())[:128]}"
     if isinstance(tid_raw, int) and not isinstance(tid_raw, bool) and tid_raw > 0:
         return "harness_native", f"{clean_sess}:turn:{tid_raw}"
-    lsi = snap.get("last_step_index")
-    if isinstance(lsi, int) and not isinstance(lsi, bool) and lsi >= 0:
+    if isinstance((lsi := snap.get("last_step_index")), int) and not isinstance(lsi, bool) and lsi >= 0:
         return "transcript_derived", f"{clean_sess}:transcript_step:{lsi}"
     p_tr = payload.get("transcript_path") if isinstance(payload.get("transcript_path"), str) else payload.get("transcriptPath")
     tr_cand = p_tr if (isinstance(p_tr, str) and p_tr.strip()) else snap.get("transcript_path")
@@ -312,8 +394,7 @@ def extract_recovery_spool_id(payload: Mapping[str, Any]) -> str:
 
 
 def _text_signals_spool_failure(text: str) -> bool:
-    stripped = text.strip()
-    if not stripped:
+    if not (stripped := text.strip()):
         return False
     if stripped.startswith("{"):
         try:
@@ -325,28 +406,20 @@ def _text_signals_spool_failure(text: str) -> bool:
     if (m := _EXIT_LINE_RE.search(stripped)) and int(m.group(1)) != 0:
         return True
     low = stripped.lower()
-    return low.startswith("error:") or any(
-        tok in low for tok in ("spool_corrupt", "integrity_mismatch", "unexpectedly_missing", "spool_evicted")
-    )
+    return low.startswith("error:") or any(tok in low for tok in ("spool_corrupt", "integrity_mismatch", "unexpectedly_missing", "spool_evicted"))
 
 
 def _response_indicates_failure(raw_resp: Any) -> bool:
     if isinstance(raw_resp, str):
         return _text_signals_spool_failure(raw_resp)
     if isinstance(raw_resp, list):
-        return any(
-            isinstance(blk, Mapping) and isinstance(blk.get("text"), str) and _text_signals_spool_failure(blk["text"])
-            for blk in raw_resp
-        )
+        return any(isinstance(b, Mapping) and isinstance(b.get("text"), str) and _text_signals_spool_failure(b["text"]) for b in raw_resp)
     if not isinstance(raw_resp, Mapping):
         return False
-    if raw_resp.get("isError") is True or raw_resp.get("is_error") is True or raw_resp.get("ok") is False:
-        return True
-    if raw_resp.get("error"):
+    if raw_resp.get("isError") is True or raw_resp.get("is_error") is True or raw_resp.get("ok") is False or raw_resp.get("error"):
         return True
     for ck in ("exit_code", "exitCode", "returncode"):
-        code = raw_resp.get(ck)
-        if isinstance(code, int) and not isinstance(code, bool) and code != 0:
+        if isinstance((code := raw_resp.get(ck)), int) and not isinstance(code, bool) and code != 0:
             return True
     if isinstance((content := raw_resp.get("content")), list) and _response_indicates_failure(content):
         return True
@@ -364,12 +437,7 @@ def _receipt_tail_has_failure(rcpt_path: Path, call_id: str, spool_id: str) -> b
             row = json.loads(ln) if ln.strip() else None
         except (ValueError, TypeError):
             continue
-        if (
-            isinstance(row, Mapping)
-            and row.get("event_type") == "spool_integrity_failure"
-            and row.get("call_id") == call_id
-            and (not spool_id or row.get("spool_id") == spool_id)
-        ):
+        if isinstance(row, Mapping) and row.get("event_type") == "spool_integrity_failure" and row.get("call_id") == call_id and (not spool_id or row.get("spool_id") == spool_id):
             return True
     return False
 
@@ -392,15 +460,12 @@ def has_spool_integrity_failure(spool_id: str, call_id: str, spool_dir: Path) ->
     """Return True when `spool_id` is unsafe, missing, corrupt/evicted, or recorded an integrity failure."""
     if not _SPOOL_ID_RE.fullmatch(spool_id):
         return False
-    if check_unsafe_link(spool_dir) or not spool_dir.is_dir():
-        return True
     blob_path = spool_dir / f"{spool_id}.txt"
-    if check_unsafe_link(blob_path) or not blob_path.is_file():
+    if check_unsafe_link(spool_dir) or not spool_dir.is_dir() or check_unsafe_link(blob_path) or not blob_path.is_file():
         return True
     if _index_marks_unavailable(spool_dir / "spool_index.json", spool_id):
         return True
     return bool(call_id and _receipt_tail_has_failure(spool_dir / "receipts.jsonl", call_id, spool_id))
-
 
 def _extract_payload_call_id(payload: Mapping[str, Any]) -> str:
     raw_tc = payload.get("toolCall")
@@ -410,12 +475,8 @@ def _extract_payload_call_id(payload: Mapping[str, Any]) -> str:
             return v.strip()
     return str(tc.get("id") or tc.get("callId") or "").strip()
 
-
 def classify_post_tool_recovery_outcome(
-    harness: str,
-    payload: Mapping[str, Any],
-    event_name: str = "PostToolUse",
-    spool_dir: Path | None = None,
+    harness: str, payload: Mapping[str, Any], event_name: str = "PostToolUse", spool_dir: Path | None = None,
 ) -> tuple[bool, str]:
     """Classify `(succeeded, spool_id)` for PostToolUse / PostToolUseFailure recovery resolution."""
     sid = extract_recovery_spool_id(payload)
@@ -427,20 +488,13 @@ def classify_post_tool_recovery_outcome(
             raw_resp = json.loads(raw_resp)
         except (ValueError, TypeError):
             pass
-    if _response_indicates_failure(raw_resp):
-        return False, sid
-    cid = _extract_payload_call_id(payload)
-    if spool_dir is not None and sid and has_spool_integrity_failure(sid, cid, spool_dir):
+    if _response_indicates_failure(raw_resp) or (spool_dir is not None and sid and has_spool_integrity_failure(sid, _extract_payload_call_id(payload), spool_dir)):
         return False, sid
     return True, sid
 
 
 def select_spool_win_key(
-    open_wins: Mapping[str, Any],
-    session_id: str,
-    spool_id: str,
-    step_idx: int | None = None,
-    call_id: str = "",
+    open_wins: Mapping[str, Any], session_id: str, spool_id: str, step_idx: int | None = None, call_id: str = "",
 ) -> str | None:
     """Pick at most one matching open `output_spool` window key for follow-up or resolution."""
     cands: list[tuple[tuple[int, int, int], str]] = []
@@ -495,17 +549,14 @@ def parse_ts_seconds(timestamp: str | None) -> float | None:
     except ValueError:
         return None
 
-
 def is_strictly_after_ts(created: Mapping[str, Any], rotated_at: str | None) -> bool:
     """Return True when `created` timestamp is strictly later than `rotated_at`."""
     if (rot_ep := parse_ts_seconds(rotated_at)) is None:
         return False
-    c_ms = created.get("ts_ms")
-    if isinstance(c_ms, int) and not isinstance(c_ms, bool) and c_ms > 0:
+    if isinstance((c_ms := created.get("ts_ms")), int) and not isinstance(c_ms, bool) and c_ms > 0:
         return (c_ms / 1000.0) > rot_ep
     c_ep = parse_ts_seconds(created.get("timestamp"))
     return c_ep is not None and c_ep > rot_ep
-
 
 def recovery_byte_spans(row: Mapping[str, Any]) -> Sequence[tuple[int, int]]:
     """Return detailed `recovered_byte_spans` when present, else legacy `(byte_span,)`."""
@@ -514,17 +565,11 @@ def recovery_byte_spans(row: Mapping[str, Any]) -> Sequence[tuple[int, int]]:
     bs = row.get("byte_span")
     return ((int(bs[0]), int(bs[1])),) if isinstance(bs, (list, tuple)) and len(bs) == 2 else ()
 
-
 def filter_lifecycle_events(
-    source_rows: Sequence[Any],
-    spool_id: str | None,
-    window_seconds: float | None,
-    eff_now: float,
+    source_rows: Sequence[Any], spool_id: str | None, window_seconds: float | None, eff_now: float,
 ) -> tuple[list[Any], dict[str, list[Any]]]:
     """Filter receipt rows by spool_id and time window while deduplicating non-empty event_id."""
-    seen_ids: set[str] = set()
-    deduped: list[Any] = []
-    by_sid: dict[str, list[Any]] = {}
+    seen_ids, deduped, by_sid = set(), [], {}  # type: tuple[set[str], list[Any], dict[str, list[Any]]]
     for row in source_rows:
         if spool_id is not None and row["spool_id"] != spool_id:
             continue
@@ -534,8 +579,7 @@ def filter_lifecycle_events(
                 ep = float(row["ts_ms"]) / 1000.0
             if ep is None or (eff_now - ep) > window_seconds:
                 continue
-        eid = row["event_id"]
-        if eid:
+        if (eid := row["event_id"]):
             if eid in seen_ids:
                 continue
             seen_ids.add(eid)
@@ -565,24 +609,14 @@ def should_close_outcome_window(w: Mapping[str, Any], current_step: int | None, 
     return not (wm.get("p_rec") and current_step == int(w.get("expires_step", 0)) and int(wm.get("p_step") or 0) >= current_step)
 
 
-def pop_spool_followup_in_state(
-    open_wins: dict[str, Any],
-    session_id: str,
-    spool_id: str,
-    step_idx: int,
-) -> str | None:
+def pop_spool_followup_in_state(open_wins: dict[str, Any], session_id: str, spool_id: str, step_idx: int) -> str | None:
     """Pop at most one matching open `output_spool` window and return its row key."""
     if (wk := select_spool_win_key(open_wins, session_id, spool_id, step_idx)) is None:
         return None
     return str(open_wins.pop(wk)["key"])
 
 
-def mark_spool_followup_request_in_state(
-    open_wins: dict[str, Any],
-    session_id: str,
-    spool_id: str,
-    req: Mapping[str, Any],
-) -> bool:
+def mark_spool_followup_request_in_state(open_wins: dict[str, Any], session_id: str, spool_id: str, req: Mapping[str, Any]) -> bool:
     """Attach pending follow-up request metadata to one open `output_spool` window."""
     raw_step = req.get("step_idx")
     step_val = int(raw_step) if isinstance(raw_step, int) and not isinstance(raw_step, bool) else None
@@ -594,48 +628,36 @@ def mark_spool_followup_request_in_state(
 
 class SpoolWindowResolution(NamedTuple):
     """Resolved or cleared `output_spool` window state and credit-reversal metadata."""
-
     win_key: str
     recovery: str
     regret: str
     saved_bytes: int = 0
     harness: str = ""
 
-
 def spool_window_reversal_meta(win: Mapping[str, Any]) -> tuple[int, str]:
     """Extract `(saved_bytes, harness)` from an `output_spool` window mapping."""
-    raw_wm = win.get("meta")
-    wm: Mapping[str, Any] = raw_wm if isinstance(raw_wm, Mapping) else {}
-    raw_sb = wm.get("saved_bytes")
-    saved_bytes = int(raw_sb) if isinstance(raw_sb, int) and not isinstance(raw_sb, bool) and raw_sb > 0 else 0
-    raw_h = wm.get("harness")
-    harness = raw_h.strip() if isinstance(raw_h, str) and raw_h.strip() else (str(win.get("key") or "").split("|", 1)[0] or "unknown")
+    wm: Mapping[str, Any] = raw_wm if isinstance((raw_wm := win.get("meta")), Mapping) else {}
+    saved_bytes = int(raw_sb) if isinstance((raw_sb := wm.get("saved_bytes")), int) and not isinstance(raw_sb, bool) and raw_sb > 0 else 0
+    harness = raw_h.strip() if isinstance((raw_h := wm.get("harness")), str) and raw_h.strip() else (str(win.get("key") or "").split("|", 1)[0] or "unknown")
     return saved_bytes, harness
-
 
 def resolve_spool_window_in_state(
     open_wins: dict[str, Any], session_id: str, call_id: str, succeeded: bool, spool_id: str = "",
 ) -> SpoolWindowResolution | None:
     """Resolve or clear one pending `output_spool` window; returns `SpoolWindowResolution` on change."""
-    cands = open_wins if call_id else {
-        k: v for k, v in open_wins.items()
-        if isinstance(v, Mapping) and isinstance((m := v.get("meta")), Mapping) and "p_rec" in m and not m.get("p_cid")
-    }
+    cands = open_wins if call_id else {k: v for k, v in open_wins.items() if isinstance(v, Mapping) and isinstance((m := v.get("meta")), Mapping) and "p_rec" in m and not m.get("p_cid")}
     if (wk := select_spool_win_key(cands, session_id, spool_id, None, call_id)) is None:
         return None
     if succeeded:
         w = open_wins.pop(wk)
-        raw_wm = w.get("meta")
-        wm: Mapping[str, Any] = raw_wm if isinstance(raw_wm, Mapping) else {}
+        wm: Mapping[str, Any] = raw_wm if isinstance((raw_wm := w.get("meta")), Mapping) else {}
         saved_bytes, harness = spool_window_reversal_meta(w)
         return SpoolWindowResolution(str(w["key"]), str(wm.get("p_rec") or "targeted"), str(wm.get("p_reg") or "none"), saved_bytes, harness)
     return SpoolWindowResolution("", "", "", 0, "") if clear_pending_followup_meta(open_wins[wk]) else None
 
-
 def nni_int(val: Any) -> int:
     """Coerce `val` to a non-negative integer."""
     return max(0, coerce_int(val))
-
 
 def _imap(raw: Any) -> dict[str, int]:
     return {k: nni_int(v) for k, v in raw.items() if isinstance(k, str)} if isinstance(raw, Mapping) else {}
@@ -643,10 +665,7 @@ def _imap(raw: Any) -> dict[str, int]:
 
 def default_outcome_row() -> dict[str, Any]:
     """Return a clean initialized Schema v4 per-key outcomes row."""
-    return {
-        "total": 0, "applied": 0, "weighted_turns": 0.0, "archived_weighted_turns": 0.0,
-        **{d: {k: 0 for k in ks} for d, ks in OUTCOMES_DIM_KEYS},
-    }
+    return {"total": 0, "applied": 0, "weighted_turns": 0.0, "archived_weighted_turns": 0.0, **{d: {k: 0 for k in ks} for d, ks in OUTCOMES_DIM_KEYS}}
 
 
 def default_outcomes_dict() -> dict[str, Any]:
@@ -691,13 +710,11 @@ def clean_trimmed_spans(raw: Any) -> list[list[int]]:
     """Normalize up to 8 valid 1-based inclusive `[start, end]` trimmed line spans."""
     if not isinstance(raw, (list, tuple)):
         return []
-    out: list[list[int]] = []
-    for it in raw:
-        if (isinstance(it, (list, tuple)) and len(it) >= 2
-                and isinstance(it[0], int) and not isinstance(it[0], bool)
-                and isinstance(it[1], int) and not isinstance(it[1], bool) and 0 < it[0] <= it[1]):
-            out.append([int(it[0]), int(it[1])])
-    return out[:8]
+    return [
+        [int(it[0]), int(it[1])] for it in raw
+        if (isinstance(it, (list, tuple)) and len(it) >= 2 and isinstance(it[0], int) and not isinstance(it[0], bool)
+            and isinstance(it[1], int) and not isinstance(it[1], bool) and 0 < it[0] <= it[1])
+    ][:8]
 
 
 def clean_outcome_meta(meta: Any) -> dict[str, Any]:
@@ -732,10 +749,7 @@ def normalise_outcomes_ledger(raw: Any) -> dict[str, Any]:
         return base
     for sk, evs in rs.items() if isinstance((rs := raw.get("step_ledger")), dict) else ():
         if isinstance(sk, str) and ":" in sk and isinstance(evs, list):
-            if d := {
-                e: {"event_id": e, "key": k} for it in evs
-                if isinstance(it, dict) and isinstance((e := it.get("event_id")), str) and e and isinstance((k := it.get("key")), str)
-            }:
+            if (d := {e: {"event_id": e, "key": k} for it in evs if isinstance(it, dict) and isinstance((e := it.get("event_id")), str) and e and isinstance((k := it.get("key")), str)}):
                 base["step_ledger"][sk] = list(d.values())
     base["archived_max_step_by_session"] = {s: v for s, v in _imap(raw.get("archived_max_step_by_session")).items() if v > 0}
     if isinstance((ak := raw.get("archived_step_keys")), list):
@@ -743,9 +757,7 @@ def normalise_outcomes_ledger(raw: Any) -> dict[str, Any]:
     if isinstance((ow := raw.get("open_windows")), dict):
         for wk, wv in ow.items():
             if isinstance(wk, str) and isinstance(wv, dict) and (p := OutcomeWindow.from_dict(wv, legacy_key=wk)):
-                base["open_windows"][wk] = OutcomeWindow(
-                    p.session_id, p.key, p.target_path, p.kind, p.step_idx, p.expires_step, clean_outcome_meta(p.meta)
-                ).to_dict()
+                base["open_windows"][wk] = OutcomeWindow(p.session_id, p.key, p.target_path, p.kind, p.step_idx, p.expires_step, clean_outcome_meta(p.meta)).to_dict()
     for bn in ("unattributed_anon", "late_unattributed"):
         if isinstance((rb := raw.get(bn)), Mapping):
             base[bn] = {"total": nni_int(rb.get("total")), "by_key": _imap(rb.get("by_key"))}
@@ -754,11 +766,7 @@ def normalise_outcomes_ledger(raw: Any) -> dict[str, Any]:
     return base
 
 
-def evict_step_ledger(
-    state: dict[str, Any],
-    max_entries: int = STEP_LEDGER_MAX_ENTRIES,
-    max_archived_keys: int = ARCHIVED_STEP_KEYS_MAX,
-) -> None:
+def evict_step_ledger(state: dict[str, Any], max_entries: int = STEP_LEDGER_MAX_ENTRIES, max_archived_keys: int = ARCHIVED_STEP_KEYS_MAX) -> None:
     """Evict oldest step-ledger entries while archiving fractional weights and max step watermarks."""
     steps, ak = state["step_ledger"], state["archived_step_keys"]
     while len(steps) > max_entries:

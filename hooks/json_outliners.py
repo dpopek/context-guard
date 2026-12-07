@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import importlib
 import json
 import os
 import re
@@ -13,7 +14,6 @@ from core.contracts import (
     MAX_FORMAT_JSON_BYTES, MAX_OUTLINE_FILE_BYTES, PendingUnwrapWrite, PreparedOutline,
     finalize_outline_text, materialize_unwrap_write,
 )
-from hooks.outline import OUTLINE_EXTENSIONS, extract_outline_symbols
 
 AUTO_OUTLINE_LINE_THRESHOLD = 150
 MCP_OUTPUT_OUTLINE_MIN_BYTES = 16 * 1024  # 16 KB minimum before inspecting MCP output.txt
@@ -75,8 +75,9 @@ def prepare_mcp_step_outline(file_path: Path, st_size: int) -> PreparedOutline |
                     target_path = file_path.parent / safe_name
                     pending = PendingUnwrapWrite(target_path=target_path, content=content)
                     header = f"# {raw_name.strip()} ({total_lines} LOC, unwrapped at {os.path.realpath(str(target_path))})"
-                    if inner_ext in OUTLINE_EXTENSIONS:
-                        symbols = extract_outline_symbols(content, inner_ext)
+                    outline_mod = importlib.import_module("hooks.outline")
+                    if inner_ext in outline_mod.OUTLINE_EXTENSIONS:
+                        symbols = outline_mod.extract_outline_symbols(content, inner_ext)
                         if any(not s.lstrip().startswith(NON_SYMBOL_OUTLINE_PREFIXES) for s in symbols):
                             return PreparedOutline(total_lines, f"{header}\n" + "\n".join(symbols), target_path, pending)
                     preview = [f"  L{idx + 1}: {line[:200]}" for idx, line in enumerate(lines[:15])]

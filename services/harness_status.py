@@ -8,6 +8,7 @@ from collections.abc import Mapping, Sequence
 from pathlib import Path
 from typing import Any
 
+from core.contracts import resolve_read_confirm_policy
 from spool.mcp_server import is_cursor_spool_mcp_configured
 
 DEFAULT_CLAUDE_SETTINGS = Path.home() / ".claude" / "settings.json"
@@ -334,6 +335,131 @@ def format_doctor_harness_row(name: str, installed: bool, detail_obj: Any) -> st
     else:
         status_lbl, detail_str = ("OK" if installed else "WARN"), ("registered" if installed else "not registered")
     return f"| Harness: `{name}` | `{status_lbl}` | `{detail_str}` |"
+
+
+def build_feature_availability(
+    harnesses: Mapping[str, Any],
+    harness_details: Mapping[str, Any],
+    runtime_cfg: Mapping[str, Any],
+) -> dict[str, dict[str, Any]]:
+    """Compute per-harness registration vs effective runtime availability for `--doctor`."""
+    raw_opts = runtime_cfg.get("optimizers") if isinstance(runtime_cfg, Mapping) else None
+    opts: Mapping[str, Any] = raw_opts if isinstance(raw_opts, Mapping) else {}
+    range_opt = str(opts.get("range_trim") or "active")
+    auto_outline = str(opts.get("auto_outline") or "active")
+    cli_mode = str(opts.get("cli_rewrites") or "auto")
+    spool_mode = str(opts.get("output_spool") or "off")
+    raw_policy = runtime_cfg.get("read_confirm_policy") if isinstance(runtime_cfg, Mapping) else None
+
+    out: dict[str, dict[str, Any]] = {}
+    for h in ("antigravity", "claude", "cursor", "codex"):
+        installed = bool(harnesses.get(h)) if isinstance(harnesses, Mapping) else False
+        raw_det = harness_details.get(h) if isinstance(harness_details, Mapping) else None
+        det = raw_det if isinstance(raw_det, Mapping) else {}
+        target_missing = installed and det.get("target_exists") is False
+        spool_mismatch = installed and not target_missing and det.get("spool_hook_ok") is False
+        cursor_mcp_stale = h == "cursor" and installed and not target_missing and det.get("cursor_mcp_stale") is True
+        if not installed:
+            hook_reg = "not_registered"
+        elif target_missing:
+            hook_reg = "registered (missing target)"
+        elif spool_mismatch:
+            hook_reg = "registered (spool mismatch)"
+        elif cursor_mcp_stale:
+            hook_reg = "registered (MCP stale)"
+        else:
+            hook_reg = "registered"
+
+        inactive_reason: str | None = (
+            "inactive (not registered)" if not installed
+            else ("inactive (missing target)" if target_missing else None)
+        )
+        policy = resolve_read_confirm_policy(raw_policy, h)
+        if range_opt == "off":
+            range_val = "off"
+        elif inactive_reason is not None:
+            range_val = inactive_reason
+        elif range_opt != "active":
+            range_val = range_opt
+        elif h in ("claude", "cursor"):
+            range_val = "active (tier-2 verified)"
+        elif policy == "bounded":
+            range_val = "active (bounded tier-1)"
+        else:
+            range_val = "inactive (strict; needs bounded)"
+
+        if auto_outline == "off":
+            auto_val = "off"
+        elif inactive_reason is not None:
+            auto_val = inactive_reason
+        else:
+            auto_val = auto_outline
+
+        if cli_mode == "off":
+            cli_val = "off"
+        elif h == "codex":
+            cli_val = "disabled (approval-preserving)"
+        elif inactive_reason is not None:
+            cli_val = inactive_reason
+        elif cli_mode == "shadow":
+            cli_val = "shadow"
+        elif h == "antigravity":
+            cli_val = f"{cli_mode} (non-interactive)"
+        else:
+            cli_val = f"{cli_mode} (auto-approved modes)"
+
+        if spool_mode == "off":
+            spool_val = "off"
+        elif h not in ("claude", "cursor"):
+            spool_val = "unsupported (no PostToolUse replace)"
+        elif inactive_reason is not None:
+            spool_val = inactive_reason
+        elif spool_mismatch:
+            spool_val = "inactive (spool hook mismatch)"
+        elif cursor_mcp_stale and spool_mode == "active":
+            spool_val = "degraded (MCP missing --workspace)"
+        elif spool_mode == "shadow":
+            spool_val = "shadow"
+        elif h == "claude":
+            spool_val = "active (Bash + MCP)"
+        else:
+            spool_val = "active (MCP only)"
+
+        out[h] = {
+            "hook_registration": hook_reg,
+            "range_trim": range_val,
+            "auto_outline": auto_val,
+            "cli_rewrites": cli_val,
+            "output_spool": spool_val,
+        }
+    return out
+
+
+def format_doctor_feature_rows(feature_availability: Mapping[str, Mapping[str, Any]]) -> list[str]:
+    """Render `--doctor` `## Effective Feature Availability` Markdown table lines."""
+    if not isinstance(feature_availability, Mapping) or not feature_availability:
+        return []
+    order = ("antigravity", "claude", "cursor", "codex")
+    keys = [h for h in order if h in feature_availability] + [h for h in feature_availability if h not in order]
+    rows: list[str] = []
+    for h in keys:
+        row = feature_availability.get(h)
+        if not isinstance(row, Mapping):
+            continue
+        rows.append(
+            f"| `{h}` | `{row.get('hook_registration', '')}` | `{row.get('range_trim', '')}`"
+            f" | `{row.get('cli_rewrites', '')}` | `{row.get('output_spool', '')}` |"
+        )
+    if not rows:
+        return []
+    return [
+        "",
+        "## Effective Feature Availability",
+        "",
+        "| Harness | Hook registration | range_trim | cli_rewrites | output_spool |",
+        "| :--- | :--- | :--- | :--- | :--- |",
+        *rows,
+    ]
 
 
 def check_status(

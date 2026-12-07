@@ -194,8 +194,8 @@ def handle_pre_invocation(payload: dict[str, Any], state_dir: str | None = None,
         if is_subagent:
             msg = f"CONTEXT-GUARD SUBAGENT CONTEXT CEILING: Subagent trajectory has reached {usage}. Subagents cannot run `/compact`. Finish your current atomic step, synthesize your findings into a concise summary (<40 lines), and immediately return your response to the parent agent via `send_message`."
         elif is_hard_stop:
-            msg = (f"CONTEXT-GUARD AUTO-COMPACT HARD STOP: Active context since last checkpoint has reached {usage}, exceeding the hard ceiling "
-                   f"({hard_tok // 1000}k tokens / {HARD_BYTES_THRESHOLD // 1024} KB). MANDATORY HARD STOP: Finish ONLY your current atomic step "
+            msg = (f"CONTEXT-GUARD AUTO-COMPACT HIGH-WATERMARK WARNING: Active context since last checkpoint has reached {usage}, exceeding the hard ceiling "
+                   f"({hard_tok // 1000}k tokens / {HARD_BYTES_THRESHOLD // 1024} KB). URGENT COMPACTION WARNING: Finish ONLY your current atomic step "
                    "(if running `/executing-plans`, update the progress ledger and DO NOT start the next plan task). Do NOT start any new multi-step exploration or implementation phase — immediately yield the turn and ask the user to run `/compact` before continuing.")
         else:
             msg = f"CONTEXT-GUARD AUTO-COMPACT SENSOR: Active context since last checkpoint has reached {usage}. At the end of your current response, display a prominent reminder recommending that the user run `/compact` before starting the next phase."

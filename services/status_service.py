@@ -625,6 +625,7 @@ def run_doctor(
         "telemetry_dir": {"path": str(telemetry_dir), "writable": telem_ok, "ok": telem_ok},
         "harnesses": harnesses,
         "harness_details": harness_details,
+        "feature_availability": harness_status.build_feature_availability(harnesses, harness_details, runtime_cfg),
         "git": {"is_repo": is_repo, "clean": git_clean, "ok": True},
         "skill_hygiene": skill_hygiene,
         "security_drift": security_drift,
@@ -716,6 +717,7 @@ def render_doctor_report(report: dict[str, Any]) -> str:
     raw_sec = report.get("security_drift")
     sec: dict[str, Any] = raw_sec if isinstance(raw_sec, dict) else {}
     lines.append(_format_security_drift_row(sec))
+    lines.extend(harness_status.format_doctor_feature_rows(report.get("feature_availability") or {}))
     lines.append("")
     lines.append(f"**Overall status:** `{'OK' if report.get('ok') else 'FAIL'}`")
     return "\n".join(lines) + "\n"

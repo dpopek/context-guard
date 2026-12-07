@@ -360,7 +360,7 @@ def test_rewind_to_zero_in_pre_invocation_clears_cached_reads_and_cursor(
     assert updated["last_compact_warn_step"] == 0
 
 
-def test_hard_compact_threshold_injects_hard_stop_directive(
+def test_hard_compact_threshold_injects_high_watermark_warning(
     pre_inv_env: tuple[Path, Path],
 ) -> None:
     state_dir, transcript_file = pre_inv_env
@@ -378,17 +378,18 @@ def test_hard_compact_threshold_injects_hard_stop_directive(
     )
     assert "injectSteps" in res_hard
     msg = res_hard["injectSteps"][0]["ephemeralMessage"]
-    assert "CONTEXT-GUARD AUTO-COMPACT HARD STOP" in msg
-    assert "MANDATORY HARD STOP" in msg
+    assert "CONTEXT-GUARD AUTO-COMPACT HIGH-WATERMARK WARNING" in msg
+    assert "URGENT COMPACTION WARNING" in msg
+    assert "HARD STOP" not in msg
     assert "DO NOT start the next plan task" in msg
     assert "Do NOT start any new multi-step" in msg
 
-    # Byte fallback also triggers hard stop when transcripts lack token telemetry.
+    # Byte fallback also triggers high-watermark warning when transcripts lack token telemetry.
     fb_dir, fb_tr = pre_inv_env[0] / "fb", pre_inv_env[1].parent / "fb.jsonl"
     fb_dir.mkdir()
     fb_tr.write_text(json.dumps({"step_index": 1, "type": "GENERIC", "content": "z" * HARD_BYTES_THRESHOLD}) + "\n", encoding="utf-8")
     res_fb = handle_pre_invocation({"conversationId": "conv-fb", "initialNumSteps": 5, "transcriptPath": str(fb_tr)}, state_dir=str(fb_dir))
-    assert "CONTEXT-GUARD AUTO-COMPACT HARD STOP" in res_fb["injectSteps"][0]["ephemeralMessage"]
+    assert "CONTEXT-GUARD AUTO-COMPACT HIGH-WATERMARK WARNING" in res_fb["injectSteps"][0]["ephemeralMessage"]
 
 
 def test_subagent_transcript_skips_soft_compact_and_injects_ceiling_at_hard_threshold(

@@ -358,3 +358,62 @@ def test_platform_conformance_suite_all_ten_gates_and_markdown(tmp_path: Path) -
     scrubbed_md = render_conformance_markdown(synthetic_leak)
     assert "/Users/alice" not in scrubbed_md
     assert "~/secret_dir" in scrubbed_md
+
+
+def test_workspace_paths_normalization_and_empty_cwd_fallback(tmp_path: Path) -> None:
+    from core.platform_io import extract_workspace_roots
+    from hooks.harness_adapter import detect_harness, normalize_pre_tool_payload
+    from hooks.post_tool_use import handle_post_tool_use
+
+    ws = tmp_path / "repo"
+    target = ws / "src" / "a.py"
+    target.parent.mkdir(parents=True)
+    target.write_text("x = 1\n", encoding="utf-8")
+    exp_a = os.path.realpath(str(target))
+
+    assert extract_workspace_roots({
+        "workspace_roots": [" ", str(ws), ws],
+        "workspacePaths": (str(ws), f" {tmp_path / 'other'} ", "", 123, None),
+    }) == (str(ws), str(tmp_path / "other"))
+
+    assert detect_harness({"tool_name": "read_file", "tool_input": {}, "workspacePaths": [str(ws)]}, env={}) == "antigravity"
+    assert detect_harness({"tool_name": "Read", "tool_input": {}, "workspace_roots": [str(ws)]}, env={}) == "cursor"
+
+    ag_norm = normalize_pre_tool_payload({
+        "toolCall": {"name": "read_file", "args": {"Path": "src/a.py"}, "id": "ag-wp"},
+        "cwd": "",
+        "workspacePaths": [str(ws)],
+    })
+    assert ag_norm.harness == "antigravity"
+    assert ag_norm.cwd == str(ws)
+    assert ag_norm.workspace_roots == (str(ws),)
+    assert ag_norm.canonical_args["Path"] == exp_a
+
+    ag_missing_cwd = normalize_pre_tool_payload({
+        "toolCall": {"name": "read_file", "args": {"Path": "src/a.py"}, "id": "ag-wp2"},
+        "workspacePaths": [Path(ws)],
+    })
+    assert ag_missing_cwd.cwd == str(ws)
+    assert ag_missing_cwd.workspace_roots == (str(ws),)
+    assert ag_missing_cwd.canonical_args["Path"] == exp_a
+
+    ag_root_ws = normalize_pre_tool_payload({
+        "toolCall": {"name": "read_file", "args": {"Path": "src/a.py"}, "id": "ag-root"},
+        "cwd": "/",
+        "workspacePaths": ["/"],
+    })
+    assert ag_root_ws.cwd is None
+
+    state_dir = tmp_path / "state"
+    post_res = handle_post_tool_use(
+        "antigravity",
+        {
+            "hook_event_name": "PostToolBatch",
+            "cwd": "",
+            "workspacePaths": [str(ws)],
+            "tool_calls": [{"toolCall": {"name": "write_file", "args": {"Path": "src/a.py"}, "id": "ag-mut"}}],
+        },
+        state_dir=state_dir,
+        event_name="PostToolBatch",
+    )
+    assert post_res == {}

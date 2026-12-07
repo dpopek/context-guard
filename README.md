@@ -38,33 +38,37 @@ Code/Markdown reads never block; `cg-outline <path>` covers 21 exts (optional `t
 
 ### 3. Guardrailed Quiet CLI Rewrites (`PreToolUse`)
 
-Trims test/grep boilerplate unless verbosity flags (`-v`/`--verbose`/`--tb=long`/`--tb=full`/`--no-quiet`) appear:
+Default `"auto"` and `"force"` apply strictly lossless output flags (including `npm install`/`ci --no-fund`, preserving npm's default audit) unless verbosity flags (`-v`/`--verbose`/`--tb=long`/`--tb=full`/`--no-quiet`) appear; `grep -r`/`find`/`tree` search-scope exclusions require explicit `"cli_rewrites": "scoped"`:
 
 | Command | Injected Flags (Antigravity, Claude, Cursor) | Guardrails |
 |---|---|---|
-| `grep -r`/`grep -rn` | `-I --exclude-dir={...}` + minified/lock exclusions | Skipped on `--include`/`--exclude` or lock target. |
+| `grep -r`/`grep -rn`, `find`, `tree` (`"scoped"`) | `-I --exclude-dir={...}` / pruned dirs / minified+lock exclusions | Opt-in `"cli_rewrites": "scoped"` only; skipped on `--include`/`--exclude` or lock target. |
 | `pytest`, `poetry`/`uv run pytest` | `-q --tb=short --no-header` (`cd <dir> &&` aware) | Skipped on `-v`, `-q`, `--tb`, `--no-header`, `--`, pipes. |
 | `git status` | `-sb` (`cd <dir> &&` aware) | Skipped on flags or path args. |
 | `cargo test` | `-q` (`cd <dir> &&` aware) | Skipped on verbosity flags, `--`, or pipes. |
 | `vitest` | `--reporter=dot` | Skipped on output flags, `--`, or pipes. |
+| `npm install`, `npm ci` | `--no-fund` (preserves npm's default audit) | Skipped on `--fund`, `--no-fund`, `--silent`, `-s`, `--json`, `--loglevel`. |
 | Integrations | Opt-in rewriters via `integrations.*` | Off by default (`"atlassian_twg": "off"`, `"cursor_spool_mcp": "off"`). |
 
 ### 4. Auto-Compact Sensor & Preamble Attribution
-- Scans `transcript*.jsonl` (`O(delta)`): `SENSOR` (`140k`/`180k`/`200k`/`260k`, `-25%` churn), `HARD STOP` (`175k`/`350k`/`400k`; `512`/`1024 KB`), Plan (`30k`), `COLD CACHE` (`80k`/`100k`/`150k`, `60`/`30` m).
-- **Cold Cache vs `idleCompaction`:** Claude skips the hint at or above its native idle-compaction threshold (`CLAUDE_CODE_IDLE_COMPACT_MIN_TOKENS`, default `200k`) unless that is turned off.
+- Scans `transcript*.jsonl` (`O(delta)`): `SENSOR` (`140k`/`180k`/`200k`/`260k`, `-25%` churn), `HIGH-WATERMARK WARNING` (`175k`/`350k`/`400k`; `512`/`1024 KB`), Plan (`30k`).
+- **Cold Cache (`COLD CACHE`, `80k`/`100k`/`150k`, `60`/`30` m):** Claude skips the hint at or above native `idleCompaction` (`CLAUDE_CODE_IDLE_COMPACT_MIN_TOKENS`, default `200k`) unless turned off.
 - Splits `claude`/`codex` `(cli)`/`(desktop)` (`mcp:ccd_*`), scores `Recent (10)`, computes 30d `sunset_verdict`, prunes old cursors.
 - **Budget Advisor (`cg budget`):** Audits preambles, MCPs and Claude cost drivers read-only (`measured`/`estimated`/`unavailable`); `--probe` runs opt-in stdio `tools/list`.
 
 ### 5. Reversible Output Spooling & Regret (`spool/`)
 - **Opt-In Spooling:** `"output_spool": "active"` (UTF-8, `max_spool_entry_bytes` `4 MiB`) swaps `>= 12,288` B / `200`-line shell (MCP: bytes only) outputs for `<= 3,072` B summaries (`"shadow"` logs `shadow_spools`).
+- **MCP `structuredContent` Bypass:** MCP responses carrying non-`None` `structuredContent` bypass spool replacement untouched in both `"active"` and `"shadow"` modes.
 - **Recovery & GC:** Stores `sp_<12hex>.txt` (`source_sha256`, `blob_sha256`, `24h`/`64`/`32 MB` GC) across `available`/`evicting`/`evicted`/`corrupt`; checks fd SHA-256 off-lock.
 - **Scoped Access & Spans:** `cg-spool`/MCP (`--workspace-root`) enforce `samefile()`; `spool/spans.py` tracks grep spans, source digests, verified turns, `ContextReceiptV1`.
+- **Bounded `slice` & `grep`:** `cg-spool slice` supports `--byte-offset`/`--max-bytes` (`32 KiB` default cap, intra-line UTF-8 pagination) and `grep` supports `--max-bytes` (`32 KiB` default).
 
 ### 6. Evidence, Governor, Hardening & Conformance
 - **Outcomes & 2026 Tariffs:** Joins costs by `call_id`/`step_idx` + `1/k` with tariffs & Antigravity aliases.
 - **Ledger, Pilot & Governor:** Deduplicates `evidence_events.json`, verifies `evidence_report.json` gates, enforces breakers.
 - **Explain, OTel & Hardening:** `cg explain <event-id>` inspects `ExplainContractV1`; `cg export --otel` emits OTLP/HTTP (`partialSuccess`); `cg eval --hardening-check` runs the hardening gates.
 - **Platform & Conformance:** Freezes `POLICY_API_VERSION = 1` + 17 `CORE_SCHEMA_VERSIONS`; checked by `cg doctor --contracts` / `cg eval --conformance` (`offline_benchmarks_included`, `adapter_contract_only`).
+- **`cg doctor` Diagnostics:** Reports hook registration separately from effective per-harness feature availability (`--contracts`, `--json`).
 
 ## Architecture
 
@@ -84,7 +88,7 @@ python3 "$CG_DIR/bin/install_harnesses.py" --status   # also: --dry-run, --pack-
 ## CLI Reference
 
 ```bash
-cg doctor --contracts --json                  # env, security & Policy API v1 contracts
+cg doctor --contracts --json                  # hook registration vs effective per-harness features & contracts
 cg eval --conformance                         # 10 gates (--platform-matrix, --offline-replay)
 cg eval --hardening-check                     # 8 gates (--governor-check, --cursor-conformance, --ledger-verify, --readiness, --save-gate, --pilot/--release --plan)
 cg explain <event-id>                         # scrubbed spool lifecycle & tier (--json)
@@ -94,7 +98,9 @@ cg status --short                             # cg help [cmd], cg spool list --j
 python3 "$CG_DIR/bin/cg_status.py" --short    # --claude-hud/--markdown/--json/--outcomes/--usage/--doctor/--replay/--benchmark/--public-json
 python3 "$CG_DIR/bin/cg_status.py" --json --stats-path P --outcomes-path P --usage-path P --update-path P
 cg-outline path/to/file.py                    # or python3 "$CG_DIR/bin/outline.py"
-cg-spool list --workspace . --json            # slice/grep (--workspace/--workspace-root, --session), gc
+cg-spool slice <id> --byte-offset 0 --max-bytes 32768 --workspace .  # 32 KiB default cap, UTF-8 pagination
+cg-spool grep <id> <pat> --max-bytes 32768 --workspace .             # 32 KiB default cap (--session)
+cg-spool list --workspace . --json            # also: gc (--workspace/--workspace-root, --session)
 ```
 
 ## Configuration Reference (`~/.config/context-guard/config.json`)
@@ -104,7 +110,7 @@ Optional (`CONTEXT_GUARD_CONFIG_PATH`). Absent = universal optimizers only; malf
 | Key | Default | Description |
 |---|---|---|
 | `"read_confirm_policy"` | `"strict"` | `"strict"`/`"bounded"` or per-harness dict. |
-| `"optimizers"` | `{"range_trim": "active", "auto_outline": "active", "cli_rewrites": "auto", "output_spool": "off"}` | `active`/`shadow`/`off` (`cli_rewrites` `auto`/`force`, opt `shell_edit_guard`). |
+| `"optimizers"` | `{"range_trim": "active", "auto_outline": "active", "cli_rewrites": "auto", "output_spool": "off"}` | `active`/`shadow`/`off` (`cli_rewrites` `"auto"`/`"scoped"`/`"force"`, opt `shell_edit_guard`). |
 | `"integrations"` | `{"atlassian_twg": "off", "cursor_spool_mcp": "off"}` | Opt-in adapters (`"active"`/`"off"`). |
 | `"spool"` | `{"isolation": "workspace", "max_spool_entry_bytes": 4194304}` | `"workspace"`/`"session"`/`"global"` isolation, byte cap. |
 | `"regret_window_steps"` | `2` | Regret window across steps. |

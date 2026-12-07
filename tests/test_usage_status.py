@@ -542,3 +542,130 @@ def test_run_doctor_subprocess_timeout_harness_details_and_win32_python3_stub(
     )
     assert report_ok["python"]["python3_available"] is True
     assert report_ok["python"]["python3_stub"] is False
+
+
+def test_doctor_feature_availability_matrix_and_rendering(tmp_path: Path, monkeypatch) -> None:
+    plugin_root = tmp_path / "plugin"
+    (plugin_root / "hooks").mkdir(parents=True)
+    (plugin_root / "telemetry").mkdir(parents=True)
+    (plugin_root / "hooks" / "hooks.json").write_text("{}", encoding="utf-8")
+    (plugin_root / "plugin.json").write_text('{"version": "0.0.0-test"}', encoding="utf-8")
+    pre_hook = plugin_root / "hooks" / "pre_tool_use.py"
+    pre_hook.write_text("# stub\n", encoding="utf-8")
+    claude_cfg = tmp_path / "claude.json"
+    cursor_cfg = tmp_path / "cursor.json"
+    codex_cfg = tmp_path / "codex.json"
+    claude_cfg.write_text(
+        json.dumps({"hooks": {"PreToolUse": [{"hooks": [{"type": "command", "command": f"python3 {pre_hook}"}]}]}}),
+        encoding="utf-8",
+    )
+    cursor_cfg.write_text(
+        json.dumps({"version": 1, "hooks": {"preToolUse": [{"command": f"python3 {pre_hook}"}]}}),
+        encoding="utf-8",
+    )
+    codex_cfg.write_text('{"hooks": {}}', encoding="utf-8")
+
+    cfg_path = tmp_path / "cg_config.json"
+    monkeypatch.setenv("CONTEXT_GUARD_CONFIG_PATH", str(cfg_path))
+
+    # 1. strict + output_spool=off (default)
+    cfg_path.write_text(
+        json.dumps({"read_confirm_policy": "strict", "optimizers": {"output_spool": "off"}}),
+        encoding="utf-8",
+    )
+    rep_strict = status_service.run_doctor(
+        plugin_root=plugin_root,
+        claude_settings_path=claude_cfg,
+        cursor_hooks_path=cursor_cfg,
+        codex_hooks_path=codex_cfg,
+    )
+    fa_strict = rep_strict["feature_availability"]
+    assert fa_strict["antigravity"]["hook_registration"] == "registered"
+    assert fa_strict["antigravity"]["range_trim"] == "inactive (strict; needs bounded)"
+    assert fa_strict["antigravity"]["cli_rewrites"] == "auto (non-interactive)"
+    assert fa_strict["antigravity"]["output_spool"] == "off"
+    assert fa_strict["claude"]["range_trim"] == "active (tier-2 verified)"
+    assert fa_strict["claude"]["cli_rewrites"] == "auto (auto-approved modes)"
+    assert fa_strict["cursor"]["range_trim"] == "active (tier-2 verified)"
+    assert fa_strict["codex"]["hook_registration"] == "not_registered"
+    assert fa_strict["codex"]["range_trim"] == "inactive (not registered)"
+    assert fa_strict["codex"]["cli_rewrites"] == "disabled (approval-preserving)"
+    assert fa_strict["codex"]["output_spool"] == "off"
+
+    # 2. bounded + output_spool=active + scoped cli_rewrites (with mismatched PostToolUse spool hooks)
+    cfg_path.write_text(
+        json.dumps({
+            "read_confirm_policy": {"antigravity": "bounded", "codex": "strict"},
+            "optimizers": {"range_trim": "active", "auto_outline": "active", "cli_rewrites": "scoped", "output_spool": "active"},
+        }),
+        encoding="utf-8",
+    )
+    rep_active = status_service.run_doctor(
+        plugin_root=plugin_root,
+        claude_settings_path=claude_cfg,
+        cursor_hooks_path=cursor_cfg,
+        codex_hooks_path=codex_cfg,
+    )
+    fa_active = rep_active["feature_availability"]
+    assert fa_active["antigravity"]["range_trim"] == "active (bounded tier-1)"
+    assert fa_active["antigravity"]["cli_rewrites"] == "scoped (non-interactive)"
+    assert fa_active["antigravity"]["output_spool"] == "unsupported (no PostToolUse replace)"
+    assert fa_active["claude"]["hook_registration"] == "registered (spool mismatch)"
+    assert fa_active["claude"]["output_spool"] == "inactive (spool hook mismatch)"
+    assert fa_active["cursor"]["hook_registration"] == "registered (spool mismatch)"
+    assert fa_active["cursor"]["output_spool"] == "inactive (spool hook mismatch)"
+    assert fa_active["codex"]["range_trim"] == "inactive (not registered)"
+    assert fa_active["codex"]["output_spool"] == "unsupported (no PostToolUse replace)"
+
+    rendered = status_service.render_doctor_report(rep_active)
+    assert "## Effective Feature Availability" in rendered
+    assert "| Harness | Hook registration | range_trim | cli_rewrites | output_spool |" in rendered
+    assert rendered.index("## Effective Feature Availability") < rendered.index("**Overall status:**")
+    assert "| Harness: `antigravity` | `OK` | `hooks.json` & `plugin.json` |" in rendered
+    assert "| Harness: `claude` | `WARN` | `registered, spool post-hook mismatch (re-run install_harnesses.py)` |" in rendered
+
+    # 3. Direct build_feature_availability edge cases (ready spool, stale MCP, missing target, shadow/off)
+    fa_ready = harness_status.build_feature_availability(
+        {"antigravity": True, "claude": True, "cursor": True, "codex": True},
+        {
+            "claude": {"target_exists": True, "spool_hook_ok": True},
+            "cursor": {"target_exists": True, "spool_hook_ok": True, "cursor_mcp_stale": False},
+            "codex": {"target_exists": True},
+        },
+        {"read_confirm_policy": "strict", "optimizers": {"output_spool": "active"}},
+    )
+    assert fa_ready["claude"]["output_spool"] == "active (Bash + MCP)"
+    assert fa_ready["cursor"]["output_spool"] == "active (MCP only)"
+    assert fa_ready["codex"]["range_trim"] == "inactive (strict; needs bounded)"
+
+    fa_stale = harness_status.build_feature_availability(
+        {"antigravity": False, "claude": False, "cursor": True, "codex": False},
+        {"cursor": {"target_exists": True, "spool_hook_ok": True, "cursor_mcp_stale": True}},
+        {"optimizers": {"output_spool": "active"}},
+    )
+    assert fa_stale["cursor"]["hook_registration"] == "registered (MCP stale)"
+    assert fa_stale["cursor"]["output_spool"] == "degraded (MCP missing --workspace)"
+
+    fa_custom = harness_status.build_feature_availability(
+        {"antigravity": False, "claude": True, "cursor": True, "codex": True},
+        {
+            "claude": {"target_exists": False, "spool_hook_ok": True},
+            "cursor": {"target_exists": True, "spool_hook_ok": True},
+        },
+        {
+            "read_confirm_policy": "bounded",
+            "optimizers": {"range_trim": "shadow", "auto_outline": "off", "cli_rewrites": "shadow", "output_spool": "shadow"},
+        },
+    )
+    assert fa_custom["antigravity"]["hook_registration"] == "not_registered"
+    assert fa_custom["antigravity"]["range_trim"] == "inactive (not registered)"
+    assert fa_custom["claude"]["hook_registration"] == "registered (missing target)"
+    assert fa_custom["claude"]["range_trim"] == "inactive (missing target)"
+    assert fa_custom["claude"]["auto_outline"] == "off"
+    assert fa_custom["claude"]["cli_rewrites"] == "inactive (missing target)"
+    assert fa_custom["claude"]["output_spool"] == "inactive (missing target)"
+    assert fa_custom["cursor"]["range_trim"] == "shadow"
+    assert fa_custom["cursor"]["auto_outline"] == "off"
+    assert fa_custom["cursor"]["cli_rewrites"] == "shadow"
+    assert fa_custom["cursor"]["output_spool"] == "shadow"
+    assert harness_status.format_doctor_feature_rows({}) == []

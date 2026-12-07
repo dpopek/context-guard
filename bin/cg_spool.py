@@ -14,9 +14,11 @@ _PLUGIN_ROOT = str(Path(__file__).resolve().parent.parent)
 if _PLUGIN_ROOT not in sys.path:
     sys.path.insert(0, _PLUGIN_ROOT)
 
-from hooks.telemetry import record_reliability_failure  # noqa: E402
-from spool.mcp_server import serve_stdio  # noqa: E402
-from spool.store import gc_spools, grep_spool, list_spools, slice_spool  # noqa: E402
+from hooks.telemetry import record_reliability_failure  # noqa: E402 -- sys.path setup precedes local imports
+from spool.gc import SpoolGrepQuery, SpoolReadScope, SpoolSliceQuery  # noqa: E402 -- sys.path setup precedes local imports
+from spool.mcp_server import serve_stdio  # noqa: E402 -- sys.path setup precedes local imports
+from spool.spans import DEFAULT_SPOOL_GREP_MAX_BYTES, DEFAULT_SPOOL_SLICE_MAX_BYTES  # noqa: E402 -- sys.path setup precedes local imports
+from spool.store import gc_spools, list_spools, query_spool_grep, query_spool_slice  # noqa: E402 -- sys.path setup precedes local imports
 
 
 def _add_scope_args(subparser: argparse.ArgumentParser, *, with_session: bool = True) -> None:
@@ -34,6 +36,8 @@ def _build_parser() -> argparse.ArgumentParser:
     p_slice.add_argument("--start", type=int, default=1)
     p_slice.add_argument("--limit", type=int, default=120)
     p_slice.add_argument("--end", type=int, default=None)
+    p_slice.add_argument("--byte-offset", type=int, default=0)
+    p_slice.add_argument("--max-bytes", type=int, default=DEFAULT_SPOOL_SLICE_MAX_BYTES)
     p_slice.add_argument("--spool-dir", default=None)
     _add_scope_args(p_slice)
     p_slice.add_argument("--json", action="store_true")
@@ -45,6 +49,7 @@ def _build_parser() -> argparse.ArgumentParser:
     p_grep.add_argument("-i", "--ignore-case", action="store_true")
     p_grep.add_argument("--max-matches", type=int, default=50)
     p_grep.add_argument("--context", type=int, default=0)
+    p_grep.add_argument("--max-bytes", type=int, default=DEFAULT_SPOOL_GREP_MAX_BYTES)
     p_grep.add_argument("--spool-dir", default=None)
     _add_scope_args(p_grep)
     p_grep.add_argument("--json", action="store_true")
@@ -79,6 +84,11 @@ def _emit_result(cmd: str, res: dict[str, Any], as_json: bool) -> int:
     if cmd == "slice":
         if res.get("content"):
             print(res["content"])
+        if (nxt := res.get("next_byte_offset")) is not None:
+            print(
+                f"[truncated at byte cap; continue: cg-spool slice {res.get('spool_id', '')} --start {res.get('start_line', 1)} --byte-offset {nxt}]",
+                file=sys.stderr,
+            )
     elif cmd == "grep":
         for m in res.get("matches") or ():
             for b in m.get("before") or ():
@@ -138,10 +148,10 @@ def main(argv: list[str] | None = None) -> int:
         ws_arg = ns.workspace if ns.workspace is not None else os.environ.get("CONTEXT_GUARD_WORKSPACE_ROOT")
         return serve_stdio(spool_dir=eff_dir, workspace_root=ws_arg, session_id=eff_sess)
     if cmd == "slice":
-        res = slice_spool(
-            ns.spool_id, start_line=ns.start, limit=ns.limit, end_line=ns.end,
-            workspace_root=_resolve_cli_workspace(ns), session_id=eff_sess,
-            harness="cli", on_reliability_failure=record_reliability_failure, spool_dir=eff_dir,
+        res = query_spool_slice(
+            ns.spool_id,
+            SpoolSliceQuery(start_line=ns.start, limit=ns.limit, end_line=ns.end, byte_offset=ns.byte_offset, max_bytes=ns.max_bytes),
+            SpoolReadScope(workspace_root=_resolve_cli_workspace(ns), session_id=eff_sess, harness="cli", on_reliability_failure=record_reliability_failure, spool_dir=eff_dir),
         )
         return _emit_result(cmd, res, bool(ns.json))
     if cmd == "grep":
@@ -149,11 +159,10 @@ def main(argv: list[str] | None = None) -> int:
         if pattern is None:
             err_res: dict[str, Any] = {"ok": False, "error": "missing_pattern"}
             return _emit_result(cmd, err_res, bool(ns.json))
-        res = grep_spool(
-            ns.spool_id, pattern, ignore_case=bool(ns.ignore_case),
-            max_matches=ns.max_matches, context_lines=ns.context,
-            workspace_root=_resolve_cli_workspace(ns), session_id=eff_sess,
-            harness="cli", on_reliability_failure=record_reliability_failure, spool_dir=eff_dir,
+        res = query_spool_grep(
+            ns.spool_id,
+            SpoolGrepQuery(pattern=pattern, ignore_case=bool(ns.ignore_case), max_matches=ns.max_matches, context_lines=ns.context, max_bytes=ns.max_bytes),
+            SpoolReadScope(workspace_root=_resolve_cli_workspace(ns), session_id=eff_sess, harness="cli", on_reliability_failure=record_reliability_failure, spool_dir=eff_dir),
         )
         return _emit_result(cmd, res, bool(ns.json))
     if cmd == "list":

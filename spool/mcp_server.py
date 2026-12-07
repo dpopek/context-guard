@@ -10,10 +10,14 @@ import sys
 from typing import Any, BinaryIO, Mapping, Sequence
 
 from core.platform_io import check_unsafe_link, read_plugin_version, write_json_atomic
+from spool.gc import SpoolGrepQuery, SpoolReadScope, SpoolSliceQuery
 from spool.receipts import (
     VALID_SPOOL_ISOLATIONS, is_unresolved_workspace_template, read_spool_isolation_config, resolve_workspace_identity,
 )
-from spool.store import grep_spool, list_spools, resolve_spool_dir, slice_spool
+from spool.spans import (
+    DEFAULT_SPOOL_GREP_MAX_BYTES, DEFAULT_SPOOL_SLICE_MAX_BYTES, MAX_SPOOL_SLICE_MAX_BYTES,
+)
+from spool.store import list_spools, query_spool_grep, query_spool_slice, resolve_spool_dir
 
 _SERVER_NAME = "context-guard-spool"
 _DEFAULT_PROTOCOL_VERSION = "2024-11-05"
@@ -27,6 +31,8 @@ _TOOL_SCHEMAS: list[dict[str, Any]] = [
             "properties": {
                 "spool_id": {"type": "string"}, "start_line": {"type": "integer", "minimum": 1, "default": 1},
                 "limit": {"type": "integer", "minimum": 1, "default": 120}, "end_line": {"type": "integer", "minimum": 1},
+                "byte_offset": {"type": "integer", "minimum": 0, "default": 0},
+                "max_bytes": {"type": "integer", "minimum": 1, "maximum": MAX_SPOOL_SLICE_MAX_BYTES, "default": DEFAULT_SPOOL_SLICE_MAX_BYTES},
             },
             "required": ["spool_id"], "additionalProperties": False,
         },
@@ -41,6 +47,7 @@ _TOOL_SCHEMAS: list[dict[str, Any]] = [
                 "ignore_case": {"type": "boolean", "default": False},
                 "max_matches": {"type": "integer", "minimum": 1, "maximum": 200, "default": 50},
                 "context_lines": {"type": "integer", "minimum": 0, "maximum": 10, "default": 0},
+                "max_bytes": {"type": "integer", "minimum": 1, "maximum": MAX_SPOOL_SLICE_MAX_BYTES, "default": DEFAULT_SPOOL_GREP_MAX_BYTES},
             },
             "required": ["spool_id", "pattern"], "additionalProperties": False,
         },
@@ -119,21 +126,29 @@ def _dispatch_tool_call(
 
     if name == "cg_spool_slice":
         sid, sl, lim, el = args.get("spool_id"), args.get("start_line", 1), args.get("limit", 120), args.get("end_line")
-        if not isinstance(sid, str) or not sid.strip() or not _is_int(sl) or not _is_int(lim) or (el is not None and not _is_int(el)):
+        bo, mb = args.get("byte_offset", 0), args.get("max_bytes", DEFAULT_SPOOL_SLICE_MAX_BYTES)
+        if (
+            not isinstance(sid, str) or not sid.strip()
+            or not _is_int(sl) or not _is_int(lim) or (el is not None and not _is_int(el))
+            or not _is_int(bo) or not _is_int(mb)
+        ):
             return _rpc_error(req_id, -32602, "Invalid params: cg_spool_slice requires valid 'spool_id' and integer bounds")
-        res = slice_spool(
-            sid.strip(), start_line=int(sl), limit=int(lim), end_line=el,
-            workspace_root=workspace_root, workspace_roots=workspace_roots, session_id=session_id,
-            isolation=isolation, harness="mcp", receipts_path=receipts_path, spool_dir=eff_dir,
+        res = query_spool_slice(
+            sid.strip(),
+            SpoolSliceQuery(start_line=int(sl), limit=int(lim), end_line=el, byte_offset=int(bo), max_bytes=int(mb)),
+            SpoolReadScope(workspace_root=workspace_root, workspace_roots=workspace_roots, session_id=session_id,
+                           isolation=isolation, harness="mcp", receipts_path=receipts_path, spool_dir=eff_dir),
         )
     elif name == "cg_spool_grep":
         sid, pat, ic, mm, ctx = args.get("spool_id"), args.get("pattern"), args.get("ignore_case", False), args.get("max_matches", 50), args.get("context_lines", 0)
-        if not isinstance(sid, str) or not sid.strip() or not isinstance(pat, str) or not isinstance(ic, bool) or not _is_int(mm) or not _is_int(ctx):
+        mb = args.get("max_bytes", DEFAULT_SPOOL_GREP_MAX_BYTES)
+        if not isinstance(sid, str) or not sid.strip() or not isinstance(pat, str) or not isinstance(ic, bool) or not _is_int(mm) or not _is_int(ctx) or not _is_int(mb):
             return _rpc_error(req_id, -32602, "Invalid params: cg_spool_grep requires valid 'spool_id', 'pattern', and options")
-        res = grep_spool(
-            sid.strip(), pat, ignore_case=ic, max_matches=int(mm), context_lines=int(ctx),
-            workspace_root=workspace_root, workspace_roots=workspace_roots, session_id=session_id,
-            isolation=isolation, harness="mcp", receipts_path=receipts_path, spool_dir=eff_dir,
+        res = query_spool_grep(
+            sid.strip(),
+            SpoolGrepQuery(pattern=pat, ignore_case=ic, max_matches=int(mm), context_lines=int(ctx), max_bytes=int(mb)),
+            SpoolReadScope(workspace_root=workspace_root, workspace_roots=workspace_roots, session_id=session_id,
+                           isolation=isolation, harness="mcp", receipts_path=receipts_path, spool_dir=eff_dir),
         )
     elif name == "cg_spool_list":
         raw_sess = args.get("session_id")

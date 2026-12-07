@@ -43,6 +43,7 @@ __all__ = [
     "check_unsafe_link",
     "coerce_float",
     "coerce_int",
+    "extract_workspace_roots",
     "flock",
     "now_iso",
     "read_json_object_or_quarantine",
@@ -278,6 +279,25 @@ def safe_finite_int(raw: Any, default: int = 0) -> int:
     if isinstance(raw, int) and not isinstance(raw, bool):
         return raw
     return int(raw) if isinstance(raw, float) and math.isfinite(raw) else default
+
+
+def extract_workspace_roots(payload: Mapping[str, Any]) -> tuple[str, ...]:
+    """Extract ordered, deduplicated workspace root strings from `workspace_roots` and `workspacePaths`."""
+    if not isinstance(payload, Mapping):
+        return ()
+    out: list[str] = []
+    seen: set[str] = set()
+    for key in ("workspace_roots", "workspacePaths"):
+        raw = payload.get(key)
+        if not isinstance(raw, (list, tuple)):
+            continue
+        for item in raw:
+            if isinstance(item, (str, Path)):
+                cleaned = str(item).strip()
+                if cleaned and cleaned not in seen:
+                    seen.add(cleaned)
+                    out.append(cleaned)
+    return tuple(out)
 
 
 def _is_win_drive_path(path_str: str) -> bool:

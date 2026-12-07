@@ -24,7 +24,7 @@ REQUIRED_CONFIG_KEYS: tuple[str, ...] = (
 )
 READ_CONFIRM_POLICIES: frozenset[str] = frozenset({"strict", "bounded"})
 OPTIMIZER_MODES: frozenset[str] = frozenset({"active", "shadow", "off"})
-CLI_REWRITE_MODES: frozenset[str] = frozenset({"auto", "force", "shadow", "off"})
+CLI_REWRITE_MODES: frozenset[str] = frozenset({"auto", "scoped", "force", "shadow", "off"})
 SHELL_EDIT_GUARD_MODES: frozenset[str] = frozenset({"off", "shadow", "warn", "active", "block"})
 INTEGRATION_MODES: frozenset[str] = frozenset({"active", "off"})
 SPOOL_ISOLATION_MODES: frozenset[str] = frozenset({"workspace", "session", "global"})

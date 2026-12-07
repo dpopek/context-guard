@@ -17,9 +17,7 @@ from typing import Any, Callable, Iterator, Mapping, Sequence
 import uuid
 
 from core.contracts import SpoolDecision
-from core.platform_io import (
-    LOCK_EX, LOCK_UN, atomic_write_bytes, check_unsafe_link, flock, resolve_plugin_root, warn,
-)
+from core.platform_io import LOCK_EX, LOCK_UN, atomic_write_bytes, check_unsafe_link, extract_workspace_roots, flock, resolve_plugin_root, warn
 from policies.api import SpoolContractV1
 from policies.governor import is_optimizer_tripped, record_governor_signal
 from spool.classifier import (
@@ -30,14 +28,15 @@ from spool.classifier import (
     read_blob_bytes, read_spool_index_readonly, resolve_spool_scope, slice_verified_lines, split_lines,
 )
 from spool.gc import (
-    DedupQuery, GcPostLockOptions, find_dedup_candidate, is_dedup_entry_match, matches_stat_identity,
-    probe_blob_identity, run_gc_post_lock, safe_unlink, verify_existing_blob_for_dedup,
+    DedupQuery, GcPostLockOptions, SpoolGrepQuery, SpoolReadScope, SpoolSliceQuery, find_dedup_candidate,
+    is_dedup_entry_match, matches_stat_identity, probe_blob_identity, run_gc_post_lock, safe_unlink,
+    verify_existing_blob_for_dedup,
 )
 from spool.receipts import (
     DEFAULT_MAX_SPOOL_ENTRY_BYTES, append_receipt, build_receipt, compute_scoped_spool_id,
     enrich_receipt, find_created_receipt, read_spool_config, receipts_path_for,
 )
-from spool.spans import grep_lines_with_spans, measure_raw_source_bytes
+from spool.spans import SpoolBytePage, grep_lines_with_spans, measure_raw_source_bytes
 
 SPOOL_SCHEMA_VERSION = 2
 SPOOL_MAX_TOMBSTONES, SPOOL_MAX_CORRUPT_ENTRIES = 128, 64
@@ -110,19 +109,12 @@ def resolve_spool_dir(state_dir: str | Path | None = None, *, env: Mapping[str, 
 
 def _resolve_write_cfg(
     *, isolation: str | None = None, workspace_root: str | Path | None = None,
-    workspace_roots: Sequence[str] | None = None, session_id: str | None = None,
-    max_spool_entry_bytes: int | None = None,
+    workspace_roots: Sequence[str] | None = None, session_id: str | None = None, max_spool_entry_bytes: int | None = None,
 ) -> tuple[str, str, str, str, str, int, str | None]:
-    if max_spool_entry_bytes is not None and (
-        isinstance(max_spool_entry_bytes, bool)
-        or not isinstance(max_spool_entry_bytes, int)
-        or max_spool_entry_bytes < 1
-    ):
+    if max_spool_entry_bytes is not None and (isinstance(max_spool_entry_bytes, bool) or not isinstance(max_spool_entry_bytes, int) or max_spool_entry_bytes < 1):
         return "", "", "", "", "", DEFAULT_MAX_SPOOL_ENTRY_BYTES, "invalid_spool_config"
     cfg_iso, cfg_max, cfg_err = read_spool_config()
-    eff_max = max_spool_entry_bytes if max_spool_entry_bytes is not None else (
-        cfg_max if cfg_err is None else DEFAULT_MAX_SPOOL_ENTRY_BYTES
-    )
+    eff_max = max_spool_entry_bytes if max_spool_entry_bytes is not None else (cfg_max if cfg_err is None else DEFAULT_MAX_SPOOL_ENTRY_BYTES)
     if isolation is None:
         if cfg_err is not None:
             return "", "", "", "", "", eff_max, cfg_err
@@ -423,7 +415,7 @@ def spool_post_tool_output(
     if not is_shell and len(eff_raw.encode("utf-8", "replace") if isinstance(eff_raw, str) else eff_raw) < SPOOL_MIN_BYTES:
         return None, None  # MCP output: byte gate only (many short structured lines are usually fully re-read)
     eff_ws_root = workspace_root if workspace_root is not None else (payload.get("cwd") if isinstance(payload.get("cwd"), (str, Path)) else None)
-    eff_ws_roots = workspace_roots if workspace_roots is not None else (tuple(str(r) for r in raw_roots) if isinstance((raw_roots := payload.get("workspace_roots")), (list, tuple)) else None)
+    eff_ws_roots = workspace_roots if workspace_roots is not None else (extract_workspace_roots(payload) or None)
     _m, scope_key, ws_id, _cr, _s, eff_max, scope_err = _resolve_write_cfg(
         isolation=isolation, workspace_root=eff_ws_root, workspace_roots=eff_ws_roots,
         session_id=session_id, max_spool_entry_bytes=max_spool_entry_bytes,
@@ -647,6 +639,40 @@ def _touch_and_load_lines(
     return lines, obs_bytes, entry_ws, entry_sess, str(exp_sha or ""), src_sha, None
 
 
+def _load_scope(spool_id: str, scope: SpoolReadScope) -> tuple[list[str], int, str, str, str, str, dict[str, Any] | None]:
+    """Load and verify lines under `scope` before slicing or grepping."""
+    return _touch_and_load_lines(
+        spool_id, scope.spool_dir, scope.now_ts, workspace_root=scope.workspace_root, workspace_roots=scope.workspace_roots, session_id=scope.session_id,
+        isolation=scope.isolation, harness=scope.harness, receipts_path=scope.receipts_path, on_reliability_failure=scope.on_reliability_failure,
+        turn_key=scope.turn_key, turn_correlation=scope.turn_correlation, call_id=scope.call_id,
+    )
+
+
+def _emit_recovery_receipt(
+    spool_id: str, scope: SpoolReadScope, spans: tuple[tuple[int, int], tuple[int, int]],
+    rec_meta: tuple[str, str, str, str, int], extra: dict[str, Any],
+) -> None:
+    """Append an enriched `spool_recovery` receipt for slice or grep operations."""
+    ws_id, eff_sess, exp_sha, src_sha, total_bytes = rec_meta
+    eff_rcpt, parent_id = _rcpt_target_and_parent(spool_id, scope.spool_dir or resolve_spool_dir(), scope.receipts_path)
+    rcpt = enrich_receipt(build_receipt(
+        event_type="spool_recovery", harness=scope.harness, session_id=eff_sess, workspace_id=ws_id, turn_key=scope.turn_key,
+        call_id=scope.call_id, spool_id=spool_id, line_span=spans[0], byte_span=spans[1], delivery_evidence="unverified",
+        spool_id_referenced=True, parent_event_id=parent_id, timestamp=_ts_iso(scope.now_ts),
+        turn_correlation=scope.turn_correlation, source_hash=src_sha or exp_sha,
+    ), {"blob_sha256": exp_sha, "blob_bytes": total_bytes, **extra})
+    append_receipt(rcpt, receipts_path=eff_rcpt)
+
+
+def query_spool_slice(spool_id: str, query: SpoolSliceQuery = SpoolSliceQuery(), scope: SpoolReadScope = SpoolReadScope()) -> dict[str, Any]:
+    """Read a bounded verified slice from a spooled blob and emit a recovery receipt."""
+    lines, total_bytes, ws_id, eff_sess, exp_sha, src_sha, err = _load_scope(spool_id, scope)
+    if err is not None: return err
+    fields, lspan, bspan = slice_verified_lines(lines, query.start_line, query.limit, query.end_line, SpoolBytePage(query.byte_offset, query.max_bytes))
+    _emit_recovery_receipt(spool_id, scope, (lspan, bspan), (ws_id, eff_sess, exp_sha, src_sha, total_bytes), {})
+    return {"ok": True, "spool_id": spool_id, "total_bytes": total_bytes, **fields}
+
+
 def slice_spool(
     spool_id: str, *, start_line: int = 1, limit: int = 120, end_line: int | None = None,
     workspace_root: str | Path | None = None, workspace_roots: Sequence[str] | None = None,
@@ -656,26 +682,26 @@ def slice_spool(
     turn_key: str = "", turn_correlation: str = "unobserved", call_id: str = "",
 ) -> dict[str, Any]:
     """Read a bounded verified line slice from a spooled blob and emit a recovery receipt."""
-    lines, total_bytes, ws_id, eff_sess, exp_sha, src_sha, err = _touch_and_load_lines(
-        spool_id, spool_dir, now_ts, workspace_root=workspace_root, workspace_roots=workspace_roots,
-        session_id=session_id, isolation=isolation, harness=harness, receipts_path=receipts_path,
-        on_reliability_failure=on_reliability_failure, turn_key=turn_key, turn_correlation=turn_correlation, call_id=call_id,
-    )
-    if err is not None:
-        return err
-    fields, lspan, bspan = slice_verified_lines(lines, start_line, limit, end_line)
-    eff_rcpt, parent_id = _rcpt_target_and_parent(spool_id, spool_dir or resolve_spool_dir(), receipts_path)
-    rcpt = enrich_receipt(
-        build_receipt(
-            event_type="spool_recovery", harness=harness, session_id=eff_sess, workspace_id=ws_id,
-            turn_key=turn_key, call_id=call_id, spool_id=spool_id, line_span=lspan, byte_span=bspan,
-            delivery_evidence="unverified", spool_id_referenced=True, parent_event_id=parent_id,
-            timestamp=_ts_iso(now_ts), turn_correlation=turn_correlation, source_hash=src_sha or exp_sha,
-        ),
-        {"blob_sha256": exp_sha, "blob_bytes": total_bytes},
-    )
-    append_receipt(rcpt, receipts_path=eff_rcpt)
-    return {"ok": True, "spool_id": spool_id, "total_bytes": total_bytes, **fields}
+    return query_spool_slice(spool_id, SpoolSliceQuery(start_line=start_line, limit=limit, end_line=end_line), SpoolReadScope(
+        workspace_root=workspace_root, workspace_roots=workspace_roots, session_id=session_id, isolation=isolation, harness=harness,
+        receipts_path=receipts_path, on_reliability_failure=on_reliability_failure, spool_dir=spool_dir, now_ts=now_ts,
+        turn_key=turn_key, turn_correlation=turn_correlation, call_id=call_id,
+    ))
+
+
+def query_spool_grep(spool_id: str, query: SpoolGrepQuery, scope: SpoolReadScope = SpoolReadScope()) -> dict[str, Any]:
+    """Regex-search a verified spooled blob and emit a recovery receipt."""
+    if not isinstance(spool_id, str) or not SPOOL_ID_RE.fullmatch(spool_id): return {"ok": False, "error": "invalid_spool_id"}
+    _m, _sk, _ws, _cr, _s, scope_err = resolve_spool_scope(isolation=scope.isolation, workspace_root=scope.workspace_root, workspace_roots=scope.workspace_roots, session_id=scope.session_id)
+    if scope_err is not None: return {"ok": False, "error": scope_err}
+    try: rx = re.compile(query.pattern, re.IGNORECASE if query.ignore_case else 0)
+    except (re.error, TypeError) as exc: return {"ok": False, "error": f"invalid_regex: {exc}"}
+    lines, total_bytes, ws_id, eff_sess, exp_sha, src_sha, err = _load_scope(spool_id, scope)
+    if err is not None: return err
+    matches, truncated, metrics = grep_lines_with_spans(lines, rx, query.max_matches, query.context_lines, max_bytes=query.max_bytes)
+    extra = {"recovered_line_spans": metrics["merged_line_spans"], "recovered_byte_spans": metrics["merged_byte_spans"], "recovered_context_bytes": metrics["repeated_context_bytes"]}
+    _emit_recovery_receipt(spool_id, scope, (metrics["line_span"], metrics["byte_span"]), (ws_id, eff_sess, exp_sha, src_sha, total_bytes), extra)
+    return {"ok": True, "spool_id": spool_id, "pattern": query.pattern, "match_count": len(matches), "truncated": truncated, "total_lines": len(lines), "matches": matches}
 
 
 def grep_spool(
@@ -687,43 +713,11 @@ def grep_spool(
     turn_key: str = "", turn_correlation: str = "unobserved", call_id: str = "",
 ) -> dict[str, Any]:
     """Regex-search a verified spooled blob and emit a recovery receipt."""
-    if not isinstance(spool_id, str) or not SPOOL_ID_RE.fullmatch(spool_id):
-        return {"ok": False, "error": "invalid_spool_id"}
-    _m, _sk, _ws, _cr, _s, scope_err = resolve_spool_scope(
-        isolation=isolation, workspace_root=workspace_root, workspace_roots=workspace_roots, session_id=session_id,
-    )
-    if scope_err is not None:
-        return {"ok": False, "error": scope_err}
-    try:
-        rx = re.compile(pattern, re.IGNORECASE if ignore_case else 0)
-    except (re.error, TypeError) as exc:
-        return {"ok": False, "error": f"invalid_regex: {exc}"}
-    lines, total_bytes, ws_id, eff_sess, exp_sha, src_sha, err = _touch_and_load_lines(
-        spool_id, spool_dir, now_ts, workspace_root=workspace_root, workspace_roots=workspace_roots,
-        session_id=session_id, isolation=isolation, harness=harness, receipts_path=receipts_path,
-        on_reliability_failure=on_reliability_failure, turn_key=turn_key, turn_correlation=turn_correlation, call_id=call_id,
-    )
-    if err is not None:
-        return err
-    matches, truncated, metrics = grep_lines_with_spans(lines, rx, max_matches, context_lines)
-    eff_rcpt, parent_id = _rcpt_target_and_parent(spool_id, spool_dir or resolve_spool_dir(), receipts_path)
-    rcpt = enrich_receipt(
-        build_receipt(
-            event_type="spool_recovery", harness=harness, session_id=eff_sess, workspace_id=ws_id,
-            turn_key=turn_key, call_id=call_id, spool_id=spool_id, line_span=metrics["line_span"], byte_span=metrics["byte_span"],
-            delivery_evidence="unverified", spool_id_referenced=True, parent_event_id=parent_id,
-            timestamp=_ts_iso(now_ts), turn_correlation=turn_correlation, source_hash=src_sha or exp_sha,
-        ),
-        {
-            "recovered_line_spans": metrics["merged_line_spans"],
-            "recovered_byte_spans": metrics["merged_byte_spans"],
-            "recovered_context_bytes": metrics["repeated_context_bytes"],
-            "blob_sha256": exp_sha,
-            "blob_bytes": total_bytes,
-        },
-    )
-    append_receipt(rcpt, receipts_path=eff_rcpt)
-    return {"ok": True, "spool_id": spool_id, "pattern": pattern, "match_count": len(matches), "truncated": truncated, "total_lines": len(lines), "matches": matches}
+    return query_spool_grep(spool_id, SpoolGrepQuery(pattern=pattern, ignore_case=ignore_case, max_matches=max_matches, context_lines=context_lines), SpoolReadScope(
+        workspace_root=workspace_root, workspace_roots=workspace_roots, session_id=session_id, isolation=isolation, harness=harness,
+        receipts_path=receipts_path, on_reliability_failure=on_reliability_failure, spool_dir=spool_dir, now_ts=now_ts,
+        turn_key=turn_key, turn_correlation=turn_correlation, call_id=call_id,
+    ))
 
 
 def _check_dir(spool_dir: Path | None, empty: dict[str, Any]) -> tuple[Path | None, dict[str, Any] | None]:

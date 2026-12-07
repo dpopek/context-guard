@@ -258,9 +258,9 @@ def test_twg_canonicalization_and_redirection_guard_in_rewrite_cli(tmp_path: Pat
 
 
 def test_recursive_grep_injects_cache_exclude_dirs() -> None:
-    rewritten = rewrite_quiet_cli_flags(
-        'grep -rn -m 40 -E "transaction_type|delisted" /Users/dev/workspace/analytics-engine/src'
-    )
+    cmd_grep = 'grep -rn -m 40 -E "transaction_type|delisted" /Users/dev/workspace/analytics-engine/src'
+    assert rewrite_quiet_cli_flags(cmd_grep) is None
+    rewritten = rewrite_quiet_cli_flags(cmd_grep, include_scope_filters=True)
     assert rewritten is not None
     assert rewritten.startswith("grep -I --exclude-dir=.git --exclude-dir=.mypy_cache ")
     assert "--exclude-dir=.pytest_cache" in rewritten
@@ -270,14 +270,15 @@ def test_recursive_grep_injects_cache_exclude_dirs() -> None:
         '-rn -m 40 -E "transaction_type|delisted" /Users/dev/workspace/analytics-engine/src'
     )
 
-    rewritten_cd = rewrite_quiet_cli_flags('cd /tmp/repo && grep -r "foo" src/')
+    assert rewrite_quiet_cli_flags('cd /tmp/repo && grep -r "foo" src/') is None
+    rewritten_cd = rewrite_quiet_cli_flags('cd /tmp/repo && grep -r "foo" src/', include_scope_filters=True)
     assert rewritten_cd is not None
     assert rewritten_cd.startswith("cd /tmp/repo && grep -I --exclude-dir=.git ")
 
-    assert rewrite_quiet_cli_flags('grep -n "foo" src/main.py') is None
-    assert rewrite_quiet_cli_flags('grep -n "-rn" src/main.py') is None
-    assert rewrite_quiet_cli_flags("grep -n '-r' src/main.py") is None
-    assert rewrite_quiet_cli_flags('grep --exclude-dir=.git -rn "foo" src/') is None
+    assert rewrite_quiet_cli_flags('grep -n "foo" src/main.py', include_scope_filters=True) is None
+    assert rewrite_quiet_cli_flags('grep -n "-rn" src/main.py', include_scope_filters=True) is None
+    assert rewrite_quiet_cli_flags("grep -n '-r' src/main.py", include_scope_filters=True) is None
+    assert rewrite_quiet_cli_flags('grep --exclude-dir=.git -rn "foo" src/', include_scope_filters=True) is None
 
 
 def test_rewrite_quiet_cli_flags_for_wrapped_runners() -> None:
