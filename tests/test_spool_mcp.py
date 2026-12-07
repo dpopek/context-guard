@@ -462,3 +462,25 @@ def test_single_line_250kb_slice_and_grep_cli_and_mcp(tmp_path: Path, capsys: py
     assert mcp_gr["truncated"] is True and sum(len(m["text"].encode("utf-8")) for m in mcp_gr["matches"]) <= 6_500
     assert replies[4]["error"]["code"] == -32602
 
+
+def test_spool_exports_exact_budget_grep_cutoff_and_root_cwd_fallback(tmp_path: Path) -> None:
+    """Verify package exports, exact-fit context cutoff `truncated=True`, and `'/'` cwd fallback."""
+    import spool
+
+    for sym in ("SpoolBytePage", "SpoolGrepQuery", "SpoolReadScope", "SpoolSliceQuery", "query_spool_grep", "query_spool_slice"):
+        assert hasattr(spool, sym) and sym in spool.__all__
+
+    ms_cut, trunc_cut, _ = grep_lines_with_spans(["before10ch", "NEEDLE", "after9chr"], re.compile("NEEDLE"), 5, 1, max_bytes=16)
+    assert trunc_cut is True and ms_cut[0]["before"] == ["before10ch"] and ms_cut[0]["after"] == []
+    ms_fit, trunc_fit, _ = grep_lines_with_spans(["before10ch", "NEEDLE"], re.compile("NEEDLE"), 5, 1, max_bytes=16)
+    assert trunc_fit is False and ms_fit[0]["before"] == ["before10ch"]
+
+    repo = tmp_path / "ag_root_cwd"
+    (repo / ".git").mkdir(parents=True)
+    dec, meta = spool_post_tool_output(
+        "claude", {"tool_name": "Bash", "tool_input": {"command": "cat huge.log"}, "cwd": "/", "workspacePaths": [str(repo)]},
+        mode="active", session_id="s-ag", call_id="c-ag", raw_text="row payload\n" * 1_500, spool_dir=tmp_path / "sp", now_ts=1_050.0,
+    )
+    assert dec is not None and meta is not None and meta["spool_id"].startswith("sp_")
+
+

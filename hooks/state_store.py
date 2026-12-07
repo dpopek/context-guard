@@ -7,12 +7,12 @@ from __future__ import annotations
 
 import errno
 import hashlib
+import importlib
 import io
 import json
 import os
 import re
 import sys
-import tempfile
 from contextlib import contextmanager
 from pathlib import Path
 from types import SimpleNamespace
@@ -156,7 +156,7 @@ def resolve_state_dir(payload: dict[str, Any], state_dir: str | None) -> Path:
         return Path(art.strip())
     else:
         conv_id = str(payload.get("conversationId") or payload.get("session_id") or payload.get("conversation_id") or "default")
-        base = Path(tempfile.gettempdir()) / f"context-guard-{re.sub(r'[^a-zA-Z0-9_.-]', '_', conv_id)}"
+        base = Path(str(importlib.import_module("tempfile").gettempdir())) / f"context-guard-{re.sub(r'[^a-zA-Z0-9_.-]', '_', conv_id)}"
     if isinstance((raw_agent := payload.get("agent_id")), str) and raw_agent.strip():
         agent_clean = raw_agent.strip()
         safe_agent = re.sub(r"[^a-zA-Z0-9_.-]", "_", agent_clean)[:32] or "agent"

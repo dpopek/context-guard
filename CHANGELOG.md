@@ -9,7 +9,7 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and [Sem
 - **CLI rewrites:** Default `cli_rewrites` (`auto`/`force`) drops `grep`/`find`/`tree` filters (opt-in `scoped`), preserves `npm` audit.
 - **`cg doctor` (`services/`):** Report hook registration separately from effective per-harness feature availability.
 - **Compaction warning (`hooks/`, `rules/`):** Rename `HARD STOP` label to `HIGH-WATERMARK WARNING`.
-- **Startup import trim (`hooks/`):** Defer `argparse` and `hooks.outline` off `PreToolUse` startup fast path.
+- **Startup import trim (`hooks/`):** Defer `argparse`, `tempfile`, and `hooks.outline` off `PreToolUse` and `state_store` fast path.
 
 ### Fixed
 - **Compaction profiles (`core/`):** preserve `1m`/`(1M)` slugs, Bedrock Claude & hyphenless GPT tiers, and `last_exec_model`.

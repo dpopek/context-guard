@@ -118,6 +118,18 @@ def test_pre_invocation_does_not_import_pre_tool_use() -> None:
     assert offenders == []
 
 
+def _dynamic_import_targets(tree: ast.AST) -> list[tuple[int, str]]:
+    out: list[tuple[int, str]] = []
+    for node in ast.walk(tree):
+        if not isinstance(node, ast.Call) or not node.args:
+            continue
+        fn, arg0 = node.func, node.args[0]
+        is_im = (isinstance(fn, ast.Name) and fn.id == "import_module") or (isinstance(fn, ast.Attribute) and fn.attr == "import_module")
+        if is_im and isinstance(arg0, ast.Constant) and isinstance(arg0.value, str):
+            out.append((node.lineno, arg0.value))
+    return out
+
+
 def _build_package_import_graph() -> dict[str, set[str]]:
     mod_paths: dict[str, Path] = {}
     for path in sorted(p for folder in _PROD_PACKAGES for p in (ROOT / folder).glob("*.py")):
@@ -159,6 +171,10 @@ def _build_package_import_graph() -> dict[str, set[str]]:
                     cand = ".".join(base.split(".")[:2])
                     if cand in mod_paths:
                         graph[mod_name].add(cand)
+        for _ln, raw in _dynamic_import_targets(tree):
+            cand = ".".join(raw.split(".")[:2]) if raw.split(".")[0] in _PROD_PACKAGES else ""
+            if raw in mod_paths or cand in mod_paths:
+                graph[mod_name].add(raw if raw in mod_paths else cand)
     return graph
 
 
@@ -544,32 +560,16 @@ def test_tests_do_not_access_private_production_symbols() -> None:
                         f"{path.name}:{node.lineno} accesses private {node.value.id}.{node.attr}"
                     )
             elif isinstance(node, ast.Call):
-                if isinstance(node.func, ast.Attribute) and node.func.attr == "setattr":
-                    if len(node.args) >= 2 and isinstance(node.args[0], ast.Name):
-                        target_mod = node.args[0].id
-                        attr_node = node.args[1]
-                        if (
-                            target_mod in module_aliases
-                            and isinstance(attr_node, ast.Constant)
-                            and isinstance(attr_node.value, str)
-                            and attr_node.value.startswith("_")
-                        ):
-                            violations.append(
-                                f"{path.name}:{node.lineno} monkeypatches private {target_mod}.{attr_node.value}"
-                            )
-                    elif (
-                        len(node.args) >= 2
-                        and isinstance(node.args[0], ast.Constant)
-                        and isinstance(node.args[0].value, str)
-                        and "." in node.args[0].value
-                    ):
-                        parts = node.args[0].value.split(".")
-                        if parts[0] in _PROD_PACKAGES and any(
-                            seg.startswith("_") and not seg.startswith("__") for seg in parts[1:]
-                        ):
-                            violations.append(
-                                f"{path.name}:{node.lineno} monkeypatches private {node.args[0].value}"
-                            )
+                if isinstance(node.func, ast.Attribute) and node.func.attr in ("setattr", "delattr"):
+                    kw = {k.arg: k.value for k in node.keywords if k.arg}
+                    first_arg = node.args[0] if node.args else kw.get("target")
+                    attr_node = node.args[1] if len(node.args) >= 2 else kw.get("name")
+                    if isinstance(first_arg, ast.Name) and first_arg.id in module_aliases and isinstance(attr_node, ast.Constant) and isinstance(attr_node.value, str) and attr_node.value.startswith("_"):
+                        violations.append(f"{path.name}:{node.lineno} monkeypatches private {first_arg.id}.{attr_node.value}")
+                    elif isinstance(first_arg, ast.Constant) and isinstance(first_arg.value, str) and "." in first_arg.value:
+                        parts = first_arg.value.split(".")
+                        if parts[0] in _PROD_PACKAGES and any(seg.startswith("_") and not seg.startswith("__") for seg in parts[1:]):
+                            violations.append(f"{path.name}:{node.lineno} monkeypatches private {first_arg.value}")
     assert violations == [], f"Private production symbol access in tests: {violations}"
 
 
@@ -713,6 +713,9 @@ def _scan_package_import_edges(src: str, pkg: str, rel: str) -> list[tuple[str, 
                         target = alias.name.split(".")[0]
                         if target in _PROD_PACKAGES and target != pkg:
                             edges.append((target, f"{rel}:{node.lineno} from {'.' * node.level} import {alias.name}"))
+    for lineno, mod_spec in _dynamic_import_targets(tree):
+        if (target := mod_spec.split(".")[0]) in _PROD_PACKAGES and target != pkg:
+            edges.append((target, f"{rel}:{lineno} import_module({mod_spec})"))
     return edges
 
 
@@ -733,6 +736,9 @@ def test_zero_package_level_import_cycles_and_strict_layer_dag() -> None:
     assert violations == [], f"Layer DAG violations detected: {violations}"
     assert _scan_package_import_edges("def f():\n    from bin import cg\n", "core", "core/x.py") == [
         ("bin", "core/x.py:2 from bin")
+    ]
+    assert _scan_package_import_edges("import importlib\nimportlib.import_module('bin.cg')\n", "core", "core/x.py") == [
+        ("bin", "core/x.py:2 import_module(bin.cg)")
     ]
 
 

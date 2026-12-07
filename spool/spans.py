@@ -184,9 +184,9 @@ def _pack_first_match_ctx(
                 continue
             rem, was_c = _pack_ctx_line(lines[target_idx], dst, eff_line_bytes, rem)
             ctx_clipped = ctx_clipped or was_c
-            if rem == 0:
+            if rem == 0 and ctx_clipped:
                 break
-        if rem == 0:
+        if rem == 0 and ctx_clipped:
             break
     before = list(reversed(before_rev))
     total_b = sum(len(x.encode("utf-8")) for x in before) + sum(len(x.encode("utf-8")) for x in after)

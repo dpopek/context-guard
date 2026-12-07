@@ -7,6 +7,7 @@ from spool.classifier import (
     compute_command_signature,
     is_verbose_override_command,
 )
+from spool.gc import SpoolGrepQuery, SpoolReadScope, SpoolSliceQuery
 from spool.mcp_server import is_cursor_spool_mcp_configured, serve_stdio, sync_cursor_spool_mcp
 from spool.receipts import (
     DEFAULT_MAX_SPOOL_ENTRY_BYTES,
@@ -33,11 +34,14 @@ from spool.receipts import (
     summarize_receipts,
     summarize_spool_lifecycle,
 )
+from spool.spans import SpoolBytePage
 from spool.store import (
     gc_spools,
     grep_spool,
     inspect_spool_health,
     list_spools,
+    query_spool_grep,
+    query_spool_slice,
     resolve_spool_dir,
     slice_spool,
     spool_post_tool_output,
@@ -50,6 +54,10 @@ __all__ = [
     "RECEIPTS_KEEP_ROWS",
     "RECEIPTS_LOCK_FILENAME",
     "RECEIPTS_MAX_BYTES",
+    "SpoolBytePage",
+    "SpoolGrepQuery",
+    "SpoolReadScope",
+    "SpoolSliceQuery",
     "VALID_SPOOL_ISOLATIONS",
     "append_receipt",
     "atomic_write_bytes",
@@ -69,6 +77,8 @@ __all__ = [
     "is_verbose_override_command",
     "list_spools",
     "persist_spool_delivery_verification",
+    "query_spool_grep",
+    "query_spool_slice",
     "read_spool_config",
     "read_spool_isolation_config",
     "receipts_path_for",

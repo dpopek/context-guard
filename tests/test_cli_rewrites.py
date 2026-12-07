@@ -777,8 +777,8 @@ def test_pre_tool_use_main_equals_harness_and_lazy_startup_imports(
 
     repo_root = Path(__file__).resolve().parent.parent
     proc = subprocess.run(
-        [sys.executable, "-c", "import sys, hooks.pre_tool_use as p; print('argparse' in sys.modules, 'hooks.outline' in sys.modules, 'hooks.markup_outliners' in sys.modules, hasattr(p, 'argparse'), hasattr(p, 'generate_outline'))"],
+        [sys.executable, "-c", "import sys, hooks.pre_tool_use as p; print('argparse' in sys.modules, 'tempfile' in sys.modules, 'hooks.outline' in sys.modules, 'hooks.markup_outliners' in sys.modules, hasattr(p, 'argparse'), hasattr(p, 'generate_outline'))"],
         cwd=str(repo_root), capture_output=True, text=True, check=True,
     )
-    assert proc.stdout.strip() == "False False False False False"
+    assert proc.stdout.strip() == "False False False False False False"
 

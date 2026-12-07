@@ -436,12 +436,12 @@ def handle_post_tool_use(harness: str, payload: dict[str, Any], stats_path: Path
             nat = isinstance((rs := payload.get("stepIdx")), int) and not isinstance(rs, bool) and rs > 0
             tc, tkey = spool_spans.resolve_verified_turn_key(payload, {} if nat else snap, sess_id)
             spool_dec, spool_meta = spool_store.spool_post_tool_output(
-                harness, payload, mode=out_mode, session_id=sess_id, call_id=cid, workspace_root=payload.get("cwd"),
+                harness, payload, mode=out_mode, session_id=sess_id, call_id=cid, workspace_root=_clean_cwd(payload.get("cwd")),
                 workspace_roots=ws_roots or None, turn_key=tkey, spool_dir=eff_spool_dir,
                 turn_correlation=tc, hook_duration_ms=round((time.perf_counter() - t0) * 1000.0, 3))
             spool_resp = harness_adapter.format_post_tool_spool_response(harness, spool_dec)
         elif ev == "PostToolBatch":
-            spool_receipts.persist_spool_delivery_verification(payload, harness=harness, session_id=sess_id, workspace_root=payload.get("cwd"), workspace_roots=ws_roots or None, spool_dir=eff_spool_dir)
+            spool_receipts.persist_spool_delivery_verification(payload, harness=harness, session_id=sess_id, workspace_root=_clean_cwd(payload.get("cwd")), workspace_roots=ws_roots or None, spool_dir=eff_spool_dir)
 
         batch_items = _batch_items(payload) if ev == "PostToolBatch" else []
         items = batch_items if ev == "PostToolBatch" else ([payload] if ev in ("PostToolUse", "PostToolUseFailure") else [])

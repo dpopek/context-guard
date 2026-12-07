@@ -398,6 +398,10 @@ def spool_tool_output(
     return (res[0], res[1]) if res is not None else None
 
 
+def _clean_payload_cwd(raw_c: Any) -> str | Path | None:
+    return raw_c if isinstance(raw_c, Path) else (raw_c.strip() if isinstance(raw_c, str) and raw_c.strip() not in ("", "/", "\\") else None)
+
+
 def spool_post_tool_output(
     harness: str, payload: Mapping[str, Any], *, mode: str, session_id: str, call_id: str,
     workspace_root: str | Path | None = None, workspace_roots: Sequence[str] | None = None,
@@ -414,7 +418,7 @@ def spool_post_tool_output(
     tool_name, raw_in, is_shell, shell_cmd, raw_resp, eff_raw, shape, up_trunc = cand
     if not is_shell and len(eff_raw.encode("utf-8", "replace") if isinstance(eff_raw, str) else eff_raw) < SPOOL_MIN_BYTES:
         return None, None  # MCP output: byte gate only (many short structured lines are usually fully re-read)
-    eff_ws_root = workspace_root if workspace_root is not None else (payload.get("cwd") if isinstance(payload.get("cwd"), (str, Path)) else None)
+    eff_ws_root = workspace_root if workspace_root is not None else _clean_payload_cwd(payload.get("cwd"))
     eff_ws_roots = workspace_roots if workspace_roots is not None else (extract_workspace_roots(payload) or None)
     _m, scope_key, ws_id, _cr, _s, eff_max, scope_err = _resolve_write_cfg(
         isolation=isolation, workspace_root=eff_ws_root, workspace_roots=eff_ws_roots,
@@ -681,7 +685,7 @@ def slice_spool(
     spool_dir: Path | None = None, now_ts: float | None = None,
     turn_key: str = "", turn_correlation: str = "unobserved", call_id: str = "",
 ) -> dict[str, Any]:
-    """Read a bounded verified line slice from a spooled blob and emit a recovery receipt."""
+    """Read a bounded verified line slice (<=32 KiB; use `query_spool_slice` to paginate bytes)."""
     return query_spool_slice(spool_id, SpoolSliceQuery(start_line=start_line, limit=limit, end_line=end_line), SpoolReadScope(
         workspace_root=workspace_root, workspace_roots=workspace_roots, session_id=session_id, isolation=isolation, harness=harness,
         receipts_path=receipts_path, on_reliability_failure=on_reliability_failure, spool_dir=spool_dir, now_ts=now_ts,
@@ -690,7 +694,7 @@ def slice_spool(
 
 
 def query_spool_grep(spool_id: str, query: SpoolGrepQuery, scope: SpoolReadScope = SpoolReadScope()) -> dict[str, Any]:
-    """Regex-search a verified spooled blob and emit a recovery receipt."""
+    """Regex-search a verified spooled blob via `SpoolGrepQuery` and emit a recovery receipt."""
     if not isinstance(spool_id, str) or not SPOOL_ID_RE.fullmatch(spool_id): return {"ok": False, "error": "invalid_spool_id"}
     _m, _sk, _ws, _cr, _s, scope_err = resolve_spool_scope(isolation=scope.isolation, workspace_root=scope.workspace_root, workspace_roots=scope.workspace_roots, session_id=scope.session_id)
     if scope_err is not None: return {"ok": False, "error": scope_err}
@@ -712,7 +716,7 @@ def grep_spool(
     spool_dir: Path | None = None, now_ts: float | None = None,
     turn_key: str = "", turn_correlation: str = "unobserved", call_id: str = "",
 ) -> dict[str, Any]:
-    """Regex-search a verified spooled blob and emit a recovery receipt."""
+    """Regex-search a verified spooled blob (<=32 KiB; use `query_spool_grep` for custom byte caps)."""
     return query_spool_grep(spool_id, SpoolGrepQuery(pattern=pattern, ignore_case=ignore_case, max_matches=max_matches, context_lines=context_lines), SpoolReadScope(
         workspace_root=workspace_root, workspace_roots=workspace_roots, session_id=session_id, isolation=isolation, harness=harness,
         receipts_path=receipts_path, on_reliability_failure=on_reliability_failure, spool_dir=spool_dir, now_ts=now_ts,
