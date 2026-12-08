@@ -1,4 +1,4 @@
-# Context-Guard (v5.7.1)
+# Context-Guard (v5.8.0)
 
 Zero-prompt token and context optimizer for **Antigravity**, **Claude Code**, **Cursor IDE** and **OpenAI Codex** on macOS, Linux and Windows: guarded reads, outlines, reversible output spooling, compaction hints, cost telemetry. Pure Python 3.9+ stdlib.
 
@@ -79,9 +79,9 @@ Default `"auto"` and `"force"` apply strictly lossless output flags (including `
 Clone anywhere (`~/.gemini/config/plugins/context-guard` for Antigravity; `CONTEXT_GUARD_HOME` overrides):
 
 ```bash
-CG_DIR=~/tools/context-guard  # or unpack dist/context-guard-v5.7.1.zip
+CG_DIR=~/tools/context-guard  # or unpack dist/context-guard-v5.8.0.zip
 git clone https://github.com/dpopek/context-guard.git "$CG_DIR"
-python3 "$CG_DIR/bin/install_harnesses.py" --install  # hooks + advox.context-guard-statusbar-5.7.1
+python3 "$CG_DIR/bin/install_harnesses.py" --install  # hooks + advox.context-guard-statusbar-5.8.0
 python3 "$CG_DIR/bin/install_harnesses.py" --status   # also: --dry-run, --pack-source <dir>, --uninstall
 ```
 

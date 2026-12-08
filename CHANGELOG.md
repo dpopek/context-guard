@@ -5,6 +5,8 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and [Sem
 
 ## [Unreleased]
 
+## [5.8.0] - 2026-12-08
+
 ### Changed
 - **CLI rewrites:** Default `cli_rewrites` (`auto`/`force`) drops `grep`/`find`/`tree` filters (opt-in `scoped`), preserves `npm` audit.
 - **`cg doctor` (`services/`):** Report hook registration separately from effective per-harness feature availability.
