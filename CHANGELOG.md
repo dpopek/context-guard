@@ -7,6 +7,7 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and [Sem
 
 ### Added
 - **Session cost (`services/`):** Sum one Claude session's tokens, input-equivalent and USD from its transcripts.
+- **Session ids (`services/`):** Accept only `[A-Za-z0-9_-]` ids so glob characters cannot match other sessions.
 
 ## [5.8.0] - 2026-12-08
 

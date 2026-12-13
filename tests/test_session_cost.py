@@ -83,6 +83,22 @@ def test_unpriced_model_is_counted_but_not_priced(tmp_path: Path) -> None:
     assert totals["unpriced_calls"] == 1
     assert totals["input_equivalent_tokens"] == 0
     assert totals["cost_usd"] == 0.0
+    assert (totals["input"], totals["output"]) == (10, 5)
+
+
+def test_priced_and_unpriced_mix_prices_only_the_priced_call(tmp_path: Path) -> None:
+    _write(tmp_path / "p" / "s.jsonl", [_line("m1", inp=1000, out=100), _line("m2", model="mystery-1")])
+    priced_only = compute(_copy_priced(tmp_path), ["s"])["totals"]["cost_usd"]
+    totals = compute(tmp_path, ["s"])["totals"]
+    assert totals["unpriced_calls"] == 1
+    assert totals["model_calls"] == 2
+    assert totals["cost_usd"] == priced_only > 0
+
+
+def _copy_priced(tmp_path: Path) -> Path:
+    other = tmp_path / "priced-only"
+    _write(other / "p" / "s.jsonl", [_line("m1", inp=1000, out=100)])
+    return other
 
 
 def test_missing_session_is_reported_not_found(tmp_path: Path) -> None:
@@ -102,3 +118,15 @@ def test_session_id_with_path_separator_finds_nothing(tmp_path: Path) -> None:
 def test_malformed_lines_are_skipped(tmp_path: Path) -> None:
     _write(tmp_path / "p" / "s.jsonl", [_line("m1"), "not json {", "[1, 2, 3]"])
     assert compute(tmp_path, ["s"])["totals"]["model_calls"] == 1
+
+
+@pytest.mark.parametrize("bad", ["*", "?", "[a]", "", "a..b", "a\\b", "a/b"])
+def test_unsafe_session_ids_find_nothing(tmp_path: Path, bad: str) -> None:
+    _write(tmp_path / "p" / "abc.jsonl", [_line("m1")])
+    assert session_files(tmp_path, bad) == []
+
+
+def test_uuid_session_id_still_works(tmp_path: Path) -> None:
+    sid = "123e4567-e89b-12d3-a456-426614174000"
+    _write(tmp_path / "p" / f"{sid}.jsonl", [_line("m1")])
+    assert len(session_files(tmp_path, sid)) == 1

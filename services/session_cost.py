@@ -8,6 +8,7 @@ de-duplicated by `message.id` across every file (a resumed or forked session cop
 from __future__ import annotations
 
 import json
+import re
 from pathlib import Path
 from typing import Any, Iterator, Sequence
 
@@ -15,12 +16,13 @@ from services.tariffs import TARIFF_EFFECTIVE_DATE, resolve_model_tariff
 from services.transcript_parsers import UsageEvent, parse_claude_record
 
 SCHEMA_VERSION = 1
+_SESSION_ID = re.compile(r"^[A-Za-z0-9_-]{1,128}\Z")
 _COUNTS = ("model_calls", "input", "cache_write", "cache_read", "output")
 
 
 def session_files(root: Path, session_id: str) -> list[Path]:
     """Main transcript and subagent transcripts of a session, sorted; `[]` when the main file is missing."""
-    if not session_id or "/" in session_id or "\\" in session_id or ".." in session_id:
+    if not _SESSION_ID.match(session_id):
         return []
     root = Path(root)
     mains = sorted(root.glob(f"*/{session_id}.jsonl"))
@@ -30,7 +32,7 @@ def session_files(root: Path, session_id: str) -> list[Path]:
     return sorted(set(mains + subs))
 
 
-def _records(path: Path) -> Any:
+def _records(path: Path) -> Iterator[dict[str, Any]]:
     try:
         handle = path.open("r", encoding="utf-8", errors="replace")
     except OSError:
@@ -100,9 +102,10 @@ def compute(root: Path, session_ids: Sequence[str]) -> dict[str, Any]:
         files = session_files(root, sid)
         sessions.append({"session_id": sid, "found": bool(files), "transcripts": len(files)})
         for event in _events(files):
-            if event.message_id and event.message_id in seen:
-                continue
-            seen.add(event.message_id)
+            if event.message_id:
+                if event.message_id in seen:
+                    continue
+                seen.add(event.message_id)
             _add_call(event, by_model.setdefault(event.model, _blank()), totals)
     return {
         "schema_version": SCHEMA_VERSION,
