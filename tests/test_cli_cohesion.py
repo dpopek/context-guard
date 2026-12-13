@@ -29,6 +29,7 @@ ALL_SUBCOMMANDS: tuple[str, ...] = (
     "eval",
     "explain",
     "export",
+    "session-cost",
     "status",
     "spool",
     "outline",

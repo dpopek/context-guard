@@ -116,6 +116,7 @@ Commands and flags: [README CLI Reference](README.md#cli-reference).
 | `bin/cg_eval.py` | Evidence, conformance and readiness CLI. |
 | `bin/cg_explain.py` | Thin CLI for `cg explain <event-id>`. |
 | `bin/cg_export.py` | Thin CLI for `cg export`. |
+| `bin/cg_session_cost.py` | Thin CLI for `cg session-cost`. |
 | `bin/cg_budget.py` | Budget advisor CLI. |
 | `bin/cg_status.py` | Status CLI. |
 | `bin/cg_spool.py` | Spool CLI and stdio MCP server. |

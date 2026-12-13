@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import importlib
 import json
 from pathlib import Path
 import sys
@@ -20,6 +21,7 @@ _SUBCOMMANDS: tuple[str, ...] = (
     "eval",
     "explain",
     "export",
+    "session-cost",
     "status",
     "spool",
     "outline",
@@ -34,6 +36,7 @@ Commands:
   eval       Run Evidence Engine replay, conformance, platform-matrix, and campaign gates
   explain    Explain a specific intervention, spool lifecycle, and evidence tier
   export     Export scrubbed telemetry events off the hot path (--otel)
+  session-cost  Sum one or more sessions' model calls, tokens and list-price cost
   status     Show token savings, outcomes, and usage reports
   spool      Inspect, search, GC, or serve reversible output spools
   outline    Generate a structural outline for source files
@@ -150,6 +153,8 @@ def _dispatch_subcommand(cmd: str, rest: list[str]) -> int:
         from bin.cg_export import main as export_main
 
         return int(export_main(rest))
+    if cmd == "session-cost":
+        return int(importlib.import_module("bin.cg_session_cost").main(rest))
     if cmd == "status":
         from bin.cg_status import main as status_main
 
@@ -176,7 +181,7 @@ def _dispatch_subcommand(cmd: str, rest: list[str]) -> int:
 
 
 def main(argv: list[str] | None = None) -> int:
-    """Dispatch `cg` subcommands (`budget`, `doctor`, `eval`, `explain`, `export`, `status`, `spool`, `outline`, `help`)."""
+    """Dispatch `cg` subcommands (`budget`, `doctor`, `eval`, `explain`, `export`, `session-cost`, `status`, `spool`, `outline`, `help`)."""
     args = list(sys.argv[1:] if argv is None else argv)
     if not args or args[0] in ("-h", "--help"):
         print(_HELP_TEXT, end="")

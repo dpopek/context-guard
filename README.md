@@ -93,6 +93,7 @@ cg eval --conformance                         # 10 gates (--platform-matrix, --o
 cg eval --hardening-check                     # 8 gates (--governor-check, --cursor-conformance, --ledger-verify, --readiness, --save-gate, --pilot/--release --plan)
 cg explain <event-id>                         # scrubbed spool lifecycle & tier (--json)
 cg export --otel --output /tmp/otel.json      # off-hot-path OTLP/JSON (--ndjson, --endpoint)
+cg session-cost <session-id>...                # calls, tokens, list-price USD (--json, --root DIR; exit 3 = id not found)
 cg budget --preamble --mcp --recommendations  # passive audit (--probe --probe-timeout 3)
 cg status --short                             # cg help [cmd], cg spool list --json, cg outline <file>
 python3 "$CG_DIR/bin/cg_status.py" --short    # --claude-hud/--markdown/--json/--outcomes/--usage/--doctor/--replay/--benchmark/--public-json
