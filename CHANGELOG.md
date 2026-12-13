@@ -5,6 +5,9 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and [Sem
 
 ## [Unreleased]
 
+### Added
+- **Session cost (`services/`):** Sum one Claude session's tokens, input-equivalent and USD from its transcripts.
+
 ## [5.8.0] - 2026-12-08
 
 ### Changed

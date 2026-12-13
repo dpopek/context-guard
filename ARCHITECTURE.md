@@ -94,6 +94,7 @@ Outliners and telemetry, also in `hooks/`:
 | `services/usage_report.py` | Formats token usage, cache share, preambles, sunset. |
 | `services/outcomes_report.py` | Outcomes v4 & call/step-weighted cost attribution. |
 | `services/tariffs.py` | 2026 tariffs, Antigravity aliases (`TARIFF_EFFECTIVE_DATE`). |
+| `services/session_cost.py` | Per-session Claude cost from transcripts (tokens, input-equivalent, USD). |
 
 ## Evidence
 
