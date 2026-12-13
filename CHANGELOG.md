@@ -5,6 +5,8 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and [Sem
 
 ## [Unreleased]
 
+## [5.9.0] - 2026-12-13
+
 ### Added
 - **`cg session-cost`:** Sum Claude sessions' model calls, tokens and list-price USD from transcripts (`--json`, `--root`).
 
