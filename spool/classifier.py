@@ -33,6 +33,8 @@ _VERBOSE_FLAGS = frozenset({"-v", "-vv", "-vvv", "--verbose", "--tb=long", "--tb
 _SHELL_TOOLS = frozenset({"Bash", "Shell", "run_command", "run_terminal_cmd", "shell", "exec", "exec_command"})
 _READER_BINS = frozenset({"cat", "head", "tail", "sed", "awk", "less", "more", "bat", "nl"})
 _O_FLAGS = getattr(os, "O_BINARY", 0) | getattr(os, "O_NOFOLLOW", 0)
+_AG_EXIT_RE = re.compile(r"^(?:Command exited with code (-?\d+)\.?|Exited with code (-?\d+)\.?)", re.MULTILINE)
+_AG_SKIP_SPOOL_RE = re.compile(r"Tool is running as a background task with task id:|The tool's output was truncated due to being too long\.|steps[/\\]\d+[/\\]output\.txt")
 
 
 def split_lines(norm: str) -> list[str]:
@@ -582,12 +584,15 @@ def prepare_post_tool_spool_candidate(
     rc = raw_in.get("command") or raw_in.get("cmd") or raw_in.get("CommandLine")
     shell_cmd = rc if isinstance(rc, str) else (" ".join(str(x) for x in rc) if isinstance(rc, list) else "")
     inner = str(raw_in.get("name") or raw_in.get("tool_name") or "") if tool_name == "call_mcp_tool" else tool_name
-    raw_resp = payload.get("tool_output") if harness == "cursor" else payload.get("tool_response", payload.get("tool_output"))
+    raw_resp = payload.get("tool_output") if harness == "cursor" else (
+        payload["result"] if harness == "antigravity" and payload.get("result") is not None
+        else payload.get("tool_response", payload.get("toolResponse", payload.get("tool_output")))
+    )
     if harness == "cursor":
         raw_resp = _decode_cursor_tool_output(raw_resp)
     if isinstance(raw_resp, Mapping) and raw_resp.get("structuredContent") is not None:
         return None
-    eligible = is_shell or tool_name.startswith(("mcp__", "MCP:")) or tool_name == "call_mcp_tool"
+    eligible = is_shell or tool_name.startswith(("mcp__", "MCP:", "mcp_")) or tool_name == "call_mcp_tool"
     is_self = inner.rsplit("__", 1)[-1].rsplit(":", 1)[-1] in _SELF_MCP_LEAVES or (is_shell and bool(_SELF_CLI_RE.search(shell_cmd)))
     if not tool_name or tool_name in _SKIP_SPOOL_TOOLS or not eligible or is_self or has_tool_error_signal(payload, raw_resp):
         return None
@@ -595,6 +600,11 @@ def prepare_post_tool_spool_candidate(
     eff_raw: str | bytes | None = raw_text if raw_text is not None else ext_text
     if not isinstance(eff_raw, (str, bytes)):
         return None
+    if harness == "antigravity" and isinstance(eff_raw, str):
+        if _AG_SKIP_SPOOL_RE.search(eff_raw):
+            return None
+        if is_shell and (m := _AG_EXIT_RE.search(eff_raw)) and int(m.group(1) if m.group(1) is not None else m.group(2)) != 0:
+            return None
     if raw_text is not None and shape is None:
         shape = "bytes" if isinstance(raw_text, bytes) else "str"
     up_trunc = bool(payload.get("truncated") or payload.get("is_truncated") or (isinstance(raw_resp, Mapping) and (raw_resp.get("truncated") or raw_resp.get("is_truncated"))))

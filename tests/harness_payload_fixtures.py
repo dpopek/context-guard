@@ -202,6 +202,7 @@ def ag_pre_read_payload(
     byte_offset: int = 0,
     conversation_id: str = "conv-ag-01",
     transcript_path: str | Path | None = None,
+    last_user_input: str | None = None,
 ) -> dict[str, Any]:
     """Build an Antigravity PreToolUse `read_file` payload."""
     args: dict[str, Any] = {"Path": str(path)}
@@ -221,6 +222,59 @@ def ag_pre_read_payload(
     }
     if transcript_path is not None:
         payload["artifactDirectoryPath"] = str(transcript_path)
+    if last_user_input is not None:
+        payload["lastUserInput"] = last_user_input
+    return payload
+
+
+def ag_pre_shell_payload(
+    command: str,
+    *,
+    step_idx: int = 1,
+    call_id: str | None = "ag_cmd_01",
+    conversation_id: str = "conv-ag-01",
+    cwd: str | Path | None = None,
+    workspace_paths: list[str] | None = None,
+    last_user_input: str | None = None,
+) -> dict[str, Any]:
+    """Build an Antigravity PreToolUse `run_command` payload."""
+    tool_call: dict[str, Any] = {"name": "run_command", "args": {"CommandLine": command}}
+    if call_id is not None:
+        tool_call["id"] = call_id
+    payload: dict[str, Any] = {
+        "conversationId": conversation_id,
+        "stepIdx": step_idx,
+        "toolCall": tool_call,
+    }
+    if cwd is not None:
+        payload["cwd"] = str(cwd)
+    if workspace_paths is not None:
+        payload["workspacePaths"] = list(workspace_paths)
+    if last_user_input is not None:
+        payload["lastUserInput"] = last_user_input
+    return payload
+
+
+def ag_post_shell_payload(
+    command: str,
+    *,
+    result: Any = None,
+    error: str | None = None,
+    step_idx: int = 1,
+    call_id: str | None = "ag_cmd_01",
+    conversation_id: str = "conv-ag-01",
+    cwd: str | Path | None = None,
+    workspace_paths: list[str] | None = None,
+) -> dict[str, Any]:
+    """Build an Antigravity PostToolUse `run_command` payload."""
+    payload = ag_pre_shell_payload(
+        command, step_idx=step_idx, call_id=call_id, conversation_id=conversation_id,
+        cwd=cwd, workspace_paths=workspace_paths,
+    )
+    if result is not None:
+        payload["result"] = result
+    if error is not None:
+        payload["error"] = error
     return payload
 
 

@@ -15,25 +15,17 @@ from core.platform_io import warn
 DEFAULT_USER_CONFIG_PATH = Path.home() / ".config" / "context-guard" / "config.json"
 KNOWN_HARNESSES = ("antigravity", "claude", "cursor", "codex")
 REQUIRED_CONFIG_KEYS: tuple[str, ...] = (
-    "read_confirm_policy",
-    "optimizers",
-    "integrations",
-    "regret_window_steps",
-    "policy_packs",
-    "model_labels",
+    "read_confirm_policy", "optimizers", "integrations", "regret_window_steps", "policy_packs", "model_labels",
 )
 READ_CONFIRM_POLICIES: frozenset[str] = frozenset({"strict", "bounded"})
 OPTIMIZER_MODES: frozenset[str] = frozenset({"active", "shadow", "off"})
 CLI_REWRITE_MODES: frozenset[str] = frozenset({"auto", "scoped", "force", "shadow", "off"})
+SUBAGENT_MODEL_MODES: frozenset[str] = frozenset({"flash", "flash_lite", "off"})
 SHELL_EDIT_GUARD_MODES: frozenset[str] = frozenset({"off", "shadow", "warn", "active", "block"})
 INTEGRATION_MODES: frozenset[str] = frozenset({"active", "off"})
 SPOOL_ISOLATION_MODES: frozenset[str] = frozenset({"workspace", "session", "global"})
 DEFAULT_MAX_SPOOL_ENTRY_BYTES = 4 * 1024 * 1024
-LEGACY_SECURITY_CONFIG_KEYS: tuple[str, ...] = (
-    "restricted_bq_datasets",
-    "allowed_bq_views_dataset",
-    "enforce_governance_policy",
-)
+LEGACY_SECURITY_CONFIG_KEYS: tuple[str, ...] = ("restricted_bq_datasets", "allowed_bq_views_dataset", "enforce_governance_policy")
 LEGACY_SECURITY_DOMAIN_MAP: dict[str, frozenset[str]] = {
     "restricted_bq_datasets": frozenset({"bigquery_guard", "bigquery", "bq"}),
     "allowed_bq_views_dataset": frozenset({"bigquery_guard", "bigquery", "bq"}),
@@ -159,25 +151,16 @@ def default_runtime_config() -> dict[str, Any]:
     return {
         "read_confirm_policy": "strict",
         "optimizers": {
-            "range_trim": "active",
-            "auto_outline": "active",
-            "cli_rewrites": "auto",
-            "output_spool": "off",
-            "shell_edit_guard": "off",
+            "range_trim": "active", "auto_outline": "active", "cli_rewrites": "auto",
+            "output_spool": "off", "shell_edit_guard": "off", "subagent_model": "flash",
         },
-        "integrations": {
-            "atlassian_twg": "off",
-            "cursor_spool_mcp": "off",
-        },
+        "integrations": {"atlassian_twg": "off", "cursor_spool_mcp": "off"},
         "spool": {"isolation": "workspace", "max_spool_entry_bytes": DEFAULT_MAX_SPOOL_ENTRY_BYTES},
         "regret_window_steps": 2,
         "policy_packs": [],
         "model_labels": {},
-        "repo_map_path": None,
-        "workspace_root": None,
-        "legacy_security_keys": (),
-        "config_path": None,
-        "config_error": None,
+        "repo_map_path": None, "workspace_root": None, "legacy_security_keys": (),
+        "config_path": None, "config_error": None,
     }
 
 
@@ -243,6 +226,11 @@ def load_runtime_config(config_path: Path | None = None) -> dict[str, Any]:
             if not isinstance(sval, str) or sval not in SHELL_EDIT_GUARD_MODES:
                 return {**defaults, "config_path": str(eff_path), "config_error": "invalid 'optimizers.shell_edit_guard'"}
             opt_out["shell_edit_guard"] = sval
+        if "subagent_model" in raw_opts:
+            smval = raw_opts["subagent_model"]
+            if not isinstance(smval, str) or smval not in SUBAGENT_MODEL_MODES:
+                return {**defaults, "config_path": str(eff_path), "config_error": "invalid 'optimizers.subagent_model'"}
+            opt_out["subagent_model"] = smval
 
     int_out = dict(defaults["integrations"])
     raw_ints = raw.get("integrations")
@@ -267,17 +255,8 @@ def load_runtime_config(config_path: Path | None = None) -> dict[str, Any]:
     raw_labels = raw.get("model_labels", {})
     if not isinstance(raw_labels, dict):
         return {**defaults, "config_path": str(eff_path), "config_error": "invalid 'model_labels': expected object"}
-    model_labels = {
-        h: v.strip()
-        for h, v in raw_labels.items()
-        if h in KNOWN_HARNESSES and isinstance(v, str) and v.strip()
-    }
-
-    legacy_keys = tuple(
-        k
-        for k in LEGACY_SECURITY_CONFIG_KEYS
-        if raw.get(k) not in (None, False, "", [])
-    )
+    model_labels = {h: v.strip() for h, v in raw_labels.items() if h in KNOWN_HARNESSES and isinstance(v, str) and v.strip()}
+    legacy_keys = tuple(k for k in LEGACY_SECURITY_CONFIG_KEYS if raw.get(k) not in (None, False, "", []))
     ws_raw = raw.get("workspace_root")
     workspace_root = str(Path(ws_raw).expanduser()) if isinstance(ws_raw, str) and ws_raw.strip() else None
     rm_raw = raw.get("repo_map_path")
@@ -297,19 +276,12 @@ def load_runtime_config(config_path: Path | None = None) -> dict[str, Any]:
         return {**defaults, "config_path": str(eff_path), "config_error": gov_err}
 
     out: dict[str, Any] = {
-        "read_confirm_policy": read_policy,
-        "optimizers": opt_out,
-        "integrations": int_out,
-        "regret_window_steps": regret_raw,
-        "policy_packs": [dict(p) for p in raw_packs],
-        "model_labels": model_labels,
-        "repo_map_path": repo_map_path,
-        "workspace_root": workspace_root,
-        "legacy_security_keys": legacy_keys,
-        "spool": spool_out,
+        "read_confirm_policy": read_policy, "optimizers": opt_out, "integrations": int_out,
+        "regret_window_steps": regret_raw, "policy_packs": [dict(p) for p in raw_packs],
+        "model_labels": model_labels, "repo_map_path": repo_map_path, "workspace_root": workspace_root,
+        "legacy_security_keys": legacy_keys, "spool": spool_out,
         **({"concise_rules": raw["concise_rules"]} if "concise_rules" in raw else {}),
-        "config_path": str(eff_path),
-        "config_error": None,
+        "config_path": str(eff_path), "config_error": None,
     }
     if gov_out is not None:
         out["governor"] = gov_out

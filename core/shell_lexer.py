@@ -47,12 +47,12 @@ __all__ = [
     "normalize_cmd_basename",
     "prepare_shell_lines",
     "resolve_shell_targets",
-    "rewrite_standard_cli_flags",
     "split_leading_cd_prefix",
     "split_pipeline",
     "split_shell_segments",
     "split_unquoted_segments",
     "strip_command_wrappers",
+    "token_spans",
     "tokenize_shell_segment",
     "unquoted_text",
 ]
@@ -313,16 +313,6 @@ def first_segment_tokens(command: str, *, os_name: str | None = None) -> list[st
 
 _SKIP_REDIR_TOKENS = frozenset({">", ">>", "1>", "1>>", "2>", "2>>", "&>", "&>>", "<", "<<", "<<-", "<<<", "0<", "0<<", "0<<<"})
 _NON_FILE_TARGETS = frozenset({"/dev/null", "/dev/stdout", "/dev/stderr", "/dev/tty", "/dev/zero", "nul", "NUL", "-"})
-_PYTEST_SINGLE_CMD_RE = re.compile(r"^\s*(?:(?:poetry|uv|pipenv|pdm)\s+run\s+)?(?:(?:[\w./-]+/)?pytest|(?:[\w./-]+/)?python3?(?:\.\d+)?\s+-m\s+pytest)(?:\s+.*)?$")
-_VITEST_SINGLE_CMD_RE = re.compile(r"^\s*(?:(?:npx|pnpm|yarn)\s+)?(?:[\w./-]+/)?vitest(?:\s+run)?(?:\s+.*)?$")
-_GREP_EXCLUDED_DIRS = frozenset({".git", ".mypy_cache", ".pytest_cache", "__pycache__", "node_modules", "venv", ".venv", ".ruff_cache"})
-_GREP_CACHE_EXCLUDE_FLAGS = "-I " + " ".join(f"--exclude-dir={d}" for d in sorted(_GREP_EXCLUDED_DIRS))
-_GREP_FILE_EXCLUDE_FLAGS = " ".join(f"'--exclude={p}'" for p in ("*.min.js", "*.min.css", "*.map", "package-lock.json", "pnpm-lock.yaml", "yarn.lock"))
-_GREP_BIN_RE = re.compile(r"^((?:[\w./-]+/)?grep)\s+(.+)$", re.DOTALL)
-_GREP_RECURSIVE_FLAG_RE = re.compile(r"(?:^|\s)(?:-[a-zA-Z]*[rR][a-zA-Z]*|--recursive)(?:\s|$)")
-_FIND_EXCLUDED_DIRS = frozenset({".git", "node_modules", "__pycache__", ".venv"})
-_FIND_EXCLUDE_FLAGS = " ".join(f"-not -path '*/{d}/*'" for d in (".git", "node_modules", "__pycache__", ".venv"))
-_FIND_UNSAFE_TOKS = frozenset({"-o", "-or", "-prune", "-not", "!", "(", ")", "-exec", "-execdir", "-ok", "-okdir", "-delete", "-fprint", "-fprint0", "-fprintf", "-fls", "-quit", "-help", "--help"})
 _WRITE_MODE_RE = re.compile(r"""(?:^|,)\s*(?:mode\s*=\s*)?['"][^'"]*(?:w|a|x|\+)[^'"]*['"]""")
 _MODE_OPEN_PATTERNS: dict[str, tuple[re.Pattern[str], ...]] = {
     "python": (re.compile(r"""\bopen\(\s*(['"])([^'"]+)\1\s*,([^)]*)\)""", re.DOTALL), re.compile(r"""\bPath\(\s*(['"])([^'"]+)\1\s*\)\s*\.\s*open\(([^)]*)\)""", re.DOTALL)),
@@ -431,7 +421,8 @@ def _read_shell_word(text: str, i: int, stop: str = "") -> tuple[int, str]:
     return i, "".join(buf)
 
 
-def _token_spans(text: str) -> list[tuple[int, int, str]]:
+def token_spans(text: str) -> list[tuple[int, int, str]]:
+    """Return `(start, end, word)` spans for whitespace-delimited shell words in `text`."""
     spans, i, n = [], 0, len(text)
     while i < n:
         while i < n and text[i].isspace():
@@ -441,101 +432,6 @@ def _token_spans(text: str) -> list[tuple[int, int, str]]:
             spans.append((i, end, word))
             i = end
     return spans
-
-
-def _split_leading_env_prefix(stripped: str) -> tuple[str, str] | None:
-    spans, idx = _token_spans(stripped), 0
-    while idx < len(spans) and ((_ASSIGNMENT_RE.match(spans[idx][2]) and not any(c in spans[idx][2] for c in ";|&<>()")) or normalize_cmd_basename(spans[idx][2]) == "env"):
-        if normalize_cmd_basename(spans[idx][2]) != "env":
-            idx += 1
-            continue
-        idx += 1
-        while idx < len(spans) and spans[idx][2].startswith("-") and spans[idx][2] != "--":
-            fl = spans[idx][2]
-            if fl in ("-S", "--split-string") or fl.startswith("--split-string="):
-                return None
-            idx += 2 if fl in ("-u", "--unset", "-C", "--chdir") and idx + 1 < len(spans) else 1
-        idx += 1 if idx < len(spans) and spans[idx][2] == "--" else 0
-    return None if idx >= len(spans) else (stripped[: spans[idx][0]], stripped[spans[idx][0] :])
-
-
-def _rewrite_grep_cmd(body: str) -> str | None:
-    if not (m := _GREP_BIN_RE.match(body)):
-        return None
-    raw_args, unq = m.group(2), f" {unquoted_text(m.group(2))} "
-    if not _GREP_RECURSIVE_FLAG_RE.search(unq) or "--exclude-dir" in unq or (tokens := tokenize_shell_segment(raw_args, os_name=os.name)) is None:
-        return None
-    if any(_GREP_EXCLUDED_DIRS.intersection(t.replace("\\", "/").split("/")) for t in [x for x in tokens if not x.startswith("-")][1:]):
-        return None
-    after_dd, add_file = False, True
-    for tok in tokens:
-        after_dd = after_dd or tok == "--"
-        if (not after_dd and tok.startswith(("--exclude", "--include"))) or (base := os.path.basename(tok).lower()) in ("package-lock.json", "pnpm-lock.yaml", "yarn.lock") or base.endswith((".min.js", ".min.css", ".map")):
-            add_file = False
-            break
-    return f"{m.group(1)} {_GREP_CACHE_EXCLUDE_FLAGS}{' ' + _GREP_FILE_EXCLUDE_FLAGS if add_file else ''} {raw_args}"
-
-
-def _rewrite_find_cmd(body: str, tokens: list[str]) -> str | None:
-    if any(t in _FIND_UNSAFE_TOKS or t.startswith(("-path", "-wholename", "-ipath", "-iwholename", "-regex")) for t in tokens[1:]) or any(d in body for d in _FIND_EXCLUDED_DIRS):
-        return None
-    spans, idx = _token_spans(body), 1
-    while idx < len(spans) and spans[idx][2] in ("-H", "-L", "-P"):
-        idx += 1
-    while idx < len(spans) and not spans[idx][2].startswith("-"):
-        if _FIND_EXCLUDED_DIRS.intersection(spans[idx][2].replace("\\", "/").split("/")):
-            return None
-        idx += 1
-    return f"{body} {_FIND_EXCLUDE_FLAGS}" if idx >= len(spans) else f"{body[:spans[idx][0]]}{_FIND_EXCLUDE_FLAGS} {body[spans[idx][0]:]}"
-
-
-def _has_opt(tokens: Sequence[str], exact: tuple[str, ...], prefixes: tuple[str, ...] = ()) -> bool:
-    return any(t in exact or (prefixes and t.startswith(prefixes)) for t in tokens)
-
-
-def rewrite_standard_cli_flags(command_line: str, *, include_scope_filters: bool = False) -> str | None:
-    """Append lossless output-trimming flags to single-statement CLI commands when safe."""
-    if not isinstance(command_line, str) or not command_line.strip():
-        return None
-    cd_prefix, remainder = split_leading_cd_prefix(command_line.strip())
-    stripped = remainder.strip()
-    if not stripped or any(op in stripped for op in ("\n", "`", "$(")) or any(op in unquoted_text(stripped) for op in (";", "&&", "||", "|", "&", ">", "<")):
-        return None
-    if (split_env := _split_leading_env_prefix(stripped)) is None:
-        return None
-    env_prefix, body = split_env
-    if not (tokens := tokenize_shell_segment(body, os_name=os.name)):
-        return None
-    pfx = f"{cd_prefix}{env_prefix}"
-    if include_scope_filters and (grep_rw := _rewrite_grep_cmd(body)) is not None:
-        return f"{pfx}{grep_rw}"
-    if "--" in tokens:
-        return None
-    b0, suffix = normalize_cmd_basename(tokens[0]), ""
-    if b0 == "git":
-        i = 1
-        while i + 1 < len(tokens) and tokens[i] == "-C":
-            i += 2
-        suffix = "-sb" if i == len(tokens) - 1 and tokens[i] == "status" else ""
-    elif include_scope_filters and b0 == "find":
-        return f"{pfx}{rw}" if (rw := _rewrite_find_cmd(body, tokens)) else None
-    elif _PYTEST_SINGLE_CMD_RE.match(body) and not _has_opt(tokens, ("--quiet", "--verbose"), ("--tb", "--verbosity")) and not any(re.fullmatch(r"-[a-zA-Z]*[qv][a-zA-Z]*", t) for t in tokens):
-        suffix = "-q --tb=short --no-header"
-    elif b0 == "cargo" and tokens[1:2] in (["test"], ["build"], ["check"], ["clippy"]) and not _has_opt(tokens[2:], ("--quiet", "--verbose", "--nocapture", "-h", "--help"), ("--message-format",)) and not any(re.fullmatch(r"-[qv]+", t) for t in tokens[2:]):
-        suffix = "-q"
-    elif _VITEST_SINGLE_CMD_RE.match(body) and not re.search(r"(?:^|\s)(?:--silent|--reporter)(?:\s|$|=)", body) and not _has_opt(tokens[1:], ("-h", "--help")):
-        suffix = "--reporter=dot"
-    elif include_scope_filters and b0 == "tree" and not _has_opt(tokens[1:], ("--gitignore", "-h", "--help", "--version"), ("-I",)) and not any(_FIND_EXCLUDED_DIRS.intersection(t.replace("\\", "/").split("/")) for t in tokens[1:] if not t.startswith("-")):
-        suffix = "-I '.git|node_modules|__pycache__|.venv'"
-    elif (pip_off := 4 if b0.startswith("python") and tokens[1:4] == ["-m", "pip", "install"] else (3 if b0 == "uv" and tokens[1:3] == ["pip", "install"] else (2 if b0 in ("pip", "pip3") and tokens[1:2] == ["install"] else -1))) >= 0 and len(tokens) > pip_off and not _has_opt(tokens[pip_off:], ("--quiet", "--verbose", "--dry-run", "-h", "--help")) and not any(re.fullmatch(r"-[qv]+", t) for t in tokens[pip_off:]):
-        suffix = "-q"
-    elif b0 == "npm" and tokens[1:2] in (["install"], ["ci"]) and not _has_opt(tokens[2:], ("--no-fund", "--fund", "--silent", "-s", "--json", "-h", "--help"), ("--loglevel",)):
-        suffix = "--no-fund"
-    elif (r_idx := 2 if b0 in ("uv", "poetry", "pdm", "pipenv") and tokens[1:2] == ["run"] and len(tokens) > 2 and normalize_cmd_basename(tokens[2]) == "ruff" else (0 if b0 == "ruff" else -1)) >= 0 and tokens[r_idx + 1 : r_idx + 2] == ["check"] and not _has_opt(tokens[r_idx + 2 :], ("--output-format", "-q", "--quiet", "-s", "--silent", "-v", "--verbose", "--diff", "--show-files", "-h", "--help"), ("--output-format=",)):
-        suffix = "--output-format concise"
-    elif (b0 == "tsc" or (b0 in ("npx", "bunx") and tokens[1:2] == ["tsc"]) or (b0 == "pnpm" and (tokens[1:2] == ["tsc"] or tokens[1:3] == ["exec", "tsc"]))) and not _has_opt(tokens[1:], ("--pretty", "-h", "--help", "-v", "--version", "--showConfig", "--listFilesOnly"), ("--pretty=",)):
-        suffix = "--pretty false"
-    return f"{pfx}{body} {suffix}" if suffix else None
 
 
 def _strip_heredocs(command_line: str) -> tuple[str, list[str]]:

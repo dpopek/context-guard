@@ -10,6 +10,7 @@ from typing import Any
 import pytest
 
 from core.cold_cache import (
+    ANTIGRAVITY_COMPACTION_PROFILE,
     CLAUDE_IDLE_COMPACT_MIN_TOKENS,
     COLD_GAP_MINUTES,
     COMPACTION_PROFILES,
@@ -57,12 +58,13 @@ def test_parse_iso_ts_accepts_z_any_fraction_and_naive_as_utc() -> None:
 
 def test_cold_hint_thresholds_per_harness() -> None:
     now, big = BASE + 3600, MIN_CONTEXT_TOKENS
-    assert COLD_GAP_MINUTES == {"claude": 60, "antigravity": 30}
+    assert COLD_GAP_MINUTES == {"claude": 60, "antigravity": 6}
     assert cold_hint("claude", LastCall(BASE, big), now) is not None
     assert cold_hint("claude", LastCall(BASE + 60, big), now) is None  # 59 min
     assert cold_hint("claude", LastCall(BASE, big - 1), now) is None
-    assert cold_hint("antigravity", LastCall(now - 1800, big), now) is not None
-    assert cold_hint("antigravity", LastCall(now - 1740, big), now) is None  # 29 min
+    assert cold_hint("antigravity", LastCall(now - 360, 70_000), now) is not None
+    assert cold_hint("antigravity", LastCall(now - 300, 70_000), now) is None  # 5 min
+    assert cold_hint("antigravity", LastCall(now - 360, 69_999), now) is None
     assert cold_hint("codex", LastCall(BASE, big), now) is None
     assert cold_hint("claude", None, now) is None
     assert cold_hint("claude", LastCall(now + 600, big), now) is None  # clock skew
@@ -279,10 +281,10 @@ def test_step_metrics_carry_created_at_into_cursor() -> None:
 
 def test_antigravity_cold_return_hints_once_per_call(tmp_path: Path) -> None:
     base = parse_iso_ts(AG_TS) or 0.0
-    first = _ag(tmp_path, [_planner(5, 150_000, AG_TS)], base + 31 * 60)
+    first = _ag(tmp_path, [_planner(5, 110_000, AG_TS)], base + 31 * 60)
     assert [m[:25] for m in _messages(first)] == ["CONTEXT-GUARD COLD CACHE:"]
     assert _ag(tmp_path, [], base + 32 * 60, steps=11) == {}  # Review Focus 5
-    assert _ag(tmp_path / "warm", [_planner(5, 150_000, AG_TS)], base + 29 * 60) == {}
+    assert _ag(tmp_path / "warm", [_planner(5, 110_000, AG_TS)], base + 5 * 60) == {}
 
 
 def test_antigravity_cold_hint_replaces_soft_reminder_but_not_hard_stop(tmp_path: Path) -> None:
@@ -296,10 +298,10 @@ def test_antigravity_cold_hint_replaces_soft_reminder_but_not_hard_stop(tmp_path
 def test_antigravity_no_hint_for_subagent_missing_timestamp_or_after_checkpoint(tmp_path: Path) -> None:
     base = parse_iso_ts(AG_TS) or 0.0
     sub_head = json.dumps({"step_index": 0, "type": "USER_INPUT", "content": "<SYSTEM_MESSAGE>delegated task</SYSTEM_MESSAGE>"})
-    assert _ag(tmp_path / "sub", [sub_head, _planner(5, 150_000, AG_TS)], base + 31 * 60) == {}
-    assert _ag(tmp_path / "nots", [_planner(5, 150_000, AG_TS), _planner(6, 150_000)], base + 31 * 60) == {}  # Review Focus 4
+    assert _ag(tmp_path / "sub", [sub_head, _planner(5, 110_000, AG_TS)], base + 31 * 60) == {}
+    assert _ag(tmp_path / "nots", [_planner(5, 110_000, AG_TS), _planner(6, 110_000)], base + 31 * 60) == {}  # Review Focus 4
     cp = json.dumps({"step_index": 6, "type": "CHECKPOINT"})
-    assert _ag(tmp_path / "cp", [_planner(5, 150_000, AG_TS), cp], base + 31 * 60) == {}
+    assert _ag(tmp_path / "cp", [_planner(5, 110_000, AG_TS), cp], base + 31 * 60) == {}
 
 
 def test_antigravity_cold_hint_records_soft_cooldown_only_when_it_replaces_the_reminder(tmp_path: Path) -> None:
@@ -307,7 +309,7 @@ def test_antigravity_cold_hint_records_soft_cooldown_only_when_it_replaces_the_r
     soft = _messages(_ag(tmp_path / "soft", [_planner(5, SOFT_CONTEXT_TOKENS, AG_TS)], base + 31 * 60, steps=12))
     assert len(soft) == 1 and soft[0].startswith("CONTEXT-GUARD COLD CACHE:")
     assert read_session_state(tmp_path / "soft" / "state")["last_compact_warn_step"] == 12
-    alone = _messages(_ag(tmp_path / "alone", [_planner(5, 150_000, AG_TS)], base + 31 * 60, steps=12))
+    alone = _messages(_ag(tmp_path / "alone", [_planner(5, 110_000, AG_TS)], base + 31 * 60, steps=12))
     assert len(alone) == 1 and alone[0].startswith("CONTEXT-GUARD COLD CACHE:")
     assert int(read_session_state(tmp_path / "alone" / "state").get("last_compact_warn_step") or 0) == 0
 
@@ -406,15 +408,15 @@ def test_pre_invocation_profiles_200k_fast_1m_and_model_churn(tmp_path: Path) ->
     w_sub = _messages(_ag(tmp_path / "w200_sub", [sub_head, _m_planner(1, 180_000, "claude-sonnet-4-6")], base))
     assert len(w_sub) == 1 and "SUBAGENT CONTEXT CEILING" in w_sub[0]
 
-    # fast_1m: quiet at 220k warm and 120k cold, soft at 265k, hard at 405k (400k ceiling)
-    assert _ag(tmp_path / "fast_warm", [_m_planner(1, 220_000, "gemini-flash-worker-agy", AG_TS)], base + 60) == {}
-    assert _ag(tmp_path / "fast_cold", [_m_planner(1, 120_000, "gemini-flash-worker-agy", AG_TS)], base + 31 * 60) == {}
-    f_soft = _messages(_ag(tmp_path / "fast_soft", [_m_planner(1, 265_000, "gemini-flash-worker-agy", AG_TS)], base + 60))
+    # antigravity_1m: quiet at 110k warm and 65k cold, soft at 130k (125k threshold), hard at 225k (220k ceiling)
+    assert _ag(tmp_path / "fast_warm", [_m_planner(1, 110_000, "gemini-flash-worker-agy", AG_TS)], base + 60) == {}
+    assert _ag(tmp_path / "fast_cold", [_m_planner(1, 65_000, "gemini-flash-worker-agy", AG_TS)], base + 31 * 60) == {}
+    f_soft = _messages(_ag(tmp_path / "fast_soft", [_m_planner(1, 130_000, "gemini-flash-worker-agy", AG_TS)], base + 60))
     assert len(f_soft) == 1 and "AUTO-COMPACT SENSOR" in f_soft[0]
-    f_hard = _messages(_ag(tmp_path / "fast_hard", [_m_planner(1, 405_000, "gemini-flash-worker-agy", AG_TS)], base + 60))
-    assert len(f_hard) == 1 and "AUTO-COMPACT HIGH-WATERMARK WARNING" in f_hard[0] and "(400k tokens / 1024 KB)" in f_hard[0]
+    f_hard = _messages(_ag(tmp_path / "fast_hard", [_m_planner(1, 225_000, "gemini-flash-worker-agy", AG_TS)], base + 60))
+    assert len(f_hard) == 1 and "AUTO-COMPACT HIGH-WATERMARK WARNING" in f_hard[0] and "(220k tokens / 1024 KB)" in f_hard[0]
 
-    # model_churn persists at 150k soft until CHECKPOINT resets post_cp_models and post_cp_model_churn
+    # model_churn persists at 93.75k soft until CHECKPOINT resets post_cp_models and post_cp_model_churn
     churn_tr = tmp_path / "churn" / "transcript.jsonl"
     churn_sd = tmp_path / "churn" / "state"
     churn_sd.mkdir()
@@ -425,12 +427,12 @@ def test_pre_invocation_profiles_200k_fast_1m_and_model_churn(tmp_path: Path) ->
     r_loss = handle_pre_invocation({"conversationId": "ch", "initialNumSteps": 3, "transcriptPath": str(churn_tr)}, state_dir=str(churn_sd), now=base)
     assert any("PROMPT CACHE LOSS (Model Switch)" in m for m in _messages(r_loss))
     with open(churn_tr, "a", encoding="utf-8") as fh:
-        fh.write(_m_planner(4, 155_000, "gemini-4-carbon-high") + "\n")
+        fh.write(_m_planner(4, 100_000, "gemini-4-carbon-high") + "\n")
     r_churn_soft = handle_pre_invocation({"conversationId": "ch", "initialNumSteps": 5, "transcriptPath": str(churn_tr)}, state_dir=str(churn_sd), now=base)
     assert any("AUTO-COMPACT SENSOR" in m for m in _messages(r_churn_soft))
     with open(churn_tr, "a", encoding="utf-8") as fh:
         fh.write(json.dumps({"step_index": 6, "type": "CHECKPOINT"}) + "\n")
-        fh.write(_m_planner(7, 220_000, "gemini-flash-worker-agy") + "\n")
+        fh.write(_m_planner(7, 110_000, "gemini-flash-worker-agy") + "\n")
     r_after_cp = handle_pre_invocation({"conversationId": "ch", "initialNumSteps": 8, "transcriptPath": str(churn_tr)}, state_dir=str(churn_sd), now=base)
     assert r_after_cp == {}
 
@@ -499,3 +501,33 @@ def test_antigravity_1m_display_names_ui_switch_and_post_cp_reset(tmp_path: Path
         _pm(json.loads(_pr(4, 35_000, None, inp=35_000, cr=0))),
     ], prev_cursor=c_cp)
     assert c_post["plan_mode_transition"] == "" and c_post["plan_mode_loss_tokens"] == 0 and c_post["post_cp_model_churn"] is False
+
+
+def test_antigravity_compaction_profile_thresholds_and_churn() -> None:
+    assert ANTIGRAVITY_COMPACTION_PROFILE == CompactionProfile("antigravity_1m", 125_000, 220_000, 70_000)
+
+    for model in (None, "", "gemini-4-hydrogen-xhigh", "gemini-4-neon-xhigh", "gemini-flash-worker-agy", "claude-opus-4-6[1m]"):
+        prof = resolve_compaction_profile(model, harness="antigravity")
+        assert prof == CompactionProfile("antigravity_1m", 125_000, 220_000, 70_000)
+        churned = resolve_compaction_profile(model, model_churn=True, harness="antigravity")
+        assert churned == CompactionProfile("antigravity_1m", 93_750, 220_000, 70_000)
+
+    w200 = resolve_compaction_profile("claude-sonnet-4-6", harness="antigravity")
+    assert w200 == CompactionProfile("window_200k", 125_000, 175_000, 70_000)
+    assert resolve_compaction_profile("claude-sonnet-4-6", model_churn=True, harness="antigravity") == CompactionProfile(
+        "window_200k", 93_750, 175_000, 70_000
+    )
+
+    assert resolve_session_compaction_profile((), harness="antigravity") == CompactionProfile(
+        "antigravity_1m", 125_000, 220_000, 70_000
+    )
+    assert resolve_session_compaction_profile((), model_churn=True, harness="antigravity") == CompactionProfile(
+        "antigravity_1m", 93_750, 220_000, 70_000
+    )
+    assert resolve_session_compaction_profile(
+        ["gemini-4-hydrogen-xhigh", "claude-sonnet-4-6"], model_churn=True, harness="antigravity"
+    ) == CompactionProfile("window_200k", 93_750, 175_000, 70_000)
+
+    assert cold_hint("antigravity", LastCall(BASE, 70_000, model="gemini-3.8-flash"), BASE + 6 * 60) is not None
+    assert cold_hint("antigravity", LastCall(BASE, 69_999, model="gemini-3.8-flash"), BASE + 6 * 60) is None
+    assert cold_hint("antigravity", LastCall(BASE, 120_000, model="gemini-3.8-flash"), BASE + 5 * 60 + 59) is None

@@ -7,11 +7,13 @@ import random
 import subprocess
 import sys
 from pathlib import Path
+from typing import Any
 
 from core.concise_rules import (
     CONTROL_TEXT,
     RULES_SENTINEL,
     RULES_TEXT,
+    antigravity_session_start_output,
     arm_for,
     concise_mode,
     session_start_context,
@@ -125,3 +127,21 @@ def test_session_start_cli(tmp_path: Path) -> None:
     assert control["hookSpecificOutput"]["additionalContext"] == CONTROL_TEXT
     broken = run("not json")
     assert broken.returncode == 0 and json.loads(broken.stdout) == {}
+
+
+def test_antigravity_session_start_output_modes_and_dedupe() -> None:
+    expected = {"injectSteps": [{"systemMessage": {"systemMessage": RULES_TEXT}}]}
+    assert antigravity_session_start_output({"conversationId": RULES_ID}, "file") == expected
+    assert antigravity_session_start_output({"conversationId": RULES_ID}, "file", already_injected=True) == {}
+    assert antigravity_session_start_output({"conversationId": RULES_ID}, "ab") == expected
+    assert antigravity_session_start_output({"conversation_id": RULES_ID}, "ab") == expected
+    assert antigravity_session_start_output({"conversationId": CONTROL_ID}, "ab") == {}
+    assert antigravity_session_start_output({"conversationId": RULES_ID}, "ab", already_injected=True) == {}
+    assert antigravity_session_start_output({"conversationId": RULES_ID}, "off") == {}
+    assert antigravity_session_start_output({"conversationId": RULES_ID}, "bogus") == {}
+    bad_ab: tuple[Any, ...] = (None, [], "x", {}, {"conversationId": ""})
+    for bad in bad_ab:
+        assert antigravity_session_start_output(bad, "ab") == {}
+    bad_file: tuple[Any, ...] = (None, [], "x")
+    for bad in bad_file:
+        assert antigravity_session_start_output(bad, "file") == {}

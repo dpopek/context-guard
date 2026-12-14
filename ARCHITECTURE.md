@@ -8,8 +8,9 @@ Production code is an 8-layer acyclic import DAG: `core` -> `policies` -> `spool
 |---|---|
 | `core/platform_io.py` | Cross-OS `flock`, atomic I/O, quarantine, `warn`. |
 | `core/contracts.py` | `HARNESS_CAPABILITIES`, `PendingRead`, `PlannerMeta`, `SpoolDecision`. |
-| `core/cold_cache.py` | Model-tiered `CompactionProfile` thresholds & cold-cache `/compact` hint (defers to Claude `idleCompaction`). |
-| `core/concise_rules.py` | Opt-in concise-response rules text, stable A/B arm per session, Claude `SessionStart` injection. |
+| `core/cold_cache.py` | Model-tiered `CompactionProfile` thresholds (Antigravity `125k`/`220k`, `6`m/`70k` cold-cache) & `/compact` hint. |
+| `core/cli_rewrites.py` | Lossless CLI flag rewrites, multi-prefix peeling, `git -C` (`status`/`diff`/`log`), full-output intent detection. |
+| `core/concise_rules.py` | Opt-in concise-response rules text, stable A/B arm, Claude & Antigravity `SessionStart` outputs. |
 | `core/scrub.py` | Canonical PII, path, domain, artifact scrubber. |
 | `core/shell_lexer.py` | Shell prep, segmentation, tokenization, unwrapping. |
 
@@ -33,14 +34,15 @@ Production code is an 8-layer acyclic import DAG: `core` -> `policies` -> `spool
 | `spool/classifier.py` | Command signatures, verbose overrides, follow-ups. |
 | `spool/mcp_server.py` | Dual-framed stdio MCP and `.cursor/mcp.json` sync. |
 | `integrations/atlassian_twg.py` | Opt-in CLI rewriter & JSON summarizer (`"atlassian_twg"`). |
+| `integrations/antigravity.py` | Antigravity `SessionStart` sentinel checks, `PostToolUse` `run_command` helpers & `invoke_subagent` down-tier rewriter. |
 
 ## Hooks
 
 | Module | Responsibility |
 |---|---|
 | `hooks/policy_engine.py` | Pack evaluation, canonical Pass-2 fallbacks, hooks. |
-| `hooks/pre_tool_use.py` | Policy passes, `range_trim`, CLI rewrites, regret. |
-| `hooks/pre_invocation.py` | Antigravity `O(delta)` scan, compact sensor, probes; Claude cold-cache hint. |
+| `hooks/pre_tool_use.py` | Policy passes, `range_trim`, CLI rewrites, `invoke_subagent` down-tier, regret. |
+| `hooks/pre_invocation.py` | Antigravity `SessionStart`, `O(delta)` scan, `125k`/`220k` compact sensor, probes; Claude cold-cache hint. |
 | `hooks/pre_compact.py` | `PreCompact` read-cache, `shadow_spools`, policy reset. |
 | `hooks/post_tool_use.py` | `PostToolUse`/`PostToolBatch` spooling, confirm, outcomes. |
 | `hooks/session_end.py` | Clears `pending_reads`, closes windows, unlocked end. |
@@ -82,6 +84,7 @@ Outliners and telemetry, also in `hooks/`:
 | `services/mcp_inventory.py` | Passive 4-harness MCP inventory, overlaps, `--probe`. |
 | `services/budget_advisor.py` | Preamble measurements, `session_profiles`, advice. |
 | `services/antigravity_cache.py` | Antigravity cache-loss causes, context bands. |
+| `services/antigravity_steps.py` | Offline `steps/<stepIdx>/output.txt` measurement & `(conv_id, step_idx)` dedup for `token_usage.json`. |
 | `services/cache_gaps.py` | Cache loss by idle gap. |
 | `services/concise_ab.py` | Concise-rules A/B: per-session rows from Claude transcripts, arm report. |
 | `services/cost_drivers.py` | Claude cost drivers per day: turn triggers, effort, recaps, idle compaction, subagent runs. |

@@ -15,7 +15,7 @@ if _PLUGIN_ROOT not in sys.path:
     sys.path.insert(0, _PLUGIN_ROOT)
 
 from core.cold_cache import HARD_CONTEXT_TOKENS, SOFT_CONTEXT_TOKENS, LastCall, claude_cold_hint, cold_hint, resolve_session_compaction_profile
-from core.concise_rules import session_start_output
+from core.concise_rules import antigravity_session_start_output, concise_mode, session_start_output
 from core.contracts import AntigravityScanState, AntigravityStepMetrics, fold_antigravity_step_metrics, scan_antigravity_jsonl_delta
 from core.platform_io import warn
 from hooks.config import load_runtime_config
@@ -26,6 +26,7 @@ from hooks.policy_engine import notify_session_transition
 from hooks.session_lifecycle import apply_compaction_boundary, prune_state_on_rewind
 from hooks.state_store import emit_json_and_sanitize_stdio, locked_state, resolve_state_dir
 from hooks.telemetry import DEFAULT_SHADOW_PATH, invalidate_shadow_ledger, shadow_path_for
+from integrations.antigravity import has_concise_rules_sentinel, is_antigravity_subagent_payload
 
 BYTES_THRESHOLD = 512 * 1024  # 512 KB post-checkpoint fallback
 HARD_BYTES_THRESHOLD = 1024 * 1024  # 1024 KB hard compact fallback
@@ -134,7 +135,7 @@ def handle_pre_invocation(payload: dict[str, Any], state_dir: str | None = None,
             max_m_step = int(c_dict["max_metric_step_idx"]) if c_dict.get("max_metric_step_idx") is not None else -1
             latest_ctx, post_cp = int(c_dict.get("latest_context_tokens") or 0), (last_cp_step == 0 or max_m_step > last_cp_step)
             latest_model = str(c_dict.get("latest_model") or "")
-            prof = resolve_session_compaction_profile(c_dict.get("post_cp_models") if post_cp else (), fallback_model=latest_model, model_churn=bool(c_dict.get("post_cp_model_churn")) and post_cp)
+            prof = resolve_session_compaction_profile(c_dict.get("post_cp_models") if post_cp else (), fallback_model=latest_model, model_churn=bool(c_dict.get("post_cp_model_churn")) and post_cp, harness="antigravity")
             effective_ctx, hard_tok = (latest_ctx if (latest_ctx > 0 and post_cp) else 0), prof.hard_tokens
             is_hard_stop = effective_ctx >= hard_tok if effective_ctx > 0 else bytes_since_cp >= HARD_BYTES_THRESHOLD
             soft_crossed = effective_ctx >= prof.soft_tokens if effective_ctx > 0 else bytes_since_cp >= BYTES_THRESHOLD
@@ -210,20 +211,31 @@ def handle_user_prompt_submit(payload: Any, now: float | None = None) -> dict[st
     return {"hookSpecificOutput": {"hookEventName": "UserPromptSubmit", "additionalContext": hint}} if hint else {}
 
 
+def handle_antigravity_session_start(payload: Any, runtime_cfg: dict[str, Any] | None = None, *, state_dir: str | None = None, home: Path | None = None) -> dict[str, Any]:
+    """Antigravity SessionStart (`injectSteps`): inject `Concise rules` at most once per conversation."""
+    if not isinstance(payload, dict): return {}
+    cfg = runtime_cfg if runtime_cfg is not None else load_runtime_config()
+    if (mode := concise_mode(cfg.get("concise_rules"))) == "off": return {}
+    if mode == "file" and is_antigravity_subagent_payload(payload): return {}
+    if has_concise_rules_sentinel(payload, home=home) or not antigravity_session_start_output(payload, mode, already_injected=False): return {}
+    already = False
+    try:
+        with locked_state(resolve_state_dir(payload, state_dir)) as txn:
+            if not (already := bool(txn.state.get("concise_session_start_injected"))): txn.state["concise_session_start_injected"], txn.dirty = True, True
+    except OSError as exc: warn(f"session_start state skipped: {type(exc).__name__}: {exc}")
+    return antigravity_session_start_output(payload, mode, already_injected=already)
+
 def main() -> int:
     out_obj: dict[str, Any] = {}
     try:
-        raw_input = sys.stdin.read()
-        if raw_input.strip():
-            payload = json.loads(raw_input)
-            is_start = sys.argv[1:5] == ["--harness", "claude", "--event", "SessionStart"]
-            out_obj = session_start_output(payload, load_runtime_config().get("concise_rules"), os.environ) if is_start else (
-                handle_user_prompt_submit(payload) if sys.argv[1:3] == ["--harness", "claude"] else handle_pre_invocation(payload))
+        if (raw_input := sys.stdin.read()).strip() and isinstance((payload := json.loads(raw_input)), dict):
+            argv = sys.argv[1:]
+            if argv[:4] == ["--harness", "claude", "--event", "SessionStart"]: out_obj = session_start_output(payload, load_runtime_config().get("concise_rules"), os.environ)
+            elif argv[:4] == ["--harness", "antigravity", "--event", "SessionStart"] or payload.get("hookEventName") == "SessionStart": out_obj = handle_antigravity_session_start(payload)
+            elif argv[:2] == ["--harness", "claude"]: out_obj = handle_user_prompt_submit(payload)
+            else: out_obj = handle_pre_invocation(payload)
     except Exception as exc:  # noqa: BLE001 - hook CLI must fail open
         warn(f"pre_invocation main failed: {type(exc).__name__}: {exc}")
-        out_obj = {}
     return emit_json_and_sanitize_stdio(out_obj)
 
-
-if __name__ == "__main__":
-    raise SystemExit(main())
+if __name__ == "__main__": raise SystemExit(main())

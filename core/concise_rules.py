@@ -52,3 +52,17 @@ def session_start_output(payload: Any, mode: Any, env: Mapping[str, str]) -> dic
     if context is None:
         return {}
     return {"hookSpecificOutput": {"hookEventName": "SessionStart", "additionalContext": context}}
+
+
+def antigravity_session_start_output(
+    payload: Any, mode: Any, *, already_injected: bool = False
+) -> dict[str, Any]:
+    """Antigravity SessionStart hook output (`injectSteps`) for `file` or `ab` mode, or {}."""
+    resolved_mode = concise_mode(mode)
+    if resolved_mode == "off" or not isinstance(payload, dict) or already_injected:
+        return {}
+    if resolved_mode == "ab":
+        conv_id = payload.get("conversationId") or payload.get("conversation_id")
+        if not isinstance(conv_id, str) or not conv_id or arm_for(conv_id) != "rules":
+            return {}
+    return {"injectSteps": [{"systemMessage": {"systemMessage": RULES_TEXT}}]}

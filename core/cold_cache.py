@@ -9,7 +9,7 @@ from pathlib import Path
 import re
 from typing import Any, Mapping, Sequence
 
-COLD_GAP_MINUTES: dict[str, int] = {"claude": 60, "antigravity": 30}
+COLD_GAP_MINUTES: dict[str, int] = {"claude": 60, "antigravity": 6}
 MIN_CONTEXT_TOKENS = 100_000
 SOFT_CONTEXT_TOKENS = 200_000
 HARD_CONTEXT_TOKENS = 350_000
@@ -51,6 +51,8 @@ COMPACTION_PROFILES: dict[str, CompactionProfile] = {
     "standard_1m": CompactionProfile("standard_1m", SOFT_CONTEXT_TOKENS, HARD_CONTEXT_TOKENS, MIN_CONTEXT_TOKENS),
     "fast_1m": CompactionProfile("fast_1m", 260_000, 400_000, 150_000),
 }
+ANTIGRAVITY_COMPACTION_PROFILE = CompactionProfile("antigravity_1m", 125_000, 220_000, 70_000)
+_ANTIGRAVITY_200K_PROFILE = CompactionProfile("window_200k", 125_000, 175_000, 70_000)
 
 
 @dataclass(frozen=True)
@@ -94,16 +96,22 @@ def classify_compaction_tier(model: str | None) -> str:
     return "standard_1m"
 
 
-def resolve_compaction_profile(model: str | None = None, *, model_churn: bool = False) -> CompactionProfile:
+def resolve_compaction_profile(
+    model: str | None = None, *, model_churn: bool = False, harness: str | None = None
+) -> CompactionProfile:
     """Return the compaction profile for `model`, dampening soft threshold by 25% under model churn."""
-    base = COMPACTION_PROFILES[classify_compaction_tier(model)]
+    tier = classify_compaction_tier(model)
+    if harness == "antigravity":
+        base = _ANTIGRAVITY_200K_PROFILE if tier == "window_200k" else ANTIGRAVITY_COMPACTION_PROFILE
+    else:
+        base = COMPACTION_PROFILES[tier]
     if not model_churn:
         return base
     return CompactionProfile(base.tier, (base.soft_tokens * 3) // 4, base.hard_tokens, base.cold_min_tokens)
 
 
 def resolve_session_compaction_profile(
-    models: Any = (), *, fallback_model: str | None = None, model_churn: bool = False
+    models: Any = (), *, fallback_model: str | None = None, model_churn: bool = False, harness: str | None = None
 ) -> CompactionProfile:
     """Resolve the most conservative profile across active phase models, avoiding Plan/Execute oscillation."""
     candidates = (
@@ -113,7 +121,9 @@ def resolve_session_compaction_profile(
     )
     if not candidates and isinstance(fallback_model, str) and fallback_model.strip():
         candidates = [fallback_model]
-    profiles = [resolve_compaction_profile(m) for m in candidates] or [COMPACTION_PROFILES["standard_1m"]]
+    profiles = [resolve_compaction_profile(m, harness=harness) for m in candidates] or [
+        resolve_compaction_profile(None, harness=harness)
+    ]
     tightest = min(profiles, key=lambda p: (p.hard_tokens, p.soft_tokens, p.cold_min_tokens))
     soft = min(p.soft_tokens for p in profiles)
     return CompactionProfile(
@@ -254,7 +264,7 @@ def cold_hint(harness: str, last: LastCall | None, now: float) -> str | None:
     if last is None or harness not in COLD_GAP_MINUTES:
         return None
     gap_seconds = now - last.ts
-    min_tokens = resolve_compaction_profile(last.model).cold_min_tokens
+    min_tokens = resolve_compaction_profile(last.model, harness=harness).cold_min_tokens
     if gap_seconds < COLD_GAP_MINUTES[harness] * 60 or last.context_tokens < min_tokens:
         return None
     minutes = int(gap_seconds // 60)

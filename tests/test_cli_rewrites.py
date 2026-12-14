@@ -651,7 +651,7 @@ def test_rtk_three_tier_coexistence_and_cli_rewrites_shadow_parity(
 
 
 def test_rewrite_standard_cli_flags_comprehensive() -> None:
-    from core.shell_lexer import rewrite_standard_cli_flags
+    from core.cli_rewrites import rewrite_standard_cli_flags
 
     assert rewrite_standard_cli_flags("git status") == "git status -sb"
     assert rewrite_standard_cli_flags("FOO=1 env -u BAR git -C sub status") == "FOO=1 env -u BAR git -C sub status -sb"

@@ -20,6 +20,7 @@ from hooks.outcomes import (dispatch_direct_outcome, ledger_path_for, open_outco
 from hooks.shell_output import classify_family, measure  # noqa: E402 -- sys.path setup precedes local imports
 from hooks.telemetry import (record_credit_reversal, record_shell_output,  # noqa: E402 -- sys.path setup precedes local imports
                              record_telemetry_byte_delta, record_telemetry_event)
+from integrations.antigravity import parse_antigravity_shell_result  # noqa: E402 -- sys.path setup precedes local imports
 from policies.api import PolicyPostContext  # noqa: E402 -- sys.path setup precedes local imports
 from policies.governor import apply_runtime_governor  # noqa: E402 -- sys.path setup precedes local imports
 from policies.repeat_deny import is_shell_edit_bypass_target  # noqa: E402 -- sys.path setup precedes local imports
@@ -95,10 +96,15 @@ def _cursor_call(payload: dict[str, Any]) -> ShellCall:
     return ShellCall(sc.command, sc.output, "fail") if (fh and sc.outcome == "unknown") else sc
 
 def _antigravity_call(payload: dict[str, Any]) -> ShellCall:
-    cmd = _command_of(payload)
-    resp = payload.get("tool_response") or payload.get("toolResponse") or payload.get("tool_output") or payload.get("toolOutput")
+    cmd, raw_res, err = _command_of(payload), payload.get("result"), payload.get("error")
+    if raw_res is not None:
+        out, outcome = parse_antigravity_shell_result(raw_res, err, is_error=_is_payload_error(payload, raw_res if isinstance(raw_res, Mapping) else None), from_result=True)
+        return ShellCall(cmd, out, outcome)
+    resp = next((payload[k] for k in ("tool_response", "toolResponse", "tool_output", "toolOutput") if payload.get(k) is not None), None)
     fh = _is_payload_error(payload, resp)
-    if isinstance(resp, str): return ShellCall(cmd, resp, "fail" if fh else "unknown")
+    if isinstance(resp, str) or (resp is None and isinstance(err, str) and err):
+        out, outcome = parse_antigravity_shell_result(resp, err, is_error=fh, from_result=False)
+        return ShellCall(cmd, out, outcome)
     return _dict_shell_call(cmd, resp, ("exit_code", "exitCode"), fail_hint=fh)
 
 _CALL_BUILDERS = {"antigravity": _antigravity_call, "claude": _claude_call, "codex": _codex_call, "cursor": _cursor_call}
@@ -307,7 +313,7 @@ def _batch_items(payload: dict[str, Any]) -> list[dict[str, Any]]:
 
 def _run_post_hook_for_item(harness: str, item: dict[str, Any], cfg: dict[str, Any], sdir: Path, *, is_failure: bool) -> None:
     norm = harness_adapter.normalize_pre_tool_payload(item, cli_harness=harness)
-    resp = item.get("tool_response") or item.get("toolResponse") or item.get("result")
+    resp = item["result"] if item.get("result") is not None else (item.get("tool_response") or item.get("toolResponse"))
     err = item.get("error") or (resp.get("error") if isinstance(resp, dict) else None)
     ok = not is_failure and not bool(err) and item.get("is_error") is not True
     policy_engine.run_post_tool_hooks(PolicyPostContext(
@@ -343,7 +349,8 @@ def _extracted_output_bytes(harness: str, item: dict[str, Any]) -> int:
         return len(sc.output.encode("utf-8", errors="ignore"))
     if harness == "claude" and (txt := extract_claude_batch_read_text(item)) is not None:
         return len(txt.encode("utf-8", errors="ignore"))
-    raw = item.get("tool_output") if harness == "cursor" else (item.get("tool_response") or item.get("toolResponse") or item.get("tool_output"))
+    if harness == "antigravity" and item.get("result") is not None: raw = item["result"]
+    else: raw = item.get("tool_output") if harness == "cursor" else (item.get("tool_response") or item.get("toolResponse") or item.get("tool_output"))
     if isinstance(raw, str): return len(raw.encode("utf-8", errors="ignore"))
     if isinstance(raw, dict): return len((_output_of(raw) or json.dumps(raw)).encode("utf-8", errors="ignore"))
     return 0
@@ -404,7 +411,8 @@ def _process_post_item(ctx: _PostCtx, item: dict[str, Any], ev: str, eff_spool_d
             is_part = rev.get("recovery") == "targeted"
             if (rev_b := min(sb, _extracted_output_bytes(ctx.harness, item)) if is_part else sb) > 0:
                 record_credit_reversal(str(rev.get("harness") or ctx.harness), rev_b, stats_path=ctx.sp, is_partial=is_part, event_id=i_cid or None)
-    item_fail = (ev == "PostToolUseFailure") or _is_payload_error(item, item.get("tool_response") or item.get("toolResponse"))
+    raw_r = item["result"] if item.get("result") is not None else (item.get("tool_response") or item.get("toolResponse"))
+    item_fail = (ev == "PostToolUseFailure") or _is_payload_error(item, raw_r)
     if _tool_name(item) in _MUTATION_TOOLS:
         res_m = _apply_mutation_invalidation(ctx, item, edit_phase=("fail" if item_fail else "ok"))
         return (not item_fail), ([] if item_fail else res_m)

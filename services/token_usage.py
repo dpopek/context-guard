@@ -14,7 +14,7 @@ from core.platform_io import (
 )
 from hooks.json_outliners import ANTIGRAVITY_FULL_TRANSCRIPT_GLOB
 from hooks.model_identity import UNKNOWN_MODEL, detect_codex_model, normalize_model_label, pinned_model
-from services import antigravity_cache, cache_gaps, concise_ab, cost_drivers
+from services import antigravity_cache, antigravity_steps, cache_gaps, concise_ab, cost_drivers
 from services.call_correlation import TurnCostAccumulator, extract_codex_pending_call_id, normalise_recent_turn_costs
 from services.preamble_attribution import (
     CODEX_CLI_HARNESS, MalformedAttachment, accumulate_codex_preamble, attribute_record, cap_parts_to_measured,
@@ -54,7 +54,7 @@ USAGE_SCHEMA_VERSION = 3
 PREAMBLE_HISTORY = 200
 COMPONENT_USE_DAYS = 90
 _ROW_COUNTS = ("input", "output", "cache_read", "cache_write")
-_SECTIONS = (antigravity_cache, cache_gaps, concise_ab, cost_drivers)
+_SECTIONS = (antigravity_cache, antigravity_steps, cache_gaps, concise_ab, cost_drivers)
 
 
 def empty_usage_state() -> dict[str, Any]:
@@ -427,7 +427,7 @@ def _reconcile_rewind(state: dict[str, Any], key: str, cursor: dict[str, Any], k
     folded_ag = cursor.get("folded_ag_coverage")
     if isinstance(folded_ag, dict) and isinstance(state.get("antigravity_coverage"), dict):
         _subtract_counts(state["antigravity_coverage"], folded_ag)
-    for mod in (antigravity_cache, cache_gaps, cost_drivers): mod.rollback(state, cursor)
+    for mod in (antigravity_cache, antigravity_steps, cache_gaps, cost_drivers): mod.rollback(state, cursor)
     concise_ab.rollback(state, key)
     old_ids = _id_list(state["seen_ids"].pop(key, None))
     known.subtract(old_ids)
@@ -506,6 +506,7 @@ def fold_jsonl_file(
             cost_drivers.note_record(state, cursor, record, path)
         elif harness == "antigravity":
             antigravity_cache.note_record(cursor, record)
+            antigravity_steps.fold_record(state, cursor, record, path, fallback_day)
         event = _event_from(state, harness, record, cursor, default_model)
         if event is None:
             continue
@@ -691,6 +692,7 @@ def migrate_usage_state(state: dict[str, Any], roots: dict[str, Path] | None = N
         state["codex_preamble_parts"] = []
     state["antigravity_coverage"] = {"planner": 0, "with_usage": 0}
     state["antigravity_last_model"] = UNKNOWN_MODEL
+    state["antigravity_steps"] = {}
     state["schema_version"] = USAGE_SCHEMA_VERSION
     return True
 

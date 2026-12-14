@@ -759,3 +759,34 @@ def test_plan_mode_loss_dedupe_across_full_transcript_and_post_cp_token_gate(
         fh.write(json.dumps({"step_index": 9, "type": "PLANNER_RESPONSE", "input_tokens": 45_000, "cache_read_tokens": 0, "model": "claude-sonnet-4-6"}) + "\n")
     r4 = handle_pre_invocation({"conversationId": "pm-1", "initialNumSteps": 10, "transcriptPath": str(tr)}, state_dir=str(sd))
     assert any("PROMPT CACHE LOSS (Model Switch)" in s["ephemeralMessage"] for s in r4.get("injectSteps", []))
+
+
+def test_antigravity_compaction_profile_125k_soft_220k_hard_and_93750_churn(tmp_path: Path) -> None:
+    sd, tr = tmp_path / "ag_sd", tmp_path / "transcript.jsonl"
+    sd.mkdir()
+    tr.write_text(
+        json.dumps({"step_index": 1, "type": "PLANNER_RESPONSE", "input_tokens": 90_000, "cache_read_tokens": 35_000, "model": "gemini-3-pro"}) + "\n",
+        encoding="utf-8",
+    )
+    res_125k = handle_pre_invocation({"conversationId": "ag-p1", "initialNumSteps": 5, "transcriptPath": str(tr)}, state_dir=str(sd))
+    assert "CONTEXT-GUARD AUTO-COMPACT SENSOR" in res_125k["injectSteps"][0]["ephemeralMessage"]
+
+    sd2, tr2 = tmp_path / "ag_sd2", tmp_path / "tr2.jsonl"
+    sd2.mkdir()
+    tr2.write_text(
+        json.dumps({"step_index": 1, "type": "PLANNER_RESPONSE", "input_tokens": 40_000, "cache_read_tokens": 53_750, "model": "gemini-3-pro"}) + "\n"
+        + json.dumps({"step_index": 2, "type": "PLANNER_RESPONSE", "input_tokens": 40_000, "cache_read_tokens": 0, "model": "gemini-3-flash"}) + "\n"
+        + json.dumps({"step_index": 3, "type": "PLANNER_RESPONSE", "input_tokens": 40_000, "cache_read_tokens": 53_750, "model": "gemini-3-flash"}) + "\n",
+        encoding="utf-8",
+    )
+    res_churn = handle_pre_invocation({"conversationId": "ag-p2", "initialNumSteps": 5, "transcriptPath": str(tr2)}, state_dir=str(sd2))
+    assert "CONTEXT-GUARD AUTO-COMPACT SENSOR" in res_churn["injectSteps"][0]["ephemeralMessage"]
+
+    sd3, tr3 = tmp_path / "ag_sd3", tmp_path / "tr3.jsonl"
+    sd3.mkdir()
+    tr3.write_text(
+        json.dumps({"step_index": 1, "type": "PLANNER_RESPONSE", "input_tokens": 100_000, "cache_read_tokens": 120_000, "model": "gemini-3-pro"}) + "\n",
+        encoding="utf-8",
+    )
+    res_hard = handle_pre_invocation({"conversationId": "ag-p3", "initialNumSteps": 5, "transcriptPath": str(tr3)}, state_dir=str(sd3))
+    assert "CONTEXT-GUARD AUTO-COMPACT HIGH-WATERMARK WARNING" in res_hard["injectSteps"][0]["ephemeralMessage"]

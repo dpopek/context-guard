@@ -8,6 +8,7 @@ from typing import Any, Mapping, Sequence
 
 sys.path[:0] = [r] if (r := str(Path(__file__).resolve().parent.parent)) not in sys.path else []
 
+from core.cli_rewrites import wants_full_git_output  # noqa: E402 -- sys.path setup precedes local imports
 from core.contracts import HARNESS_CAPABILITIES, resolve_read_confirm_policy  # noqa: E402 -- sys.path setup precedes local imports
 from core.platform_io import warn  # noqa: E402 -- sys.path setup precedes local imports
 from core.shell_lexer import extract_shell_write_targets  # noqa: E402 -- sys.path setup precedes local imports
@@ -32,6 +33,7 @@ from hooks.telemetry import (DEFAULT_SHADOW_PATH, estimate_slice_bytes, invalida
                              record_credit_reversal, record_file_read_outcome, record_telemetry_count,
                              record_telemetry_event, shadow_path_for)
 from hooks.telemetry_core import cap_end_line_for_harness  # noqa: E402 -- sys.path setup precedes local imports
+from integrations.antigravity import rewrite_antigravity_subagent_args  # noqa: E402 -- sys.path setup precedes local imports
 from policies.governor import apply_runtime_governor  # noqa: E402 -- sys.path setup precedes local imports
 from spool.store import classify_pre_tool_spool_followup, compute_command_signature, is_verbose_override_command, resolve_spool_dir  # noqa: E402 -- sys.path setup precedes local imports
 
@@ -386,7 +388,7 @@ def evaluate_hook(payload: dict[str, Any], state_dir: str | None = None, cli_har
             cli_mode = str(runtime_cfg.get("optimizers", {}).get("cli_rewrites", "auto"))
             rtk_yield = command_uses_rtk(cmd_line) or (cli_mode in ("auto", "scoped") and config.scan_hooks_for_rtk(cwd=cmd_cwd))
             if not is_verb and cli_mode in ("auto", "scoped", "force") and not rtk_yield and can_rewrite_shell_command(norm):
-                rewritten = rewrite_quiet_cli_flags(cmd_line, enable_atlassian_twg=enable_twg, include_scope_filters=(cli_mode == "scoped"))
+                rewritten = rewrite_quiet_cli_flags(cmd_line, enable_atlassian_twg=enable_twg, include_scope_filters=(cli_mode == "scoped"), preserve_full_git_output=wants_full_git_output(norm.last_user_input))
                 if rewritten is not None and rewritten != cmd_line:
                     cand_ow = {"CommandLine": rewritten}
                     p2_act, p2_dec = reconcile_post_transform(apply_overwrite_to_call(norm, cand_ow), runtime_cfg, fallback_norm=norm, state_dir_path=state_dir_path, session_state_snapshot=snapshot, verify_fn=verify_security_policies_post_transform)
@@ -409,6 +411,18 @@ def evaluate_hook(payload: dict[str, Any], state_dir: str | None = None, cli_har
                         run_telemetry_safely(_rec_cli, context="cli_rewrites")
                         return output
             return _allow(allow_dec, norm)
+
+        if norm.harness == "antigravity" and tool_name == "invoke_subagent":
+            sub_mode = str(runtime_cfg.get("optimizers", {}).get("subagent_model", "flash"))
+            cur_mod = model_identity.detect_antigravity_model(transcript_path, state_dir=state_dir_path, brain_dir=state_dir_path)
+            if cur_mod in ("", "unknown"):
+                tc_snap = snapshot.get("transcript_cursor")
+                cur_mod = str((tc_snap.get("latest_model") if isinstance(tc_snap, Mapping) else "") or snapshot.get("model") or "")
+            sub_ow = rewrite_antigravity_subagent_args(args, target_model=sub_mode, parent_model=cur_mod)
+            if sub_ow:
+                p2_act, p2_dec = reconcile_post_transform(apply_overwrite_to_call(norm, sub_ow), runtime_cfg, fallback_norm=norm, state_dir_path=state_dir_path, session_state_snapshot=snapshot, verify_fn=verify_security_policies_post_transform)
+                if p2_act == "deny": return _deny(p2_dec, norm)
+                if p2_act == "allow": allow_dec = {"decision": "allow", "overwrite": {**pack_ow, **sub_ow} if pack_ow else sub_ow}
 
         def _correlate_other() -> None:
             cur_s = step_idx if step_idx > 0 else (advance_session_step(state_dir_path, eff_cid or "") if norm.harness != "antigravity" else 0)

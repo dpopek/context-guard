@@ -6,7 +6,7 @@ Zero-prompt token and context optimizer for **Antigravity**, **Claude Code**, **
 
 | Harness | Config | Hooks | Read Caps | Compaction | Status UI |
 |---|---|---|---|---|---|
-| **Google Antigravity** | `hooks.json` | `PreInvocation`, `PreToolUse`, `PostToolUse` | `800` L (`45 KB`) | `O(delta)` `PreInvocation` (`140k-260k`/`175k-400k`) | IDE Bar & Panel |
+| **Google Antigravity** | `hooks.json` | `SessionStart`, `PreInvocation`, `PreToolUse`, `PostToolUse` | `800` L (`45 KB`) | `O(delta)` `PreInvocation` (`125k` soft / `220k` hard) | IDE Bar & Panel |
 | **Claude Code** | `~/.claude/settings.json` | `PreToolUse`, `PostToolUse`, `PostToolUseFailure`, `PostToolBatch`, `PreCompact`, `SessionEnd`, `UserPromptSubmit`, `statusLine` | `2,000` L (`80 KB`) | `autoCompactWindow` + `PreCompact` | `statusLine` HUD |
 | **Cursor IDE** | `~/.cursor/hooks.json` | `preToolUse` (`cursor_pre_matcher`), `postToolUse`, `postToolUseFailure`, `preCompact` | `2,000` L (`80 KB`) | Native + `preCompact` | IDE Bar & Panel |
 | **OpenAI Codex** | `~/.codex/hooks.json`, `config.toml` | `PreToolUse`, `PostToolUse`, `PreCompact` | `Bash` / `exec_command` | `model_auto_compact_token_limit` + `PreCompact` | `cg_status.py` |
@@ -43,21 +43,21 @@ Default `"auto"` and `"force"` apply strictly lossless output flags (including `
 | Command | Injected Flags (Antigravity, Claude, Cursor) | Guardrails |
 |---|---|---|
 | `grep -r`/`grep -rn`, `find`, `tree` (`"scoped"`) | `-I --exclude-dir={...}` / pruned dirs / minified+lock exclusions | Opt-in `"cli_rewrites": "scoped"` only; skipped on `--include`/`--exclude` or lock target. |
-| `pytest`, `poetry`/`uv run pytest` | `-q --tb=short --no-header` (`cd <dir> &&` aware) | Skipped on `-v`, `-q`, `--tb`, `--no-header`, `--`, pipes. |
-| `git status` | `-sb` (`cd <dir> &&` aware) | Skipped on flags or path args. |
+| `pytest`, `poetry`/`uv run pytest` | `-q --tb=short --no-header` (`cd`/`export` aware) | Skipped on `-v`, `-q`, `--tb`, `--no-header`, `--`, pipes. |
+| `git` (`status`/`diff`/`log`) | `-sb` / `--stat` / `--oneline -n 20` (`-C` & `--` aware) | Skipped on incompatible flags or user `lastUserInput` full-output request. |
 | `cargo test` | `-q` (`cd <dir> &&` aware) | Skipped on verbosity flags, `--`, or pipes. |
 | `vitest` | `--reporter=dot` | Skipped on output flags, `--`, or pipes. |
 | `npm install`, `npm ci` | `--no-fund` (preserves npm's default audit) | Skipped on `--fund`, `--no-fund`, `--silent`, `-s`, `--json`, `--loglevel`. |
 | Integrations | Opt-in rewriters via `integrations.*` | Off by default (`"atlassian_twg": "off"`, `"cursor_spool_mcp": "off"`). |
 
 ### 4. Auto-Compact Sensor & Preamble Attribution
-- Scans `transcript*.jsonl` (`O(delta)`): `SENSOR` (`140k`/`180k`/`200k`/`260k`, `-25%` churn), `HIGH-WATERMARK WARNING` (`175k`/`350k`/`400k`; `512`/`1024 KB`), Plan (`30k`).
-- **Cold Cache (`COLD CACHE`, `80k`/`100k`/`150k`, `60`/`30` m):** Claude skips the hint at or above native `idleCompaction` (`CLAUDE_CODE_IDLE_COMPACT_MIN_TOKENS`, default `200k`) unless turned off.
+- Scans `transcript*.jsonl` (`O(delta)`): `SENSOR` (`125k` Antigravity; `140k`–`260k` others, `-25%` churn), `HIGH-WATERMARK WARNING` (`175k`–`400k`; `512`/`1024 KB`), Plan (`30k`).
+- **Cold Cache (`COLD CACHE`, `70k`–`150k`, `60`/`6` m):** Claude skips the hint at or above native `idleCompaction` (`CLAUDE_CODE_IDLE_COMPACT_MIN_TOKENS`, default `200k`) unless turned off.
 - Splits `claude`/`codex` `(cli)`/`(desktop)` (`mcp:ccd_*`), scores `Recent (10)`, computes 30d `sunset_verdict`, prunes old cursors.
 - **Budget Advisor (`cg budget`):** Audits preambles, MCPs and Claude cost drivers read-only (`measured`/`estimated`/`unavailable`); `--probe` runs opt-in stdio `tools/list`.
 
 ### 5. Reversible Output Spooling & Regret (`spool/`)
-- **Opt-In Spooling:** `"output_spool": "active"` (UTF-8, `max_spool_entry_bytes` `4 MiB`) swaps `>= 12,288` B / `200`-line shell (MCP: bytes only) outputs for `<= 3,072` B summaries (`"shadow"` logs `shadow_spools`).
+- **Opt-In Spooling:** `"output_spool": "active"` (`max_spool_entry_bytes` `4 MiB`) swaps `>= 12,288` B / `200`-line shell (MCP: bytes only) outputs for `<= 3,072` B summaries (`overwriteResult` on AG; `"shadow"` logs).
 - **MCP `structuredContent` Bypass:** MCP responses carrying non-`None` `structuredContent` bypass spool replacement untouched in both `"active"` and `"shadow"` modes.
 - **Recovery & GC:** Stores `sp_<12hex>.txt` (`source_sha256`, `blob_sha256`, `24h`/`64`/`32 MB` GC) across `available`/`evicting`/`evicted`/`corrupt`; checks fd SHA-256 off-lock.
 - **Scoped Access & Spans:** `cg-spool`/MCP (`--workspace-root`) enforce `samefile()`; `spool/spans.py` tracks grep spans, source digests, verified turns, `ContextReceiptV1`.
@@ -111,7 +111,7 @@ Optional (`CONTEXT_GUARD_CONFIG_PATH`). Absent = universal optimizers only; malf
 | Key | Default | Description |
 |---|---|---|
 | `"read_confirm_policy"` | `"strict"` | `"strict"`/`"bounded"` or per-harness dict. |
-| `"optimizers"` | `{"range_trim": "active", "auto_outline": "active", "cli_rewrites": "auto", "output_spool": "off"}` | `active`/`shadow`/`off` (`cli_rewrites` `"auto"`/`"scoped"`/`"force"`, opt `shell_edit_guard`). |
+| `"optimizers"` | `{"range_trim": "active", "auto_outline": "active", "cli_rewrites": "auto", "output_spool": "off", "subagent_model": "flash"}` | `active`/`shadow`/`off` (`cli_rewrites` `"auto"`/`"scoped"`/`"force"`, opt `shell_edit_guard`, `subagent_model` `"flash"`/`"flash_lite"`/`"off"`). |
 | `"integrations"` | `{"atlassian_twg": "off", "cursor_spool_mcp": "off"}` | Opt-in adapters (`"active"`/`"off"`). |
 | `"spool"` | `{"isolation": "workspace", "max_spool_entry_bytes": 4194304}` | `"workspace"`/`"session"`/`"global"` isolation, byte cap. |
 | `"regret_window_steps"` | `2` | Regret window across steps. |
@@ -119,7 +119,7 @@ Optional (`CONTEXT_GUARD_CONFIG_PATH`). Absent = universal optimizers only; malf
 | `"model_labels"` | `{}` | Harness model overrides (`antigravity`, `claude`, `cursor`, `codex`). |
 | `"workspace_root"` | `null` | Workspace root for packs/`InstallerHookSpec`. |
 | `"repo_map_path"` | `null` | Repo map path for verified packs. |
-| `"concise_rules"` | `"off"` | `"file"`: response-discipline block in instruction files; `"ab"`: Claude `SessionStart` A/B, report in `--usage`. |
+| `"concise_rules"` | `"off"` | `"file"`: rules block or Antigravity `SessionStart` `injectSteps`; `"ab"`: Claude/Antigravity `SessionStart` A/B. |
 
 ## Running Tests
 

@@ -1,7 +1,7 @@
 """Multi-Harness PreToolUse and PostToolUse adapter for Antigravity, Claude Code, Cursor, and OpenAI Codex."""
 from __future__ import annotations
 
-import os, re
+import json, os, re
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Literal, Mapping, Sequence
@@ -40,11 +40,9 @@ def probe_runtime_capabilities(harness: HarnessName | str, version: str | None =
     """Return runtime capability flags for `harness`, enforcing known CLI version thresholds."""
     static = HARNESS_OUTPUT_CAPABILITIES.get(str(harness))
     native_fc = bool(static.has_native_fail_closed_hook) if static is not None else False
-    if str(harness) == "claude" and (parsed := _parse_semver(version)) is not None:
-        native_fc = parsed >= (2, 1, 295)
+    if str(harness) == "claude" and (parsed := _parse_semver(version)) is not None: native_fc = parsed >= (2, 1, 295)
     cv_reads = bool(static.supports_content_verified_reads) if static is not None else False
-    return RuntimeCapabilities(harness=str(harness), harness_version=version,
-                               native_fail_closed_supported=native_fc, content_verified_reads_supported=cv_reads)
+    return RuntimeCapabilities(harness=str(harness), harness_version=version, native_fail_closed_supported=native_fc, content_verified_reads_supported=cv_reads)
 
 
 @dataclass(frozen=True)
@@ -66,6 +64,7 @@ class NormalizedToolCall:
     has_synthetic_call_id: bool = False
     workspace_roots: tuple[str, ...] = ()
     has_explicit_bounds: bool = False
+    last_user_input: str = ""
 
 
 _AG_MUTATION_TOOLS = frozenset(("edit_file", "write_file", "delete_file", "replace_file_content", "multi_replace_file_content", "write_to_file"))
@@ -135,28 +134,20 @@ def detect_harness(payload: dict[str, Any], cli_harness: str | None = None, env:
     return "claude"
 
 
-def extract_apply_patch_paths(
-    tool_input: dict[str, Any] | str, cwd: str | None = None, workspace_roots: Sequence[str] = (),
-) -> list[str]:
+def extract_apply_patch_paths(tool_input: dict[str, Any] | str, cwd: str | None = None, workspace_roots: Sequence[str] = ()) -> list[str]:
     """Extract target file paths from Codex/Cursor `apply_patch` / `ApplyPatch` input."""
-    if isinstance(tool_input, str):
-        patch_text = tool_input
-    elif isinstance(tool_input, dict):
-        patch_text = _first_str(tool_input, "patch", "input", "diff", "raw")
-    else:
-        return []
-    paths: list[str] = []
-    seen: set[str] = set()
+    if isinstance(tool_input, str): patch_text = tool_input
+    elif isinstance(tool_input, dict): patch_text = _first_str(tool_input, "patch", "input", "diff", "raw")
+    else: return []
+    paths, seen = [], set()  # type: tuple[list[str], set[str]]
     for match in _APPLY_PATCH_HEADER_RE.finditer(patch_text):
         if (raw_p := match.group(1).strip()) and (res := resolve_path_with_roots(raw_p, cwd, workspace_roots)) not in seen:
-            seen.add(res)
-            paths.append(res)
+            seen.add(res); paths.append(res)
     return paths
 
 
 def normalize_line_bounds(
-    start_raw: Any, end_raw: Any, *, offset_raw: Any = None, limit_raw: Any = None,
-    has_start_key: bool = True, has_end_key: bool = True,
+    start_raw: Any, end_raw: Any, *, offset_raw: Any = None, limit_raw: Any = None, has_start_key: bool = True, has_end_key: bool = True,
 ) -> tuple[int, int, bool]:
     """Normalize StartLine/EndLine or offset/limit into `(start_line, end_line, is_inverted_end)`."""
     s_raw = start_raw if (has_start_key and offset_raw is None) else offset_raw
@@ -164,8 +155,7 @@ def normalize_line_bounds(
     is_inverted_end = False
     if has_end_key and limit_raw is None:
         e_val = safe_finite_int(end_raw, default=-1)
-        if isinstance(end_raw, int) and not isinstance(end_raw, bool) and e_val != -1 and e_val < start_line:
-            is_inverted_end = True
+        if isinstance(end_raw, int) and not isinstance(end_raw, bool) and e_val != -1 and e_val < start_line: is_inverted_end = True
         end_line = e_val if e_val >= start_line else -1
     else:
         lim_val = safe_finite_int(limit_raw, default=0)
@@ -179,6 +169,7 @@ def normalize_pre_tool_payload(
     """Normalize an incoming PreToolUse JSON payload into a canonical representation."""
     harness = detect_harness(payload, cli_harness=cli_harness, env=env)
     ws_roots = extract_workspace_roots(payload)
+    last_user_input = raw_lui if isinstance((raw_lui := payload.get("lastUserInput")), str) else ""
     if harness == "antigravity":
         tc = raw if isinstance((raw := payload.get("toolCall")), dict) else {}
         raw_tool = str(tc.get("name") or "")
@@ -202,6 +193,7 @@ def normalize_pre_tool_payload(
             step_idx=safe_finite_int(payload.get("stepIdx"), default=0), cwd=cwd, artifact_dir=art_dir,
             mutated_paths=mutated, call_id=cid, has_synthetic_call_id=synth, workspace_roots=ws_roots,
             has_explicit_bounds=_has_explicit_bounds(orig_args) if raw_tool in ("read_file", "view_file") else False,
+            last_user_input=last_user_input,
         )
     raw_tool, raw_in = str(payload.get("tool_name") or ""), payload.get("tool_input")
     orig_in: dict[str, Any] = dict(raw_in) if isinstance(raw_in, dict) else ({"patch": raw_in} if isinstance(raw_in, str) else {})
@@ -214,20 +206,15 @@ def normalize_pre_tool_payload(
 
     def _build(c_tool: str, c_args: dict[str, Any], mut: tuple[str, ...] = (), *, exp_bounds: bool = False) -> NormalizedToolCall:
         return NormalizedToolCall(
-            harness=harness, canonical_tool=c_tool, canonical_args=c_args, original_tool_name=raw_tool,
-            original_tool_input=orig_in, session_id=sess_id, step_idx=step_idx, cwd=cwd, artifact_dir=None,
-            mutated_paths=mut, permission_mode=perm_mode, call_id=cid, has_synthetic_call_id=is_synth,
-            workspace_roots=ws_roots, has_explicit_bounds=exp_bounds,
-        )
+            harness=harness, canonical_tool=c_tool, canonical_args=c_args, original_tool_name=raw_tool, original_tool_input=orig_in,
+            session_id=sess_id, step_idx=step_idx, cwd=cwd, artifact_dir=None, mutated_paths=mut, permission_mode=perm_mode,
+            call_id=cid, has_synthetic_call_id=is_synth, workspace_roots=ws_roots, has_explicit_bounds=exp_bounds, last_user_input=last_user_input)
 
     if raw_tool in ("Read", "NotebookRead", "read_file", "view_file"):
         res_p = _resolve_input_path(orig_in, _READ_PATH_KEYS, cwd, ws_roots)
         if raw_tool == "NotebookRead" and (cid_nb := _clean_str(orig_in.get("cell_id"))):
             return _build("NotebookRead", {"Path": res_p, "cell_id": cid_nb}, exp_bounds=True)
-        s_line, e_line, _ = normalize_line_bounds(
-            orig_in.get("StartLine"), orig_in.get("EndLine"), offset_raw=orig_in.get("offset"),
-            limit_raw=orig_in.get("limit"), has_start_key="StartLine" in orig_in, has_end_key="EndLine" in orig_in,
-        )
+        s_line, e_line, _ = normalize_line_bounds(orig_in.get("StartLine"), orig_in.get("EndLine"), offset_raw=orig_in.get("offset"), limit_raw=orig_in.get("limit"), has_start_key="StartLine" in orig_in, has_end_key="EndLine" in orig_in)
         return _build("view_file" if raw_tool == "view_file" else "read_file", {"Path": res_p, "StartLine": s_line, "EndLine": e_line}, exp_bounds=_has_explicit_bounds(orig_in))
     if raw_tool in _STD_EDIT_WRITE_TOOLS:
         res_p = _resolve_input_path(orig_in, _EDIT_PATH_KEYS, cwd, ws_roots)
@@ -300,13 +287,14 @@ def format_pre_tool_output(decision: dict[str, Any], norm: NormalizedToolCall) -
 
 def format_post_tool_spool_response(harness: str, decision: SpoolDecision | None) -> dict[str, Any]:
     """Translate a domain `SpoolDecision` into the target harness's PostToolUse wire JSON."""
-    if decision is None:
+    if decision is None: return {}
+    eff_h, out = (decision.harness or harness), decision.updated_output
+    if eff_h == "claude":
+        return {"hookSpecificOutput": {"hookEventName": "PostToolUse", "updatedToolOutput": out}}
+    if eff_h == "antigravity":
+        if isinstance(out, str): return {"overwriteResult": out}
+        if isinstance(out, (Mapping, list)): return {"overwriteResult": json.dumps(dict(out) if isinstance(out, Mapping) else out)}
         return {}
-    if (decision.harness or harness) == "claude":
-        return {"hookSpecificOutput": {"hookEventName": "PostToolUse", "updatedToolOutput": decision.updated_output}}
-    out = decision.updated_output
-    if isinstance(out, Mapping):
-        return {"updated_mcp_tool_output": dict(out)}
-    if isinstance(out, str):
-        return {"updated_mcp_tool_output": {"content": [{"type": "text", "text": out}]}}
+    if isinstance(out, Mapping): return {"updated_mcp_tool_output": dict(out)}
+    if isinstance(out, str): return {"updated_mcp_tool_output": {"content": [{"type": "text", "text": out}]}}
     return {}

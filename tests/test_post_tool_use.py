@@ -535,3 +535,24 @@ def test_shadow_spool_and_post_tool_batch_trim_window(
     trim_key = f"s-sh|{canon}|range_trim"
     assert [k for k, w in wins.items() if w["key"].endswith("|range_trim")] == [trim_key]
     assert wins[trim_key]["meta"] == {"trimmed_start": 1, "trimmed_end": 100}
+
+
+def test_antigravity_post_tool_result_empty_exit_and_async_states(tmp_path: Path) -> None:
+    stats = tmp_path / "ag_stats.json"
+    empty_p = {"conversationId": "ag-s", "toolCall": {"name": "run_command", "args": {"CommandLine": "true"}}, "result": ""}
+    assert normalise_payload("antigravity", empty_p) == ShellCall("true", "", "ok")
+    assert handle_post_tool_use("antigravity", empty_p, stats) == {}
+
+    fail_p = {"conversationId": "ag-s", "toolCall": {"name": "run_command", "args": {"CommandLine": "pytest"}}, "result": "Command exited with code 1.\n\nCommand output:\nfailed"}
+    fail_norm = normalise_payload("antigravity", fail_p)
+    assert fail_norm is not None and fail_norm.outcome == "fail"
+    handle_post_tool_use("antigravity", fail_p, stats)
+
+    async_p = {"conversationId": "ag-s", "toolCall": {"name": "run_command", "args": {"CommandLine": "sleep 5"}}, "result": "Tool is running as a background task with task id: bg-1"}
+    assert normalise_payload("antigravity", async_p) == ShellCall("sleep 5", "Tool is running as a background task with task id: bg-1", "ok")
+    handle_post_tool_use("antigravity", async_p, stats)
+
+    sec = load_telemetry_stats(stats)["shell_output"]
+    assert sec["unparsed"] == 0
+    assert sec["harnesses"]["antigravity"]["other"]["ok"] == 2
+    assert sec["harnesses"]["antigravity"]["test"]["fail"] == 1

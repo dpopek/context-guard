@@ -1,6 +1,13 @@
 {
   "context-guard": {
     "enabled": true,
+    "SessionStart": [
+      {
+        "type": "command",
+        "command": "python3 ./hooks/pre_invocation.py --harness antigravity --event SessionStart",
+        "timeout": 5
+      }
+    ],
     "PreInvocation": [
       {
         "type": "command",
@@ -10,7 +17,7 @@
     ],
     "PreToolUse": [
       {
-        "matcher": "run_command|read_file|view_file|edit_file|write_file|replace_file_content|multi_replace_file_content|write_to_file|call_mcp_tool|mcp_.*",
+        "matcher": "run_command|read_file|view_file|edit_file|write_file|replace_file_content|multi_replace_file_content|write_to_file|call_mcp_tool|mcp_.*|invoke_subagent",
         "hooks": [
           {
             "type": "command",
@@ -22,7 +29,7 @@
     ],
     "PostToolUse": [
       {
-        "matcher": "run_command|read_file|view_file|edit_file|write_file|replace_file_content|multi_replace_file_content|write_to_file|call_mcp_tool|mcp_.*",
+        "matcher": "run_command|read_file|view_file|edit_file|write_file|replace_file_content|multi_replace_file_content|write_to_file|call_mcp_tool|mcp_.*|invoke_subagent",
         "hooks": [
           {
             "type": "command",

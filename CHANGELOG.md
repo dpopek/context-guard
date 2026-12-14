@@ -5,6 +5,16 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and [Sem
 
 ## [Unreleased]
 
+### Added
+- **Antigravity `SessionStart` (`hooks.json`, `core/concise_rules.py`):** Inject `Concise rules` once via `injectSteps` in `file`/`ab` mode.
+- **Antigravity offline steps (`services/antigravity_steps.py`):** Measure truncated `steps/<idx>/output.txt` into `token_usage.json`.
+- **Antigravity `subagent_model` (`hooks/`, `integrations/`):** Down-tier unspecified `research` `invoke_subagent` to `flash`.
+
+### Changed
+- **Antigravity compaction (`core/cold_cache.py`, `hooks/pre_invocation.py`):** Set `6` min / `70k` cold cache and `125k` / `220k` profile.
+- **Git & prefix CLI rewrites (`core/cli_rewrites.py`, `hooks/`):** Peel `cd`/`export`; rewrite `git -C` `diff`/`log` (`lastUserInput`).
+- **Antigravity `PostToolUse` (`hooks/post_tool_use.py`, `spool/`):** Parse `PostToolUse.result` null-safely and emit `overwriteResult`.
+
 ## [5.9.0] - 2026-12-13
 
 ### Added

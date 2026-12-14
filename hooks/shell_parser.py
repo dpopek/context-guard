@@ -5,10 +5,11 @@ from __future__ import annotations
 import os
 import re
 
+from core.cli_rewrites import rewrite_standard_cli_flags, split_leading_env_prefixes
 from core.shell_lexer import (
     effective_cwd, first_pipeline_segment, first_statement, is_sed_in_place, normalize_cmd_basename,
-    resolve_shell_targets, rewrite_standard_cli_flags, split_leading_cd_prefix, split_pipeline,
-    split_shell_segments, strip_command_wrappers, tokenize_shell_segment, unquoted_text,
+    resolve_shell_targets, split_leading_cd_prefix, split_pipeline, split_shell_segments,
+    strip_command_wrappers, tokenize_shell_segment, unquoted_text,
 )
 
 _SHELL_CHAIN_OPERATORS = (";", "&&", "||", "|", "\n", "`", "$(")
@@ -28,25 +29,21 @@ _UNBOUNDED_SHELL_DUMP_BINS = frozenset({"cat", "less", "bat", "nl"})
 _RTK_UNBALANCED_RE = re.compile(r"^\s*(?:[A-Za-z_][A-Za-z0-9_]*=\S*\s+)*(?:env\s+)?(?:[^\s;|&()\"']*/)?rtk(?:\.exe)?(?:\s|$)")
 
 
-def _split_tokens(text: str) -> list[str] | None:
-    return tokenize_shell_segment(text, os_name=os.name)
+def _split_tokens(text: str) -> list[str] | None: return tokenize_shell_segment(text, os_name=os.name)
 
 
 def is_outline_pull(command_line: str) -> bool:
     """Return True iff single command asks the outline CLI (`cg-outline` / `outline.py`) for a file skeleton."""
     _, remainder = split_leading_cd_prefix(command_line)
-    if any(op in unquoted_text(remainder) for op in _SHELL_CHAIN_OPERATORS + _SHELL_REDIRECTION_OPERATORS):
-        return False
+    if any(op in unquoted_text(remainder) for op in _SHELL_CHAIN_OPERATORS + _SHELL_REDIRECTION_OPERATORS): return False
     return bool(_SHELL_OUTLINE_CMD_RE.match(remainder.strip()))
 
 
 def extract_outline_pull_targets(command_line: str, cwd: str | None = None) -> list[str]:
     """Return canonical existing file targets for an outline-pull shell command."""
-    if not is_outline_pull(command_line):
-        return []
+    if not is_outline_pull(command_line): return []
     cd_prefix, remainder = split_leading_cd_prefix(command_line)
-    if not (tokens := _split_tokens(remainder)):
-        return []
+    if not (tokens := _split_tokens(remainder)): return []
     idx = next((i for i, t in enumerate(tokens) if normalize_cmd_basename(t) in ("outline.py", "cg-outline")), -1)
     return resolve_shell_targets(tokens[idx + 1 :], effective_cwd(cd_prefix, cwd, os_mod=os), os_mod=os) if idx >= 0 else []
 
@@ -205,21 +202,23 @@ def cli_rewrite_rule_for(orig_cmd: str, rewritten_cmd: str) -> str:
     for suffix, rule in (("-q --tb=short --no-header", "pytest_quiet"), (" status -sb", "git_status_sb"), ("--reporter=dot", "vitest_dot")):
         if rewritten_cmd.endswith(suffix) and not orig_cmd.rstrip().endswith(suffix):
             return rule
+    orig_head, rew_head = orig_cmd.split(" -- ", 1)[0], rewritten_cmd.split(" -- ", 1)[0]
+    if rew_head.endswith(" --stat") and not orig_head.rstrip().endswith(" --stat"): return "git_diff_stat"
+    if any(tok in rew_head and tok not in orig_head and (rew_head.endswith(tok) or f"{tok} -n 20" in rew_head) for tok in (" --oneline", " -n 20")):
+        return "git_log_oneline"
     return "other"
 
 
-def rewrite_quiet_cli_flags(command_line: str, *, enable_atlassian_twg: bool = False, include_scope_filters: bool = False) -> str | None:
-    """Append output-trimming flags to single-statement test runners, CLI tools, git status, or scoped search."""
-    _, remainder = split_leading_cd_prefix(command_line.strip())
+def rewrite_quiet_cli_flags(command_line: str, *, enable_atlassian_twg: bool = False, include_scope_filters: bool = False, preserve_full_git_output: bool = False) -> str | None:
+    """Append output-trimming flags to single-statement test runners, CLI tools, git status/diff/log, or scoped search."""
+    prefix, remainder = split_leading_env_prefixes(command_line.strip())
     stripped = remainder.strip()
-    if any(op in unquoted_text(stripped) for op in (*_SHELL_CHAIN_OPERATORS, "&", *_SHELL_REDIRECTION_OPERATORS)):
-        return None
+    if any(op in unquoted_text(stripped) for op in (*_SHELL_CHAIN_OPERATORS, "&", *_SHELL_REDIRECTION_OPERATORS)): return None
     if enable_atlassian_twg and "twg" in stripped:
         from integrations.atlassian_twg import rewrite_twg_cli_command
-
-        if (twg_rewritten := rewrite_twg_cli_command(command_line)) is not None:
-            return twg_rewritten
-    return rewrite_standard_cli_flags(command_line, include_scope_filters=include_scope_filters)
+        if (twg_rewritten := rewrite_twg_cli_command(command_line)) is not None: return twg_rewritten
+        if prefix and (twg_rewritten := rewrite_twg_cli_command(stripped)) is not None: return f"{prefix}{twg_rewritten}"
+    return rewrite_standard_cli_flags(command_line, include_scope_filters=include_scope_filters, preserve_full_git_output=preserve_full_git_output)
 
 
 def command_uses_rtk(command_line: str) -> bool:

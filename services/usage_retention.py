@@ -25,6 +25,7 @@ ROLLBACK_CURSOR_KEYS: tuple[str, ...] = (
     "folded_comp_use",
     "folded_ag_coverage",
     "folded_ag_cache",
+    "folded_ag_steps",
     "folded_cache_gaps",
     "folded_cost_drivers",
     "folded_preamble",

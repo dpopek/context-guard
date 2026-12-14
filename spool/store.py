@@ -435,7 +435,8 @@ def spool_post_tool_output(
             "harness": harness, "tool_name": tool_name, "workspace_id": ws_id,
         }
     claude_ok = harness == "claude" and (tool_name == "Bash" or tool_name.startswith("mcp__")) and shape is not None
-    if not (claude_ok or (harness == "cursor" and tool_name.startswith(("MCP:", "mcp__")))):
+    ag_ok = harness == "antigravity" and shape is not None
+    if not (claude_ok or ag_ok or (harness == "cursor" and tool_name.startswith(("MCP:", "mcp__")))):
         return None, None
     cmd_sig = compute_command_signature(tool_name, shell_cmd if is_shell else raw_in)
     spooled = _spool_tool_output_with_receipt(

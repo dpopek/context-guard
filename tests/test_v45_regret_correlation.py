@@ -355,7 +355,7 @@ def test_cli_rewrite_verbose_override_regret_and_edit_clear(
 
     # Case B: Edit clears cli_rewrite window with none/none so a subsequent verbose run records zero additional regret
     _bash_pre(sd, "sv2", "pytest tests/", "v3", cwd=tmp_path)
-    _bash_pre(sd, "sv2", 'git log --grep="--verbose"', "v4", cwd=tmp_path)
+    _bash_pre(sd, "sv2", 'git log --oneline -n 5 --grep="--verbose"', "v4", cwd=tmp_path)
     assert len(read_outcomes_ledger(sd)["open_windows"]) == 1
     _edit_both(sd, "sv2", src, "v5")
     assert read_outcomes_ledger(sd)["open_windows"] == {}

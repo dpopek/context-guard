@@ -202,7 +202,9 @@ def test_cd_prefix_and_npm_test_safety_in_rewrite_quiet_cli_flags() -> None:
 def test_git_status_rewrite() -> None:
     assert rewrite_quiet_cli_flags("git status") == "git status -sb"
     assert rewrite_quiet_cli_flags("git status --porcelain") is None
-    assert rewrite_quiet_cli_flags("git diff HEAD~1") is None
+    assert rewrite_quiet_cli_flags("git diff HEAD~1") == "git diff HEAD~1 --stat"
+    assert rewrite_quiet_cli_flags("git diff HEAD~1", preserve_full_git_output=True) is None
+    assert rewrite_quiet_cli_flags("git log", preserve_full_git_output=True) is None
 
 
 def test_rewrite_quiet_cli_flags_for_cargo_jest_and_vitest() -> None:
