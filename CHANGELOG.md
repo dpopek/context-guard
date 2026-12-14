@@ -5,6 +5,8 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and [Sem
 
 ## [Unreleased]
 
+## [5.10.0] - 2026-12-14
+
 ### Added
 - **Antigravity `SessionStart` (`hooks.json`, `core/concise_rules.py`):** Inject `Concise rules` once via `injectSteps` in `file`/`ab` mode.
 - **Antigravity offline steps (`services/antigravity_steps.py`):** Measure truncated `steps/<idx>/output.txt` into `token_usage.json`.
