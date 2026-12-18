@@ -146,6 +146,56 @@ def test_platform_io_flock_posix_and_windows_msvcrt(tmp_path: Path) -> None:
             platform_io.flock(fh.fileno(), 0, posix_fcntl=None, win_msvcrt=_FakeMsvcrt)
 
 
+def _win_denied(winerror: int | None) -> PermissionError:
+    if winerror is None:
+        return PermissionError(13, "Permission denied")
+    denied: type[PermissionError] = type("WinDenied", (PermissionError,), {"winerror": winerror})
+    return denied(13, "Access is denied")
+
+
+@pytest.mark.parametrize(
+    ("winerror", "failures", "lands"),
+    [(5, 3, True), (32, 1, True), (5, None, False), (None, None, False)],
+    ids=["access-denied-then-ok", "sharing-violation-then-ok", "access-denied-forever", "posix-eacces-no-retry"],
+)
+def test_atomic_write_bytes_retries_windows_replace_denials(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, winerror: int | None, failures: int | None, lands: bool
+) -> None:
+    """Retry os.replace only on Windows sharing denials, bounded, and never leak the temp file."""
+    import time
+
+    from core import platform_io
+
+    target = tmp_path / "index.json"
+    target.write_bytes(b"old")
+    real_replace = os.replace
+    calls: list[str] = []
+    sleeps: list[float] = []
+
+    def _flaky_replace(src: str, dst: str) -> None:
+        calls.append(src)
+        if failures is None or len(calls) <= failures:
+            raise _win_denied(winerror)
+        real_replace(src, dst)
+
+    monkeypatch.setattr(os, "replace", _flaky_replace)
+    monkeypatch.setattr(time, "sleep", sleeps.append)
+    if winerror is not None:
+        monkeypatch.setattr(sys, "platform", "win32")
+
+    if lands:
+        platform_io.atomic_write_bytes(target, b"new")
+        assert failures is not None and len(calls) == failures + 1
+    else:
+        with pytest.raises(PermissionError):
+            platform_io.atomic_write_bytes(target, b"new")
+        assert len(calls) == 1 if winerror is None else 1 < len(calls) <= 10
+    assert target.read_bytes() == (b"new" if lands else b"old")
+    assert len(sleeps) == len(calls) - 1
+    assert all(0 < s <= 0.5 for s in sleeps) and sum(sleeps) <= 1.0
+    assert sorted(p.name for p in tmp_path.iterdir()) == ["index.json"]
+
+
 def test_platform_io_links_atomic_writes_quarantine_and_version(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:

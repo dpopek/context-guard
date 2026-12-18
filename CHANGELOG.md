@@ -5,6 +5,9 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and [Sem
 
 ## [Unreleased]
 
+### Fixed
+- **Atomic writes on Windows (`core/platform_io.py`):** Retry `os.replace` briefly when a concurrent reader holds the target open.
+
 ## [5.10.0] - 2026-12-14
 
 ### Added
