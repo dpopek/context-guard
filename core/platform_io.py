@@ -12,6 +12,7 @@ import os
 from pathlib import Path
 import stat
 import sys
+import time
 from typing import Any, Mapping
 import uuid
 
@@ -33,6 +34,8 @@ LOCK_NB: int = int(getattr(_posix_fcntl, "LOCK_NB", 4))
 LOCK_UN: int = int(getattr(_posix_fcntl, "LOCK_UN", 8))
 
 _O_FLAGS = getattr(os, "O_BINARY", 0) | getattr(os, "O_NOFOLLOW", 0)
+_WIN_SHARING_ERRORS = frozenset({5, 32})  # ERROR_ACCESS_DENIED, ERROR_SHARING_VIOLATION
+_REPLACE_RETRY_DELAYS = (0.01, 0.02, 0.04, 0.08, 0.16)
 
 __all__ = [
     "LOCK_EX",
@@ -147,10 +150,23 @@ def atomic_write_bytes(
             fh.write(data)
         if os.name != "nt":
             os.chmod(str(tmp), mode)
-        os.replace(str(tmp), str(target))
+        _replace_with_retry(str(tmp), str(target))
     except OSError:
         tmp.unlink(missing_ok=True)
         raise
+
+
+def _replace_with_retry(src: str, dst: str) -> None:
+    # Windows refuses to replace a file another handle holds open (lock-free readers); POSIX never retries.
+    for delay in _REPLACE_RETRY_DELAYS:
+        try:
+            os.replace(src, dst)
+            return
+        except PermissionError as exc:
+            if sys.platform != "win32" or exc.winerror not in _WIN_SHARING_ERRORS:
+                raise
+        time.sleep(delay)
+    os.replace(src, dst)
 
 
 def write_json_atomic(
