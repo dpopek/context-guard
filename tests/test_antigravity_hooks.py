@@ -330,7 +330,7 @@ def test_antigravity_session_start_single_injection_and_guards(
     tr_clean.write_text("", encoding="utf-8")
     cfg_path = _write_cfg(isolated_user_env, {"concise_rules": "ab"})
     script = ROOT / "hooks" / "pre_invocation.py"
-    env = {"PATH": str(Path(sys.executable).parent) + ":/usr/bin:/bin", "HOME": str(isolated_user_env), "CONTEXT_GUARD_CONFIG_PATH": str(cfg_path)}
+    env = {"PATH": str(Path(sys.executable).parent) + ":/usr/bin:/bin", "HOME": str(isolated_user_env), "USERPROFILE": str(isolated_user_env), "CONTEXT_GUARD_CONFIG_PATH": str(cfg_path)}
     art_dir = tmp_path / "cli_art"
     art_dir.mkdir()
     p_rules = subprocess.run(
