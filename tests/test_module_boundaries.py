@@ -14,7 +14,7 @@ _PROD_PACKAGES = ("core", "policies", "spool", "integrations", "hooks", "service
 GENERIC_REPO_BASENAMES: frozenset[str] = frozenset({
     "project", "backend", "frontend", "production", "stage", "test", "upgradetest",
     "maintenance", "image", "docker", "native", "meta", "charts", "ci-cd",
-    "ci-cd.yml", "traefik", "docker-swarm", "kubernetes",
+    "ci-cd.yml", "traefik", "docker-swarm", "kubernetes", "repo",
 })
 
 
@@ -311,6 +311,7 @@ _TOKEN_RE = re.compile(r"[a-z0-9_]+(?:-[a-z0-9_]+)*")
 _SKIP_DYNAMIC_TERMS = GENERIC_REPO_BASENAMES | {
     "magento",
     "context-guard",
+    "agent-ratchet",
     "advox",
     "dpopek",
     "python",
@@ -417,6 +418,20 @@ def _iter_project_svg_files(root: Path) -> list[Path]:
                 if fname.endswith(".svg"):
                     svg_files.append(Path(dirpath) / fname)
     return svg_files
+
+
+def test_repo_map_entry_with_a_generic_name_is_not_a_private_term(tmp_path: Path, monkeypatch: Any) -> None:
+    names = ("repo", "agent-ratchet", "secret-client-repo")
+    repo_map = tmp_path / "map.json"
+    repo_map.write_text(json.dumps({"repositories": [{"name": n} for n in names]}), encoding="utf-8")
+    cfg = tmp_path / ".config" / "context-guard" / "config.json"
+    cfg.parent.mkdir(parents=True)
+    cfg.write_text(json.dumps({"repo_map_path": str(repo_map)}), encoding="utf-8")
+    monkeypatch.setattr(f"{__name__}._OPERATOR_HOME", tmp_path)
+
+    terms = _load_operator_private_terms()
+
+    assert terms.intersection(names) == {"secret-client-repo"}
 
 
 def test_outline_loc_ceiling_and_zero_hardcoded_user_paths() -> None:
