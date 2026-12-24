@@ -5,6 +5,7 @@ from __future__ import annotations
 import email.message
 import io
 import json
+import os
 import stat
 import threading
 import urllib.error
@@ -673,7 +674,8 @@ def test_shadow_log_dedup_mode_600_and_rotation(tmp_path: Path) -> None:
     )
     assert r1["shadow"] == 1
     assert r2["shadow"] == 0 and r2["skipped"]["shadow_dedup"] == 1
-    assert stat.S_IMODE(shadow.stat().st_mode) == 0o600
+    if os.name != "nt":
+        assert stat.S_IMODE(shadow.stat().st_mode) == 0o600
     shadow.write_bytes(b"x" * 262_144)
     r3 = daemon.run_keepalive_tick(
         daemon.TickOptions(
