@@ -5,6 +5,8 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and [Sem
 
 ## [Unreleased]
 
+## [5.11.3] - 2026-12-24
+
 ### Changed
 - **Keep-alive interval (`integrations/`, `README.md`):** Lower default `interval_seconds` from 240 to 210 (margin below ~245s TTL).
 - **Outliner layer (`core/markup_outliners.py`):** Moved zero-dependency markup outliners from `hooks/` to `core/` (freed 567 LOC).
