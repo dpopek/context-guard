@@ -5,6 +5,12 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and [Sem
 
 ## [Unreleased]
 
+### Fixed
+- **Keep-alive flush race (`integrations/antigravity_keepalive.py`):** Recover delayed `USER_EXPLICIT` turns on follow-up invocations.
+
+### Changed
+- **CI macOS queue (`ci.yml`):** Run Python 3.9 and 3.13 sequentially in one `macos-latest` job with job timeouts and `workflow_dispatch`.
+
 ## [5.11.3] - 2026-12-24
 
 ### Changed

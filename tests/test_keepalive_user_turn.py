@@ -376,3 +376,170 @@ def test_legacy_row_and_keepalive_e2e_and_malformed_initial_steps(
     row2 = json.loads(reg.read_text(encoding="utf-8"))["conversations"]["c2"]
     assert row2["pings_sent"] == 4
     assert row2["last_real_user_step_idx"] == 0
+
+
+def test_flush_race_post_checkpoint_recovers_on_followup_invocation(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    cfg_path = tmp_path / "config.json"
+    cfg_path.write_text(json.dumps({"keepalive": {"antigravity": {"mode": "active", "max_pings": 6}}}), encoding="utf-8")
+    monkeypatch.setenv("CONTEXT_GUARD_CONFIG_PATH", str(cfg_path))
+    state_dir = tmp_path / "state"
+    state_dir.mkdir()
+    reg = tmp_path / "keepalive_registry.json"
+    tr = tmp_path / "transcript.jsonl"
+    _write_jsonl(
+        tr,
+        [
+            {"step_index": 948, "source": "USER_EXPLICIT", "type": "USER_INPUT", "content": "<USER_REQUEST>\n/compact\n</USER_REQUEST>"},
+            {"step_index": 949, "source": "SYSTEM_SDK", "type": "SYSTEM_MESSAGE", "content": "<SYSTEM_MESSAGE>compact notice</SYSTEM_MESSAGE>"},
+            {"step_index": 950, "source": "SYSTEM", "type": "CHECKPOINT", "content": "summary"},
+        ],
+    )
+    pre_invocation.handle_pre_invocation(
+        {"conversationId": "c-race", "invocationNum": 0, "initialNumSteps": 951, "lastUserInput": "/compact", "transcriptPath": str(tr)},
+        state_dir=str(state_dir), now=1000.0, keepalive_registry_path=reg,
+    )
+    ka.update_registry_locked(
+        reg,
+        lambda r: r["conversations"]["c-race"].update({"pings_sent": 3, "cooldown_until_ts": 1500.0, "last_error": "err"}) or True,
+    )
+
+    # Host fires PreInvocation(0) for real user turn 951 before flushing step 951 to transcript.
+    pre_invocation.handle_pre_invocation(
+        {"conversationId": "c-race", "invocationNum": 0, "initialNumSteps": 952, "lastUserInput": "started it", "transcriptPath": str(tr)},
+        state_dir=str(state_dir), now=1100.0, keepalive_registry_path=reg,
+    )
+    mid = json.loads(reg.read_text(encoding="utf-8"))["conversations"]["c-race"]
+    assert mid["pings_sent"] == 3
+    assert mid["last_real_user_step_idx"] == -1
+    assert mid["pending_user_turn_after_step"] == 949
+
+    # Step 951 flushes before invocationNum=1 and must commit once using inv=0 arrival timestamp.
+    with tr.open("a", encoding="utf-8") as fh:
+        fh.write(json.dumps({"step_index": 951, "source": "USER_EXPLICIT", "type": "USER_INPUT", "content": "<USER_REQUEST>\nstarted it\n</USER_REQUEST>"}) + "\n")
+    pre_invocation.handle_pre_invocation(
+        {"conversationId": "c-race", "invocationNum": 1, "initialNumSteps": 953, "lastUserInput": "started it", "transcriptPath": str(tr)},
+        state_dir=str(state_dir), now=1104.0, keepalive_registry_path=reg,
+    )
+    after = json.loads(reg.read_text(encoding="utf-8"))["conversations"]["c-race"]
+    assert after["pings_sent"] == 0
+    assert after["last_real_user_step_idx"] == 951
+    assert after["last_real_user_ts"] == 1100.0
+    assert after["cooldown_until_ts"] == 0.0
+    assert after["last_error"] is None
+    assert "pending_user_turn_after_step" not in after
+
+
+def test_flush_race_handles_delayed_keepalive_and_multihop_commit() -> None:
+    prev = _make_entry(last_real_user_step_idx=100, pings_sent=4)
+    # Turn 102 starts right after a keepalive ping (101), not yet flushed on inv=0.
+    s0 = ka.apply_pre_invocation_update(
+        prev,
+        ka.InvocationSnapshot(
+            conversation_id="conv-ut", invocation_num=0, last_user_input="back now", last_call_ts=1050.0,
+            context_tokens=185_000, model="gemini-4-neon", now=1100.0, turn_kind="keepalive", turn_step_idx=101,
+        ),
+    )
+    assert s0["pings_sent"] == 4
+    assert s0["pending_user_turn_after_step"] == 101
+
+    # Still unflushed at inv=1 -> stays armed, still fail-closed.
+    s1 = ka.apply_pre_invocation_update(
+        s0,
+        ka.InvocationSnapshot(
+            conversation_id="conv-ut", invocation_num=1, last_user_input="back now", last_call_ts=1050.0,
+            context_tokens=185_000, model="gemini-4-neon", now=1102.0, turn_kind="keepalive", turn_step_idx=101,
+        ),
+    )
+    assert s1["pings_sent"] == 4
+    assert s1["pending_user_turn_after_step"] == 101
+
+    # Flushes by inv=2 -> commits using inv=0 timestamp (1100.0) and clears pending keys.
+    s2 = ka.apply_pre_invocation_update(
+        s1,
+        ka.InvocationSnapshot(
+            conversation_id="conv-ut", invocation_num=2, last_user_input="back now", last_call_ts=1050.0,
+            context_tokens=185_000, model="gemini-4-neon", now=1105.0, turn_kind="user_explicit", turn_step_idx=102,
+        ),
+    )
+    assert s2["pings_sent"] == 0
+    assert s2["last_real_user_step_idx"] == 102
+    assert s2["last_real_user_ts"] == 1100.0
+    assert "pending_user_turn_after_step" not in s2
+
+
+@pytest.mark.parametrize("flushed_kind", ["system", "keepalive"])
+def test_flush_race_disarms_fail_closed_on_system_or_keepalive(flushed_kind: str) -> None:
+    prev = _make_entry(last_real_user_step_idx=1002, pings_sent=4, last_real_user_ts=900.0)
+    armed = ka.apply_pre_invocation_update(
+        prev,
+        ka.InvocationSnapshot(
+            conversation_id="conv-ut", invocation_num=0, last_user_input="test", last_call_ts=1000.0,
+            context_tokens=185_000, model="gemini-4-neon", now=1100.0, turn_kind="user_explicit", turn_step_idx=1002,
+        ),
+    )
+    assert armed["pings_sent"] == 4
+    assert armed["pending_user_turn_after_step"] == 1002
+
+    # When step 1009 flushes as system or keepalive on inv=1, fuse stays intact and pending clears.
+    disarmed = ka.apply_pre_invocation_update(
+        armed,
+        ka.InvocationSnapshot(
+            conversation_id="conv-ut", invocation_num=1, last_user_input="test", last_call_ts=1000.0,
+            context_tokens=185_000, model="gemini-4-neon", now=1103.0, turn_kind=flushed_kind, turn_step_idx=1009,
+        ),
+    )
+    assert disarmed["pings_sent"] == 4
+    assert disarmed["last_real_user_step_idx"] == 1002
+    assert disarmed["last_real_user_ts"] == 900.0
+    assert "pending_user_turn_after_step" not in disarmed
+
+
+def test_flush_race_blocks_keepalive_prompt_digest_mismatch_and_rewind() -> None:
+    prev = _make_entry(last_real_user_step_idx=10, pings_sent=4, last_real_user_ts=900.0)
+    armed = ka.apply_pre_invocation_update(
+        prev,
+        ka.InvocationSnapshot(
+            conversation_id="conv-ut", invocation_num=0, last_user_input="real", last_call_ts=1000.0,
+            context_tokens=185_000, model="gemini-4-neon", now=1100.0, turn_kind="system", turn_step_idx=11,
+        ),
+    )
+    assert armed["pending_user_turn_after_step"] == 11
+
+    # Different lastUserInput on followup must not commit and clears pending.
+    mismatch = ka.apply_pre_invocation_update(
+        armed,
+        ka.InvocationSnapshot(
+            conversation_id="conv-ut", invocation_num=1, last_user_input="other", last_call_ts=1000.0,
+            context_tokens=185_000, model="gemini-4-neon", now=1102.0, turn_kind="user_explicit", turn_step_idx=12,
+        ),
+    )
+    assert mismatch["pings_sent"] == 4
+    assert "pending_user_turn_after_step" not in mismatch
+
+    # Incoming keepalive ping at inv=0 clears pending and never resets.
+    after_hb = ka.apply_pre_invocation_update(
+        armed,
+        ka.InvocationSnapshot(
+            conversation_id="conv-ut", invocation_num=0,
+            last_user_input="[cg-keepalive:deadbeef] Cache keep-alive ping #5/6.",
+            last_call_ts=1000.0, context_tokens=185_000, model="gemini-4-neon", now=1200.0,
+            turn_kind="user_explicit", turn_step_idx=12,
+        ),
+    )
+    assert after_hb["pings_sent"] == 4
+    assert "pending_user_turn_after_step" not in after_hb
+
+    # Rewind clears pending and never arms from stale pre-rewind state.
+    after_rw = ka.apply_pre_invocation_update(
+        armed,
+        ka.InvocationSnapshot(
+            conversation_id="conv-ut", invocation_num=0, last_user_input="real", last_call_ts=1000.0,
+            context_tokens=185_000, model="gemini-4-neon", now=1105.0,
+            turn_kind="user_explicit", turn_step_idx=12, rewind_step_idx=8,
+        ),
+    )
+    assert after_rw["pings_sent"] == 4
+    assert after_rw["last_real_user_step_idx"] == 7
+    assert "pending_user_turn_after_step" not in after_rw

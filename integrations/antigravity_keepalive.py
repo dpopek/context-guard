@@ -5,6 +5,7 @@ from __future__ import annotations
 from collections.abc import Callable, Iterator, Mapping
 from contextlib import contextmanager
 from dataclasses import dataclass
+import hashlib
 from pathlib import Path
 import re
 from typing import Any
@@ -105,6 +106,13 @@ def is_keepalive_message(text: str | None) -> bool:
     return isinstance(text, str) and text.lstrip().startswith(HEARTBEAT_PREFIX)
 
 
+def _user_input_digest(text: str | None) -> str:
+    if not isinstance(text, str):
+        return ""
+    stripped = text.strip()
+    return hashlib.sha256(stripped.encode("utf-8", errors="replace")).hexdigest()[:16] if stripped else ""
+
+
 @dataclass(frozen=True)
 class InvocationSnapshot:
     """Immutable invocation state recorded for keep-alive fuse evaluation."""
@@ -182,21 +190,44 @@ def apply_pre_invocation_update(
     is_sys_input = isinstance(snap.last_user_input, str) and "<SYSTEM_MESSAGE>" in snap.last_user_input
     has_user_text = isinstance(snap.last_user_input, str) and bool(snap.last_user_input.strip())
     is_first_inv = (not isinstance(snap.invocation_num, bool)) and isinstance(snap.invocation_num, int) and snap.invocation_num == 0
+    is_followup_inv = (not isinstance(snap.invocation_num, bool)) and isinstance(snap.invocation_num, int) and snap.invocation_num >= 1
     cur_real_step = max(-1, coerce_int(cur.get("last_real_user_step_idx"), -1))
     rw = snap.rewind_step_idx if (not isinstance(snap.rewind_step_idx, bool) and isinstance(snap.rewind_step_idx, int) and snap.rewind_step_idx >= 0) else None
     prev_real_step = max(-1, rw - 1) if (rw is not None and cur_real_step >= rw) else cur_real_step
     valid_step = (not isinstance(snap.turn_step_idx, bool)) and isinstance(snap.turn_step_idx, int)
     within_rewind = rw is None or snap.turn_step_idx <= rw
     has_new_explicit_turn = snap.turn_kind == "user_explicit" and valid_step and snap.turn_step_idx > prev_real_step and within_rewind
-    is_real_user_turn = (not is_hb) and (not is_sys_input) and has_user_text and is_first_inv and has_new_explicit_turn
+    raw_pending_after = cur.get("pending_user_turn_after_step")
+    pending_after = (
+        raw_pending_after
+        if (not isinstance(raw_pending_after, bool) and isinstance(raw_pending_after, int) and raw_pending_after >= 0)
+        else None
+    )
+    pending_ts = coerce_float(cur.get("pending_user_turn_ts"), 0.0)
+    pending_digest = cur.get("pending_user_turn_digest") if isinstance(cur.get("pending_user_turn_digest"), str) else ""
+    input_digest = _user_input_digest(snap.last_user_input)
+    pending_active = rw is None and pending_after is not None and pending_ts > 0.0 and bool(pending_digest)
+    # Recover a real user turn once when PreInvocation(0) raced transcript flush; keep SYSTEM_MESSAGE/keepalive fail-closed.
+    delayed_real_turn = (
+        pending_active
+        and is_followup_inv
+        and pending_after is not None
+        and snap.turn_kind == "user_explicit"
+        and valid_step
+        and snap.turn_step_idx > pending_after
+        and snap.turn_step_idx > prev_real_step
+        and input_digest == pending_digest
+    )
+    is_real_user_turn = (not is_hb) and (not is_sys_input) and has_user_text and ((is_first_inv and has_new_explicit_turn) or delayed_real_turn)
 
     if is_real_user_turn:
+        real_user_ts = min(pending_ts, now_f) if (delayed_real_turn and pending_ts > 0.0) else now_f
         return {
             "conversation_id": snap.conversation_id,
             "model": clean_model,
             "context_tokens": next_ctx,
             "last_call_ts": max(next_call_ts, now_f),
-            "last_real_user_ts": now_f,
+            "last_real_user_ts": real_user_ts,
             "last_real_user_step_idx": snap.turn_step_idx,
             "last_ping_ts": cur.get("last_ping_ts"),
             "last_ping_nonce": None,
@@ -204,6 +235,40 @@ def apply_pre_invocation_update(
             "cooldown_until_ts": 0.0,
             "last_error": None,
             "archived": False,
+        }
+
+    next_pending: dict[str, Any] = {}
+    can_arm_pending = (
+        is_first_inv
+        and rw is None
+        and (not is_hb)
+        and (not is_sys_input)
+        and has_user_text
+        and bool(snap.turn_kind)
+        and valid_step
+        and snap.turn_step_idx >= 0
+        and bool(input_digest)
+    )
+    if can_arm_pending:
+        next_pending = {
+            "pending_user_turn_after_step": max(prev_real_step, snap.turn_step_idx),
+            "pending_user_turn_ts": now_f,
+            "pending_user_turn_digest": input_digest,
+        }
+    elif (
+        pending_active
+        and is_followup_inv
+        and (not is_hb)
+        and (not is_sys_input)
+        and has_user_text
+        and pending_after is not None
+        and not (valid_step and snap.turn_step_idx > pending_after and snap.turn_kind in ("system", "keepalive"))
+        and input_digest == pending_digest
+    ):
+        next_pending = {
+            "pending_user_turn_after_step": pending_after,
+            "pending_user_turn_ts": pending_ts,
+            "pending_user_turn_digest": pending_digest,
         }
 
     raw_real_ts = coerce_float(cur.get("last_real_user_ts"), 0.0)
@@ -220,6 +285,7 @@ def apply_pre_invocation_update(
         "cooldown_until_ts": coerce_float(cur.get("cooldown_until_ts"), 0.0),
         "last_error": cur.get("last_error"),
         "archived": bool(cur.get("archived", False)),
+        **next_pending,
     }
 
 
