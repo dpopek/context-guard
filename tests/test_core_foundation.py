@@ -27,7 +27,8 @@ def test_core_package_ast_invariants() -> None:
     assert CORE_DIR.is_dir(), "core/ package directory must exist"
     py_files = sorted(CORE_DIR.glob("*.py"))
     expected = {
-        "__init__.py", "platform_io.py", "contracts.py", "scrub.py", "shell_lexer.py", "cli_rewrites.py", "cold_cache.py", "concise_rules.py",
+        "__init__.py", "platform_io.py", "contracts.py", "scrub.py", "shell_lexer.py", "cli_rewrites.py",
+        "cold_cache.py", "concise_rules.py", "markup_outliners.py",
     }
     assert {p.name for p in py_files} == expected
 

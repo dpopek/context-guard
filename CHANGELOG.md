@@ -5,6 +5,12 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and [Sem
 
 ## [Unreleased]
 
+### Changed
+- **Outliner layer (`core/markup_outliners.py`):** Moved zero-dependency markup outliners from `hooks/` to `core/` (freed 567 LOC).
+
+### Fixed
+- **Claude CLI probe (`hooks/drift_probe.py`):** Log a warning via `warn()` when `claude --version` times out instead of failing silently.
+
 ## [5.11.2] - 2026-12-24
 
 ### Fixed

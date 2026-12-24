@@ -11,7 +11,7 @@ from typing import Any
 import pytest
 
 from hooks.config import clear_config_cache, load_runtime_config
-from hooks.markup_outliners import outline_css, outline_shell, outline_toml
+from core.markup_outliners import outline_css, outline_shell, outline_toml
 from hooks.outline import OUTLINE_EXTENSIONS, extract_outline_symbols
 from hooks.pre_tool_use import evaluate_hook
 from hooks.read_planner import (

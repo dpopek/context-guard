@@ -67,6 +67,9 @@ def probe_claude_cli_version(
         out = f"{getattr(proc, 'stdout', '') or ''}\n{getattr(proc, 'stderr', '') or ''}"
         match = re.search(r"(\d+)\.(\d+)\.(\d+)", out) if getattr(proc, "returncode", 0) == 0 else None
         return (int(match.group(1)), int(match.group(2)), int(match.group(3))) if match else None
+    except subprocess.TimeoutExpired:
+        warn(f"timed out probing {claude_bin} --version after 2s")
+        return None
     except (subprocess.SubprocessError, OSError, ValueError):
         return None
 

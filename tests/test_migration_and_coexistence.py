@@ -487,7 +487,10 @@ def test_claude_2_1_295_registers_on_failure_block_older_falls_back_and_doctor_d
 
     assert drift_probe.probe_claude_cli_version(runner=lambda *_a, **_kw: _Proc(0, "2.1.295 (Claude Code)\n")) == (2, 1, 295)
     assert drift_probe.probe_claude_cli_version(runner=lambda *_a, **_kw: _Proc(1, "2.1.295")) is None
+    warns: list[str] = []
+    monkeypatch.setattr(drift_probe, "warn", warns.append)
     assert drift_probe.probe_claude_cli_version(runner=lambda *_a, **_kw: (_ for _ in ()).throw(subprocess.TimeoutExpired("claude", 2))) is None
+    assert len(warns) == 1 and "timed out" in warns[0]
     assert drift_probe.probe_claude_cli_version(runner=lambda *_a, **_kw: (_ for _ in ()).throw(FileNotFoundError("nope"))) is None
 
     # Active security pack with Claude >= 2.1.295 writes onFailure=block & Cursor failClosed=True

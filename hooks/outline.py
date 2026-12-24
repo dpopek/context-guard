@@ -8,7 +8,7 @@ import re
 import sys
 from pathlib import Path
 
-from hooks.markup_outliners import (
+from core.markup_outliners import (
     find_block_end, outline_css, outline_diff, outline_json_or_yaml, outline_markdown,
     outline_shell, outline_task_output, outline_template_markup, outline_toml, outline_xml,
 )

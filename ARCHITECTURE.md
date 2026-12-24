@@ -13,6 +13,7 @@ Production code is an 8-layer acyclic import DAG: `core` -> `policies` -> `spool
 | `core/concise_rules.py` | Opt-in concise-response rules text, stable A/B arm, Claude & Antigravity `SessionStart` outputs. |
 | `core/scrub.py` | Canonical PII, path, domain, artifact scrubber. |
 | `core/shell_lexer.py` | Shell prep, segmentation, tokenization, unwrapping. |
+| `core/markup_outliners.py` | Outliners for `.phtml`/`.vue`/`.xml`/`.md`/`.diff`/`.json`/`.yaml`. |
 
 ## Policies
 
@@ -61,7 +62,6 @@ Outliners and telemetry, also in `hooks/`:
 | Module | Responsibility |
 |---|---|
 | `hooks/outline.py` | AST/regex/tree-sitter outliner across 21 exts (`<= 2 MB`). |
-| `hooks/markup_outliners.py` | Outliners for `.phtml`/`.vue`/`.xml`/`.md`/`.diff`/`.json`/`.yaml`. |
 | `hooks/json_outliners.py` | Unwrappers for MCP JSON envelopes, rows, transcripts. |
 | `hooks/telemetry_core.py` | Pure core for stats, daily rollups, `shadow` state. |
 | `hooks/telemetry.py` | Locked shell for `stats.json`, `shadow.json`, slice caps. |

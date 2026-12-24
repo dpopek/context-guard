@@ -228,7 +228,7 @@ def test_tree_sitter_ts_abstract_class_is_listed() -> None:
 
 
 def test_outline_shell_ignores_arithmetic_shift_herestrings_and_quotes() -> None:
-    from hooks.markup_outliners import outline_shell
+    from core.markup_outliners import outline_shell
 
     src = (
         "#!/usr/bin/env bash\n"
