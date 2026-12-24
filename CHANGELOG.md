@@ -5,6 +5,11 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and [Sem
 
 ## [Unreleased]
 
+## [5.11.0] - 2026-12-24
+
+### Added
+- **Keep-alive sidecar (`integrations/`, `services/`, `bin/`):** Opt-in same-model cache pings with user-reset fuse (`max_pings` 6).
+
 ## [5.10.1] - 2026-12-19
 
 ### Fixed

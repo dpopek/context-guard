@@ -11,6 +11,7 @@ from typing import Any, Mapping
 
 from core.contracts import normalize_read_confirm_policy
 from core.platform_io import warn
+from integrations.antigravity_keepalive import DEFAULT_KEEPALIVE_CONFIG, parse_keepalive_config
 
 DEFAULT_USER_CONFIG_PATH = Path.home() / ".config" / "context-guard" / "config.json"
 KNOWN_HARNESSES = ("antigravity", "claude", "cursor", "codex")
@@ -156,6 +157,7 @@ def default_runtime_config() -> dict[str, Any]:
         },
         "integrations": {"atlassian_twg": "off", "cursor_spool_mcp": "off"},
         "spool": {"isolation": "workspace", "max_spool_entry_bytes": DEFAULT_MAX_SPOOL_ENTRY_BYTES},
+        "keepalive": {"antigravity": dict(DEFAULT_KEEPALIVE_CONFIG)},
         "regret_window_steps": 2,
         "policy_packs": [],
         "model_labels": {},
@@ -271,6 +273,10 @@ def load_runtime_config(config_path: Path | None = None) -> dict[str, Any]:
                 return {**defaults, "config_path": str(eff_path), "config_error": "invalid 'spool'"}
             spool_out["max_spool_entry_bytes"] = mval
 
+    ka_out, ka_err = {"antigravity": dict(DEFAULT_KEEPALIVE_CONFIG)}, None
+    if "keepalive" in raw:
+        ka_out, ka_err = parse_keepalive_config(raw.get("keepalive"))
+
     gov_out, gov_err = _parse_governor_config(raw.get("governor"))
     if gov_err is not None:
         return {**defaults, "config_path": str(eff_path), "config_error": gov_err}
@@ -279,7 +285,8 @@ def load_runtime_config(config_path: Path | None = None) -> dict[str, Any]:
         "read_confirm_policy": read_policy, "optimizers": opt_out, "integrations": int_out,
         "regret_window_steps": regret_raw, "policy_packs": [dict(p) for p in raw_packs],
         "model_labels": model_labels, "repo_map_path": repo_map_path, "workspace_root": workspace_root,
-        "legacy_security_keys": legacy_keys, "spool": spool_out,
+        "legacy_security_keys": legacy_keys, "spool": spool_out, "keepalive": ka_out,
+        **({"keepalive_config_error": ka_err} if ka_err is not None else {}),
         **({"concise_rules": raw["concise_rules"]} if "concise_rules" in raw else {}),
         "config_path": str(eff_path), "config_error": None,
     }

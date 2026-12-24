@@ -35,6 +35,7 @@ Production code is an 8-layer acyclic import DAG: `core` -> `policies` -> `spool
 | `spool/mcp_server.py` | Dual-framed stdio MCP and `.cursor/mcp.json` sync. |
 | `integrations/atlassian_twg.py` | Opt-in CLI rewriter & JSON summarizer (`"atlassian_twg"`). |
 | `integrations/antigravity.py` | Antigravity `SessionStart` sentinel checks, `PostToolUse` `run_command` helpers & `invoke_subagent` down-tier rewriter. |
+| `integrations/antigravity_keepalive.py` | Opt-in Antigravity keep-alive fuse state machine & locked registry. |
 
 ## Hooks
 
@@ -98,6 +99,7 @@ Outliners and telemetry, also in `hooks/`:
 | `services/outcomes_report.py` | Outcomes v4 & call/step-weighted cost attribution. |
 | `services/tariffs.py` | 2026 tariffs, Antigravity aliases (`TARIFF_EFFECTIVE_DATE`). |
 | `services/session_cost.py` | Per-session Claude cost from transcripts (tokens, input-equivalent, USD). |
+| `services/keepalive_daemon.py` | Opt-in sidecar daemon polling idle state and sending keep-alive pings. |
 
 ## Evidence
 
@@ -126,6 +128,7 @@ Commands and flags: [README CLI Reference](README.md#cli-reference).
 | `bin/install_harnesses.py` | Installer CLI. |
 | `bin/outline.py` | CLI wrapper around `hooks/outline.py` (`cg-outline`). |
 | `bin/update_check.py` | Non-blocking `origin` tag checker (`update.json`). |
+| `bin/cg_keepalive_sidecar.py` | Thin CLI entrypoint for Antigravity keep-alive sidecar (`--once`). |
 
 ## IDE (`vscode-extension/`)
 

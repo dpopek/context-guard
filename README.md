@@ -1,4 +1,4 @@
-# Context-Guard (v5.10.1)
+# Context-Guard (v5.11.0)
 
 Zero-prompt token and context optimizer for **Antigravity**, **Claude Code**, **Cursor IDE** and **OpenAI Codex** on macOS, Linux and Windows: guarded reads, outlines, reversible output spooling, compaction hints, cost telemetry. Pure Python 3.9+ stdlib.
 
@@ -79,9 +79,9 @@ Default `"auto"` and `"force"` apply strictly lossless output flags (including `
 Clone anywhere (`~/.gemini/config/plugins/context-guard` for Antigravity; `CONTEXT_GUARD_HOME` overrides):
 
 ```bash
-CG_DIR=~/tools/context-guard  # or unpack dist/context-guard-v5.10.1.zip
+CG_DIR=~/tools/context-guard  # or unpack dist/context-guard-v5.11.0.zip
 git clone https://github.com/dpopek/context-guard.git "$CG_DIR"
-python3 "$CG_DIR/bin/install_harnesses.py" --install  # hooks + advox.context-guard-statusbar-5.10.1
+python3 "$CG_DIR/bin/install_harnesses.py" --install  # hooks + advox.context-guard-statusbar-5.11.0
 python3 "$CG_DIR/bin/install_harnesses.py" --status   # also: --dry-run, --pack-source <dir>, --uninstall
 ```
 
@@ -119,6 +119,7 @@ Optional (`CONTEXT_GUARD_CONFIG_PATH`). Absent = universal optimizers only; malf
 | `"model_labels"` | `{}` | Harness model overrides (`antigravity`, `claude`, `cursor`, `codex`). |
 | `"workspace_root"` | `null` | Workspace root for packs/`InstallerHookSpec`. |
 | `"repo_map_path"` | `null` | Repo map path for verified packs. |
+| `"keepalive"` | `{"antigravity": {"mode": "off", "interval_seconds": 240, "max_gap_seconds": 300, "max_pings": 6, "min_context_tokens": 100000, "max_idle_after_user_seconds": 1800, "poll_seconds": 15}}` | Opt-in Antigravity cache keep-alive sidecar (`"off"`/`"shadow"` log-only/`"active"`; diag: `bin/cg_keepalive_sidecar.py --once`). |
 | `"concise_rules"` | `"off"` | `"file"`: rules block or Antigravity `SessionStart` `injectSteps`; `"ab"`: Claude/Antigravity `SessionStart` A/B. |
 
 ## Running Tests
