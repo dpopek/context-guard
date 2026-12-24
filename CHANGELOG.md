@@ -5,6 +5,8 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and [Sem
 
 ## [Unreleased]
 
+## [5.11.4] - 2026-12-24
+
 ### Fixed
 - **Keep-alive flush race (`integrations/antigravity_keepalive.py`):** Recover delayed `USER_EXPLICIT` turns on follow-up invocations.
 
