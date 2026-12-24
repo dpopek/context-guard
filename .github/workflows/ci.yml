@@ -90,8 +90,48 @@ jobs:
       - name: Run full test suite
         run: python -m pytest -q tests/
 
+  macos-gate:
+    name: Check macOS dedupe on tag push
+    if: github.event_name == 'push' && github.ref_type == 'tag'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      run: ${{ steps.check.outputs.run }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+        with:
+          fetch-depth: 1
+
+      - name: Check whether tag SHA matches main or master tip
+        id: check
+        env:
+          TARGET_SHA: ${{ github.sha }}
+        run: |
+          set -eu
+          run_macos=true
+          refs="$(git ls-remote --heads origin main master)"
+          while read -r sha _ref; do
+            if [ -n "$sha" ] && [ "$sha" = "$TARGET_SHA" ]; then
+              run_macos=false
+              break
+            fi
+          done <<EOF
+          $refs
+          EOF
+          echo "run=$run_macos" >> "$GITHUB_OUTPUT"
+          echo "TARGET_SHA=$TARGET_SHA run_macos=$run_macos"
+
   test-macos:
     name: macos-latest (Python 3.9 + 3.13)
+    needs: macos-gate
+    # Skip duplicate macOS queue contention when a v* tag points at main/master tip.
+    if: >-
+      !cancelled() && (
+        github.event_name != 'push' ||
+        github.ref_type != 'tag' ||
+        needs.macos-gate.outputs.run != 'false'
+      )
     runs-on: macos-latest
     # Run both Python versions on one arm64 runner to halve macOS queue contention.
     timeout-minutes: 20
