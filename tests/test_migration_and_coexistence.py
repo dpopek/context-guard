@@ -417,7 +417,7 @@ def test_integrated_pack_source_rolls_back_pack_dir_and_config_json_on_preflight
     _make_pack(src_v1, extra_files={"ver.py": "VER = 'v1'\n"})
     installer_service.install_all(
         claude_settings_path=claude_cfg, cursor_hooks_path=cursor_cfg,
-        codex_hooks_path=codex_cfg, codex_config_path=codex_toml, pack_source=src_v1,
+        codex_hooks_path=codex_cfg, codex_config_path=codex_toml, pack_source=src_v1, claude_version=(2, 1, 295),
     )
     clear_config_cache()
     cfg_path = isolated_user_env / ".config" / "context-guard" / "config.json"
@@ -433,7 +433,7 @@ def test_integrated_pack_source_rolls_back_pack_dir_and_config_json_on_preflight
     with pytest.raises(PolicyPackLoadError):
         installer_service.install_all(
             claude_settings_path=claude_cfg, cursor_hooks_path=cursor_cfg,
-            codex_hooks_path=codex_cfg, codex_config_path=codex_toml, pack_source=bad_src,
+            codex_hooks_path=codex_cfg, codex_config_path=codex_toml, pack_source=bad_src, claude_version=(2, 1, 295),
         )
     assert cfg_path.read_text(encoding="utf-8") == v1_cfg_text
     assert live_ver.read_text(encoding="utf-8") == "VER = 'v1'\n"
@@ -446,7 +446,7 @@ def test_integrated_pack_source_rolls_back_pack_dir_and_config_json_on_preflight
     with pytest.raises(RuntimeError, match="harness installation error"):
         installer_service.install_all(
             claude_settings_path=claude_cfg, cursor_hooks_path=cursor_cfg,
-            codex_hooks_path=codex_cfg, codex_config_path=codex_toml, pack_source=src_v2,
+            codex_hooks_path=codex_cfg, codex_config_path=codex_toml, pack_source=src_v2, claude_version=(2, 1, 295),
         )
     assert cfg_path.read_text(encoding="utf-8") == v1_cfg_text
     assert live_ver.read_text(encoding="utf-8") == "VER = 'v1'\n"
@@ -638,7 +638,7 @@ def test_install_all_ide_old_version_removal_rolls_back_on_failure_and_commits_o
             claude_settings_path=claude_cfg, cursor_hooks_path=cursor_cfg,
             codex_hooks_path=codex_cfg, codex_config_path=codex_toml,
             cursor_extensions_dir=cursor_ext_dir, antigravity_extensions_dir=ag_ext_dir,
-            pack_source=pack_src,
+            pack_source=pack_src, claude_version=(2, 1, 295),
         )
     _assert_rolled_back()
 
@@ -657,7 +657,7 @@ def test_install_all_ide_old_version_removal_rolls_back_on_failure_and_commits_o
                 claude_settings_path=claude_cfg, cursor_hooks_path=cursor_cfg,
                 codex_hooks_path=codex_cfg, codex_config_path=codex_toml,
                 cursor_extensions_dir=cursor_ext_dir, antigravity_extensions_dir=ag_ext_dir,
-                pack_source=pack_src,
+                pack_source=pack_src, claude_version=(2, 1, 295),
             )
     _assert_rolled_back()
 
@@ -666,7 +666,7 @@ def test_install_all_ide_old_version_removal_rolls_back_on_failure_and_commits_o
         claude_settings_path=claude_cfg, cursor_hooks_path=cursor_cfg,
         codex_hooks_path=codex_cfg, codex_config_path=codex_toml,
         cursor_extensions_dir=cursor_ext_dir, antigravity_extensions_dir=ag_ext_dir,
-        pack_source=pack_src,
+        pack_source=pack_src, claude_version=(2, 1, 295),
     )
     assert res["cursor_extension"] == "updated" and res["antigravity_extension"] == "updated"
     for ext_dir in (cursor_ext_dir, ag_ext_dir):

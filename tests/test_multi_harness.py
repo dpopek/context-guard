@@ -760,6 +760,7 @@ def test_installer_rollback_restores_cg_spool_and_cursor_mcp(
         install_all(
             plugin_root, claude_cfg, cursor_cfg, codex_cfg, codex_toml,
             shim_bin_dir=bin_dir, instruction_files=(bad_inst,), pack_source=pack_src, cursor_mcp_path=cursor_mcp,
+            claude_version=(2, 1, 295),
         )
     assert cursor_mcp.read_text(encoding="utf-8") == orig_mcp
     assert not (bin_dir / "cg-spool").exists()

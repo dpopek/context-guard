@@ -589,7 +589,7 @@ def test_pre_invocation_pre_compact_and_session_end_invalidate_shadow_and_close_
     isolated_user_env: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     import hooks.config as cfg_mod
-    from hooks import outcomes, pre_compact, session_end, telemetry
+    from hooks import drift_probe, outcomes, pre_compact, session_end, telemetry
 
     sd = tmp_path / "st"
     sd.mkdir()
@@ -626,6 +626,7 @@ def test_pre_invocation_pre_compact_and_session_end_invalidate_shadow_and_close_
 
     sd2 = tmp_path / "st2"
     sd2.mkdir()
+    monkeypatch.setattr(drift_probe, "probe_claude_cli_version", lambda: (2, 1, 295))
     r1 = handle_pre_invocation({"conversationId": "s-drift", "initialNumSteps": 1}, state_dir=str(sd2))
     assert "injectSteps" in r1 and "NATIVE_FAIL_CLOSED_DRIFT" in r1["injectSteps"][0]["ephemeralMessage"]
     r2 = handle_pre_invocation({"conversationId": "s-drift", "initialNumSteps": 2}, state_dir=str(sd2))

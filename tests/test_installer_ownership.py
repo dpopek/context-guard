@@ -163,7 +163,7 @@ def test_workspace_session_start_and_stop_hooks_installed_idempotently_keeping_s
     toml.write_text('model = "gpt-5"\n', encoding="utf-8")
 
     plugin_root = Path(__file__).resolve().parent.parent
-    install_all(plugin_root, claude, cursor, codex, toml, workspace_root=ws)
+    install_all(plugin_root, claude, cursor, codex, toml, workspace_root=ws, claude_version=(2, 1, 295))
     first_claude = claude.read_text(encoding="utf-8")
     first_cursor = cursor.read_text(encoding="utf-8")
     first_codex = codex.read_text(encoding="utf-8")
@@ -174,7 +174,7 @@ def test_workspace_session_start_and_stop_hooks_installed_idempotently_keeping_s
     assert "mcp__acme__.*" in first_codex
 
     # Re-running install_all deduplicates and produces byte-identical configs
-    install_all(plugin_root, claude, cursor, codex, toml, workspace_root=ws)
+    install_all(plugin_root, claude, cursor, codex, toml, workspace_root=ws, claude_version=(2, 1, 295))
     assert claude.read_text(encoding="utf-8") == first_claude
     assert cursor.read_text(encoding="utf-8") == first_cursor
     assert codex.read_text(encoding="utf-8") == first_codex
@@ -216,7 +216,7 @@ def test_workspace_session_start_and_stop_hooks_installed_idempotently_keeping_s
     assert _commands(cursor, "stop") == [superset_cursor_stop]
 
     # Also resolves workspace_root automatically from CONTEXT_GUARD_CONFIG_PATH when omitted
-    install_all(plugin_root, claude, cursor, codex, toml)
+    install_all(plugin_root, claude, cursor, codex, toml, claude_version=(2, 1, 295))
     assert sum("session_stop_guard.py --claude-hook" in c for c in _commands(claude, "Stop")) == 1
     assert sum("session_stop_guard.py --cursor-hook" in c for c in _commands(cursor, "stop")) == 1
 

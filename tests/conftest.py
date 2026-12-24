@@ -121,7 +121,7 @@ def _isolate_update_check(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> No
 
 @pytest.fixture(autouse=True)
 def _forbid_real_update_check(monkeypatch: pytest.MonkeyPatch) -> Iterator[None]:
-    """Fail any test that starts update_check.py for real: it would ask the real origin and write the checkout."""
+    """Fail any test that starts update_check.py or probes the host Claude CLI for real."""
     leaked: list = []
     real_popen = subprocess.Popen
 
@@ -131,8 +131,18 @@ def _forbid_real_update_check(monkeypatch: pytest.MonkeyPatch) -> Iterator[None]
             if any(str(part).endswith("update_check.py") for part in argv):
                 leaked.append(argv)
                 raise RuntimeError("real update check blocked by tests/conftest.py")
+            exe_name = (
+                Path(os.fsdecode(argv[0])).name.lower()
+                if argv and isinstance(argv[0], (str, bytes, os.PathLike))
+                else ""
+            )
+            if exe_name in ("claude", "claude.exe", "claude.cmd") and "--version" in [
+                os.fsdecode(p) if isinstance(p, (str, bytes, os.PathLike)) else str(p) for p in argv[1:]
+            ]:
+                leaked.append(argv)
+                raise RuntimeError("real host claude --version probe blocked by tests/conftest.py")
             super().__init__(args, *rest, **kwargs)
 
     monkeypatch.setattr(subprocess, "Popen", _GuardedPopen)
     yield
-    assert not leaked, f"a test started the real update check: {leaked}"
+    assert not leaked, f"a test started a forbidden host probe: {leaked}"
