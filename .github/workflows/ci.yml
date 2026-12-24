@@ -6,6 +6,7 @@ on:
     tags: ["v*"]
   pull_request:
     branches: [main, master]
+  workflow_dispatch:
 
 permissions:
   contents: read
@@ -14,10 +15,11 @@ jobs:
   test:
     name: ${{ matrix.os }} (Python ${{ matrix.python-version }})
     runs-on: ${{ matrix.os }}
+    timeout-minutes: 15
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-24.04, ubuntu-latest, macos-latest, windows-latest]
+        os: [ubuntu-24.04, ubuntu-latest, windows-latest]
         python-version: ["3.9", "3.13"]
         exclude:
           - os: ubuntu-latest
@@ -88,9 +90,64 @@ jobs:
       - name: Run full test suite
         run: python -m pytest -q tests/
 
+  test-macos:
+    name: macos-latest (Python 3.9 + 3.13)
+    runs-on: macos-latest
+    # Run both Python versions on one arm64 runner to halve macOS queue contention.
+    timeout-minutes: 20
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - name: Set up Python 3.9
+        id: py39
+        uses: actions/setup-python@v7
+        with:
+          python-version: "3.9"
+
+      - name: Set up Python 3.13
+        id: py313
+        uses: actions/setup-python@v7
+        with:
+          python-version: "3.13"
+          update-environment: false
+
+      - name: Set up Node.js 24
+        uses: actions/setup-node@v7
+        with:
+          node-version: "24"
+
+      - name: Run checks on Python 3.9 and 3.13
+        run: |
+          set -eu
+          for py_spec in "3.9:${{ steps.py39.outputs.python-path }}" "3.13:${{ steps.py313.outputs.python-path }}"; do
+            py_ver="${py_spec%%:*}"
+            py_bin="${py_spec#*:}"
+            echo "::group::macOS Python $py_ver"
+            "$py_bin" -m pip install --upgrade pip pytest mypy ruff
+            "$py_bin" -m mypy --python-version "$py_ver" core policies spool integrations hooks services evidence bin tests
+            "$py_bin" -m mypy --python-version "$py_ver" --platform darwin core policies spool integrations hooks services evidence bin
+            "$py_bin" -m mypy --python-version "$py_ver" --platform linux core policies spool integrations hooks services evidence bin
+            "$py_bin" -m mypy --python-version "$py_ver" --platform win32 core policies spool integrations hooks services evidence bin
+            "$py_bin" -m ruff check core policies spool integrations hooks services evidence bin tests
+            "$py_bin" -c "import glob, shutil, subprocess; nb = shutil.which('node') or 'node'; fs = sorted(glob.glob('vscode-extension/*.js')); assert fs; [subprocess.run([nb, '--check', f], check=True) for f in fs]"
+            "$py_bin" bin/cg_status.py --replay
+            "$py_bin" bin/cg_status.py --benchmark
+            "$py_bin" bin/cg_status.py --public-json
+            "$py_bin" bin/cg.py eval --offline-replay --json
+            "$py_bin" bin/cg.py eval --governor-check --json
+            "$py_bin" bin/cg.py eval --hardening-check --json
+            "$py_bin" bin/cg.py doctor --contracts --json
+            "$py_bin" bin/cg.py eval --conformance --json
+            "$py_bin" -c "from services.replay_benchmark import check_release_hygiene; issues = check_release_hygiene(); assert not issues, issues"
+            "$py_bin" -m pytest -q tests/
+            echo "::endgroup::"
+          done
+
   agent-ratchet:
     name: Agent-Ratchet Governance Gate
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     steps:
       - name: Checkout repository (full history)
         uses: actions/checkout@v7
