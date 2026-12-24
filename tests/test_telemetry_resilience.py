@@ -17,7 +17,7 @@ import pytest
 from bin import update_check
 from services import token_usage
 from hooks import config as guard_config
-from hooks import policy_engine, post_tool_use, pre_compact, pre_invocation, pre_tool_use, state_store
+from hooks import drift_probe, policy_engine, post_tool_use, pre_compact, pre_invocation, pre_tool_use, state_store
 from hooks.harness_adapter import NormalizedToolCall
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
@@ -487,6 +487,7 @@ def test_post_tool_use_and_single_stdout_json_invariants(
             },
         }
     )
+    monkeypatch.setattr(drift_probe, "probe_claude_cli_version", lambda: None)
     for hook_fn, raw_in in (
         (lambda: pre_tool_use.main([]), mcp_stdin),
         (pre_compact.main, "{}"),
