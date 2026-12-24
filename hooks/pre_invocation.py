@@ -17,7 +17,7 @@ if _PLUGIN_ROOT not in sys.path:
 from core.cold_cache import HARD_CONTEXT_TOKENS, SOFT_CONTEXT_TOKENS, LastCall, claude_cold_hint, cold_hint, resolve_session_compaction_profile
 from core.concise_rules import antigravity_session_start_output, concise_mode, session_start_output
 from core.contracts import AntigravityScanState, AntigravityStepMetrics, fold_antigravity_step_metrics, scan_antigravity_jsonl_delta
-from core.platform_io import warn
+from core.platform_io import coerce_int, warn
 from hooks.config import load_runtime_config
 from hooks.drift_probe import inspect_native_security_drift
 from hooks.json_outliners import ANTIGRAVITY_FULL_TRANSCRIPT_NAME
@@ -96,15 +96,16 @@ def inspect_transcript_checkpoint(transcript_path: str | None, cursor: dict[str,
 def handle_pre_invocation(payload: dict[str, Any], state_dir: str | None = None, now: float | None = None, *, keepalive_registry_path: Path | None = None) -> dict[str, Any]:
     """Evaluate PreInvocation payload, prune pre-checkpoint cache, and inject compact reminder."""
     if not isinstance(payload, dict): return {}
-    try: initial_steps = int(payload.get("initialNumSteps") or 0)
-    except (ValueError, TypeError): initial_steps = 0
+    raw_steps = payload.get("initialNumSteps")
+    try: initial_steps, inv_steps_valid = (int(raw_steps), True) if isinstance(raw_steps, (int, str)) and not isinstance(raw_steps, bool) and int(raw_steps) >= 0 else (0, False)
+    except (ValueError, TypeError): initial_steps, inv_steps_valid = 0, False
     eff_now = time.time() if now is None else float(now)
     transcript_path, state_dir_path = payload.get("transcriptPath"), resolve_state_dir(payload, state_dir)
     sess_id = str(payload.get("session_id") or payload.get("conversationId") or payload.get("conversation_id") or "default")
     sp, op = shadow_path_for(state_dir), ledger_path_for(state_dir)
     should_warn = is_hard_stop = is_subagent = is_rewind = is_compact = needs_drift_probe = lock1_ok = False
     steps_since_cp = bytes_since_cp = effective_ctx = last_cp_step = 0
-    hard_tok, ka_meta = HARD_CONTEXT_TOKENS, (0.0, "")
+    hard_tok, ka_meta, ka_turn = HARD_CONTEXT_TOKENS, (0.0, ""), ("", -1)
     cache_loss_info: tuple[int, str] | None = None
     transition_snapshot: dict[str, Any] | None = None
     drift_notice: str | None = None
@@ -113,7 +114,7 @@ def handle_pre_invocation(payload: dict[str, Any], state_dir: str | None = None,
         with locked_state(state_dir_path) as txn:
             state, mutated = txn.state, False
             max_seen = int(state.get("max_inv_steps") or state.get("max_step_idx") or 0)
-            is_rewind = initial_steps < max_seen or (initial_steps == 0 and bool(state.get("files")))
+            is_rewind = inv_steps_valid and (initial_steps < max_seen or (initial_steps == 0 and bool(state.get("files"))))
             if is_rewind:
                 if prune_state_on_rewind(state, initial_steps, inclusive=True): mutated = True
                 if state.pop("last_cache_loss_sig", None) is not None: mutated = True
@@ -146,6 +147,7 @@ def handle_pre_invocation(payload: dict[str, Any], state_dir: str | None = None,
                     should_warn, state["last_compact_warn_step"], mutated = True, max(1, initial_steps), True
             call_ts = c_dict.get("latest_call_ts")
             ka_meta = ((float(call_ts) if isinstance(call_ts, (int, float)) and not isinstance(call_ts, bool) else 0.0), (latest_model if post_cp else ""))
+            ka_turn = (str(c_dict.get("last_turn_kind") or ""), coerce_int(c_dict.get("last_turn_step_idx"), -1))
             if not is_subagent and ka_meta[0] > 0 and call_ts != state.get("cold_hint_call_ts"):
                 if cold_msg := cold_hint("antigravity", LastCall(ka_meta[0], effective_ctx, model=ka_meta[1]), eff_now): state["cold_hint_call_ts"], mutated = call_ts, True
 
@@ -182,7 +184,7 @@ def handle_pre_invocation(payload: dict[str, Any], state_dir: str | None = None,
                         warn(f"pre_invocation drift_warned save skipped: {type(exc).__name__}: {exc}")
             if not is_subagent:
                 runtime_cfg = runtime_cfg if runtime_cfg is not None else load_runtime_config()
-                maybe_record_invocation(runtime_cfg, payload, InvocationMeta(ka_meta[0], effective_ctx, ka_meta[1], eff_now, is_compact=is_compact), registry_path=keepalive_registry_path)
+                maybe_record_invocation(runtime_cfg, payload, InvocationMeta(ka_meta[0], effective_ctx, ka_meta[1], eff_now, is_compact=is_compact, turn_kind=ka_turn[0], turn_step_idx=ka_turn[1], rewind_step_idx=(initial_steps if is_rewind else None)), registry_path=keepalive_registry_path)
         except (OSError, ValueError, TypeError) as exc:
             warn(f"pre_invocation post-lock step skipped: {type(exc).__name__}: {exc}")
 

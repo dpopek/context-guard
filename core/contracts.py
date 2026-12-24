@@ -33,6 +33,7 @@ _CLAUDE_FABLE_SLUG_RE = re.compile(r"^claudefable5\.2$")
 _AG_MODEL_CHANGE_RE = re.compile(r"changed setting `Model Selection` from .+? to ([^\n<]+)")
 _AG_SETTINGS_BLOCK_RE = re.compile(r"<USER_SETTINGS_CHANGE>(.*?)</USER_SETTINGS_CHANGE>", re.DOTALL)
 _AG_SIDECHAIN_HEAD_RE = re.compile(r'(?<!\\)"type"\s*:\s*"SYSTEM_MESSAGE"|(?<!\\)"content"\s*:\s*"\s*<SYSTEM_MESSAGE>')
+KEEPALIVE_MARKER_PREFIX = "[cg-keepalive:"
 
 __all__ = [
     "ANTIGRAVITY_LOSS_MIN_PREV_CTX",
@@ -41,6 +42,7 @@ __all__ = [
     "AntigravityStepMetrics",
     "HARNESS_CAPABILITIES",
     "HarnessReadCaps",
+    "KEEPALIVE_MARKER_PREFIX",
     "MAX_FORMAT_JSON_BYTES",
     "MAX_MODEL_LABEL_LEN",
     "MAX_OUTLINE_FILE_BYTES",
@@ -459,6 +461,7 @@ class AntigravityStepMetrics:
     plan_mode_marker: str | None = None
     subagent_signal: bool | None = None
     created_at: float | None = None
+    turn_kind: str | None = None
 
 
 def normalize_read_confirm_policy(
@@ -615,7 +618,7 @@ def scan_antigravity_lines_reverse(text: str, *, ignore_settings: bool = False) 
 
 
 def parse_antigravity_step_metrics(obj: Mapping[str, Any]) -> AntigravityStepMetrics | None:
-    """Extract step, token, checkpoint, plan-mode, and subagent signals from one Antigravity record."""
+    """Extract step, token, checkpoint, plan-mode, subagent, and turn_kind signals from one Antigravity record."""
     if not isinstance(obj, Mapping) or not isinstance((rtype := obj.get("type")), str) or not rtype:
         return None
     step_idx = _parse_optional_int(obj.get("step_index"))
@@ -635,15 +638,17 @@ def parse_antigravity_step_metrics(obj: Mapping[str, Any]) -> AntigravityStepMet
         sub_sig: bool | None = (
             False if "<USER_REQUEST>" in content else (True if step_idx == 0 and "<SYSTEM_MESSAGE>" in content else None)
         )
+        body = content.split("<USER_REQUEST>", 1)[1].split("</USER_REQUEST>", 1)[0].strip() if "<USER_REQUEST>" in content else ""
+        tk = "keepalive" if (body or content).lstrip().startswith(KEEPALIVE_MARKER_PREFIX) else ("user_explicit" if obj.get("source") == "USER_EXPLICIT" and body else "other")
         return AntigravityStepMetrics(
             record_type=rtype, step_index=step_idx,
-            model=extract_antigravity_model_selection(content), subagent_signal=sub_sig,
+            model=extract_antigravity_model_selection(content), subagent_signal=sub_sig, turn_kind=tk,
         )
     if rtype == "SYSTEM_MESSAGE":
         content = str(obj.get("content") or "")
         sub_sig = True if step_idx == 0 and "<SYSTEM_MESSAGE>" in content else None
         pm = "on" if "Plan mode is on" in content else ("off" if "Plan mode is off" in content else None)
-        return AntigravityStepMetrics(record_type=rtype, step_index=step_idx, plan_mode_marker=pm, subagent_signal=sub_sig)
+        return AntigravityStepMetrics(record_type=rtype, step_index=step_idx, plan_mode_marker=pm, subagent_signal=sub_sig, turn_kind="system")
     if rtype == "assistant" and isinstance(obj.get("message"), Mapping):
         return AntigravityStepMetrics(record_type=rtype, step_index=step_idx, model=antigravity_model_from_record(obj))
     return None
@@ -671,6 +676,7 @@ def scan_antigravity_jsonl_delta(
             has_met = collect_metrics and (
                 b"PLANNER_RESPONSE" in raw_line or b"Plan mode is " in raw_line
                 or b"<USER_SETTINGS_CHANGE>" in raw_line or b'"assistant"' in raw_line
+                or b'"USER_INPUT"' in raw_line or b'"SYSTEM_MESSAGE"' in raw_line
             )
             if not has_core and not has_met:
                 continue
@@ -686,7 +692,7 @@ def scan_antigravity_jsonl_delta(
                     is_subagent = False
                 elif (raw_step == 0 or (raw_step is None and line_offset == 0)) and "<SYSTEM_MESSAGE>" in str(entry.get("content") or ""):
                     is_subagent = True
-            if collect_metrics and (parsed.record_type == "PLANNER_RESPONSE" or parsed.plan_mode_marker or parsed.model or parsed.is_checkpoint):
+            if collect_metrics and (parsed.record_type == "PLANNER_RESPONSE" or parsed.plan_mode_marker or parsed.model or parsed.is_checkpoint or parsed.turn_kind):
                 metrics.append(parsed)
     return AntigravityScanState(
         start_offset=current_offset, last_cp_step=last_cp_step, cp_end_offset=cp_end_offset, is_subagent=is_subagent,
@@ -702,6 +708,7 @@ def fold_antigravity_step_metrics(
     c = prev_cursor if isinstance(prev_cursor, Mapping) else {}
     max_step = coerce_int(c.get("max_metric_step_idx"), -1)
     max_ctrl_step = coerce_int(c.get("max_ctrl_step_idx"), -1)
+    last_turn_kind, last_turn_step = str(c.get("last_turn_kind") or ""), coerce_int(c.get("last_turn_step_idx"), -1)
     latest_ctx = max(0, coerce_int(c.get("latest_context_tokens"), 0))
     latest_inp = max(0, coerce_int(c.get("latest_input_tokens"), 0))
     latest_cr = max(0, coerce_int(c.get("latest_cache_read_tokens"), 0))
@@ -727,6 +734,8 @@ def fold_antigravity_step_metrics(
     )
     prev_ctrl_step = max_ctrl_step
     seen_ctrl: set[tuple[int, str]] = set()
+    # Antigravity emits monotonic step_index; on same-step collisions fail closed (keepalive > system > user_explicit > other).
+    turn_prio = {"other": 0, "user_explicit": 1, "system": 2, "keepalive": 3}
     for m in events:
         if m.record_type == "PLANNER_RESPONSE":
             if m.step_index is not None and m.step_index <= max_step:
@@ -749,10 +758,18 @@ def fold_antigravity_step_metrics(
             continue
         if m.step_index is not None:
             ctrl_key = (m.step_index, m.record_type)
-            if m.step_index <= prev_ctrl_step or ctrl_key in seen_ctrl:
+            if m.step_index <= prev_ctrl_step:
+                continue
+            if ctrl_key in seen_ctrl:
+                if m.turn_kind is not None and m.step_index == last_turn_step and turn_prio.get(m.turn_kind, 0) > turn_prio.get(last_turn_kind, -1):
+                    last_turn_kind = m.turn_kind
                 continue
             seen_ctrl.add(ctrl_key)
             max_ctrl_step = max(max_ctrl_step, m.step_index)
+        if m.turn_kind is not None:
+            cand_step = m.step_index if m.step_index is not None else -1
+            if cand_step != last_turn_step or turn_prio.get(m.turn_kind, 0) > turn_prio.get(last_turn_kind, -1):
+                last_turn_kind, last_turn_step = m.turn_kind, cand_step
         if m.is_checkpoint:
             pending_plan, loss_tokens, loss_transition, post_cp_models, post_cp_churn = None, 0, "", [], False
             last_exec_model = ""
@@ -776,6 +793,6 @@ def fold_antigravity_step_metrics(
         "pending_plan_mode": pending_plan,
         "plan_mode_loss_tokens": loss_tokens,
         "plan_mode_transition": loss_transition,
-        "post_cp_models": post_cp_models,
-        "post_cp_model_churn": post_cp_churn,
+        "post_cp_models": post_cp_models, "last_turn_kind": last_turn_kind,
+        "post_cp_model_churn": post_cp_churn, "last_turn_step_idx": last_turn_step,
     }

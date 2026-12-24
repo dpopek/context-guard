@@ -9,6 +9,7 @@ from pathlib import Path
 import re
 from typing import Any
 
+from core.contracts import KEEPALIVE_MARKER_PREFIX
 from core.platform_io import (
     LOCK_EX,
     LOCK_UN,
@@ -21,7 +22,7 @@ from core.platform_io import (
     write_json_atomic,
 )
 
-HEARTBEAT_PREFIX = "[cg-keepalive:"
+HEARTBEAT_PREFIX = KEEPALIVE_MARKER_PREFIX
 HEARTBEAT_PROMPT_TEMPLATE = (
     "[cg-keepalive:{nonce}] Cache keep-alive ping #{seq}/{max_pings}. "
     "Reply with exactly OK. Do not call tools or edit files."
@@ -116,6 +117,9 @@ class InvocationSnapshot:
     model: str
     now: float
     reset_context: bool = False
+    turn_kind: str = ""
+    turn_step_idx: int = -1
+    rewind_step_idx: int | None = None
 
 
 @dataclass(frozen=True)
@@ -127,6 +131,9 @@ class InvocationMeta:
     model: str
     now: float
     is_compact: bool = False
+    turn_kind: str = ""
+    turn_step_idx: int = -1
+    rewind_step_idx: int | None = None
 
 
 @dataclass(frozen=True)
@@ -172,9 +179,16 @@ def apply_pre_invocation_update(
     clean_model = snap.model.strip() if isinstance(snap.model, str) and snap.model.strip() else str(cur.get("model") or "")
 
     is_hb = is_keepalive_message(snap.last_user_input)
+    is_sys_input = isinstance(snap.last_user_input, str) and "<SYSTEM_MESSAGE>" in snap.last_user_input
     has_user_text = isinstance(snap.last_user_input, str) and bool(snap.last_user_input.strip())
     is_first_inv = (not isinstance(snap.invocation_num, bool)) and isinstance(snap.invocation_num, int) and snap.invocation_num == 0
-    is_real_user_turn = (not is_hb) and has_user_text and is_first_inv
+    cur_real_step = max(-1, coerce_int(cur.get("last_real_user_step_idx"), -1))
+    rw = snap.rewind_step_idx if (not isinstance(snap.rewind_step_idx, bool) and isinstance(snap.rewind_step_idx, int) and snap.rewind_step_idx >= 0) else None
+    prev_real_step = max(-1, rw - 1) if (rw is not None and cur_real_step >= rw) else cur_real_step
+    valid_step = (not isinstance(snap.turn_step_idx, bool)) and isinstance(snap.turn_step_idx, int)
+    within_rewind = rw is None or snap.turn_step_idx <= rw
+    has_new_explicit_turn = snap.turn_kind == "user_explicit" and valid_step and snap.turn_step_idx > prev_real_step and within_rewind
+    is_real_user_turn = (not is_hb) and (not is_sys_input) and has_user_text and is_first_inv and has_new_explicit_turn
 
     if is_real_user_turn:
         return {
@@ -183,6 +197,7 @@ def apply_pre_invocation_update(
             "context_tokens": next_ctx,
             "last_call_ts": max(next_call_ts, now_f),
             "last_real_user_ts": now_f,
+            "last_real_user_step_idx": snap.turn_step_idx,
             "last_ping_ts": cur.get("last_ping_ts"),
             "last_ping_nonce": None,
             "pings_sent": 0,
@@ -198,6 +213,7 @@ def apply_pre_invocation_update(
         "context_tokens": next_ctx,
         "last_call_ts": next_call_ts,
         "last_real_user_ts": raw_real_ts if raw_real_ts > 0.0 else now_f,
+        "last_real_user_step_idx": prev_real_step,
         "last_ping_ts": cur.get("last_ping_ts"),
         "last_ping_nonce": cur.get("last_ping_nonce"),
         "pings_sent": max(0, coerce_int(cur.get("pings_sent"), 0)),
@@ -346,6 +362,9 @@ def maybe_record_invocation(
         model=meta.model,
         now=meta.now,
         reset_context=(meta.is_compact and meta.context_tokens <= 0),
+        turn_kind=meta.turn_kind,
+        turn_step_idx=meta.turn_step_idx,
+        rewind_step_idx=meta.rewind_step_idx,
     )
     return record_invocation_snapshot(
         registry_path if registry_path is not None else DEFAULT_KEEPALIVE_REGISTRY_PATH,
@@ -367,6 +386,9 @@ def record_invocation_snapshot(registry_path: Path, snap: InvocationSnapshot) ->
         model=snap.model,
         now=snap.now,
         reset_context=snap.reset_context,
+        turn_kind=snap.turn_kind,
+        turn_step_idx=snap.turn_step_idx,
+        rewind_step_idx=snap.rewind_step_idx,
     )
 
     def _mutate(reg: dict[str, Any]) -> bool:

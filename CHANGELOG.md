@@ -5,6 +5,11 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and [Sem
 
 ## [Unreleased]
 
+## [5.11.2] - 2026-12-24
+
+### Fixed
+- **Keep-alive fuse resets (`core/`, `hooks/`, `integrations/`):** Require transcript `USER_EXPLICIT` + monotonic step; clamp rewinds.
+
 ## [5.11.1] - 2026-12-24
 
 ### Fixed

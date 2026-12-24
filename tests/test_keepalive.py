@@ -120,6 +120,8 @@ def test_keepalive_marker_does_not_reset_fuse() -> None:
             context_tokens=182_000,
             model="gemini-4-neon",
             now=1055.0,
+            turn_kind="user_explicit",
+            turn_step_idx=5,
         ),
     )
     assert updated["pings_sent"] == 3
@@ -148,6 +150,8 @@ def test_real_user_turn_resets_exhausted_fuse_and_advances_call_ts() -> None:
             context_tokens=190_000,
             model="gemini-4-neon",
             now=2000.0,
+            turn_kind="user_explicit",
+            turn_step_idx=5,
         ),
     )
     assert updated["pings_sent"] == 0
@@ -189,7 +193,7 @@ def test_missing_or_invalid_invocation_num_or_empty_input_never_resets_fuse(
     ka.maybe_record_invocation(
         {"keepalive": {"antigravity": {"mode": "active"}}},
         payload,
-        ka.InvocationMeta(last_call_ts=1200.0, context_tokens=185_000, model="gemini-4-neon", now=1500.0),
+        ka.InvocationMeta(last_call_ts=1200.0, context_tokens=185_000, model="gemini-4-neon", now=1500.0, turn_kind="user_explicit", turn_step_idx=5),
         registry_path=reg,
     )
     row = json.loads(reg.read_text(encoding="utf-8"))["conversations"]["conv-inv"]
@@ -227,6 +231,8 @@ def test_tool_followup_does_not_reset_fuse() -> None:
             context_tokens=185_000,
             model="gemini-4-neon",
             now=960.0,
+            turn_kind="user_explicit",
+            turn_step_idx=5,
         ),
     )
     assert updated["pings_sent"] == 2
@@ -483,7 +489,7 @@ def test_pre_invocation_registers_active_main_session(tmp_path: Path, monkeypatc
     monkeypatch.setattr(
         pre_invocation,
         "inspect_transcript_checkpoint",
-        lambda _p, _c=None: pre_invocation.TranscriptScan(0, 100, {"is_subagent": False, "latest_call_ts": 1000.0, "latest_context_tokens": 150_000, "latest_model": "gemini-4-neon"}),
+        lambda _p, _c=None: pre_invocation.TranscriptScan(0, 100, {"is_subagent": False, "latest_call_ts": 1000.0, "latest_context_tokens": 150_000, "latest_model": "gemini-4-neon", "last_turn_kind": "user_explicit", "last_turn_step_idx": 4}),
     )
     pre_invocation.handle_pre_invocation(
         {"conversationId": "main-1", "invocationNum": 0, "initialNumSteps": 5, "lastUserInput": "real question", "transcriptPath": str(tmp_path / "t.jsonl")},
@@ -587,13 +593,13 @@ def test_finalize_preserves_concurrent_real_user_reset(tmp_path: Path) -> None:
     reg = tmp_path / "keepalive_registry.json"
     ka.record_invocation_snapshot(
         reg,
-        ka.InvocationSnapshot(conversation_id="conv-race", invocation_num=0, last_user_input="hi", last_call_ts=1000.0, context_tokens=180_000, model="m", now=1000.0),
+        ka.InvocationSnapshot(conversation_id="conv-race", invocation_num=0, last_user_input="hi", last_call_ts=1000.0, context_tokens=180_000, model="m", now=1000.0, turn_kind="user_explicit", turn_step_idx=0),
     )
 
     def _send_with_concurrent_reset(_cid: str, _prompt: str) -> tuple[bool, str | None]:
         ka.record_invocation_snapshot(
             reg,
-            ka.InvocationSnapshot(conversation_id="conv-race", invocation_num=0, last_user_input="new user msg", last_call_ts=1260.0, context_tokens=180_000, model="m", now=1260.0),
+            ka.InvocationSnapshot(conversation_id="conv-race", invocation_num=0, last_user_input="new user msg", last_call_ts=1260.0, context_tokens=180_000, model="m", now=1260.0, turn_kind="user_explicit", turn_step_idx=1),
         )
         return True, None
 
@@ -692,7 +698,7 @@ def test_archived_404_persists_until_real_user_turn_and_corrupt_registry_recover
     reg.write_text("{corrupt", encoding="utf-8")
     ka.record_invocation_snapshot(
         reg,
-        ka.InvocationSnapshot(conversation_id="conv-a", invocation_num=0, last_user_input="hi", last_call_ts=1000.0, context_tokens=180_000, model="m", now=1000.0),
+        ka.InvocationSnapshot(conversation_id="conv-a", invocation_num=0, last_user_input="hi", last_call_ts=1000.0, context_tokens=180_000, model="m", now=1000.0, turn_kind="user_explicit", turn_step_idx=0),
     )
     daemon.run_keepalive_tick(
         daemon.TickOptions(
@@ -703,7 +709,7 @@ def test_archived_404_persists_until_real_user_turn_and_corrupt_registry_recover
     assert json.loads(reg.read_text(encoding="utf-8"))["conversations"]["conv-a"]["archived"] is True
     ka.record_invocation_snapshot(
         reg,
-        ka.InvocationSnapshot(conversation_id="conv-a", invocation_num=0, last_user_input="back", last_call_ts=1250.0, context_tokens=180_000, model="m", now=1300.0),
+        ka.InvocationSnapshot(conversation_id="conv-a", invocation_num=0, last_user_input="back", last_call_ts=1250.0, context_tokens=180_000, model="m", now=1300.0, turn_kind="user_explicit", turn_step_idx=1),
     )
     assert json.loads(reg.read_text(encoding="utf-8"))["conversations"]["conv-a"]["archived"] is False
 
