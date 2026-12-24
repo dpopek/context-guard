@@ -65,6 +65,7 @@ def test_default_config_keepalive_off(tmp_path: Path) -> None:
     assert loaded["config_error"] is None
     assert loaded["keepalive"]["antigravity"] == ka.DEFAULT_KEEPALIVE_CONFIG
     assert loaded["keepalive"]["antigravity"]["mode"] == "off"
+    assert loaded["keepalive"]["antigravity"]["interval_seconds"] == 210
     assert loaded["keepalive"]["antigravity"]["max_pings"] == 6
     assert loaded["keepalive"]["antigravity"]["max_idle_after_user_seconds"] == 1_800
 

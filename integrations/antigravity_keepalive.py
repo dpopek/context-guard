@@ -36,7 +36,7 @@ _CONVERSATION_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$")
 
 DEFAULT_KEEPALIVE_CONFIG: dict[str, Any] = {
     "mode": "off",
-    "interval_seconds": 240,
+    "interval_seconds": 210,
     "max_gap_seconds": 300,
     "max_pings": 6,
     "min_context_tokens": 100_000,

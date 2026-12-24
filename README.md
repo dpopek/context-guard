@@ -119,7 +119,7 @@ Optional (`CONTEXT_GUARD_CONFIG_PATH`). Absent = universal optimizers only; malf
 | `"model_labels"` | `{}` | Harness model overrides (`antigravity`, `claude`, `cursor`, `codex`). |
 | `"workspace_root"` | `null` | Workspace root for packs/`InstallerHookSpec`. |
 | `"repo_map_path"` | `null` | Repo map path for verified packs. |
-| `"keepalive"` | `{"antigravity": {"mode": "off", "interval_seconds": 240, "max_gap_seconds": 300, "max_pings": 6, "min_context_tokens": 100000, "max_idle_after_user_seconds": 1800, "poll_seconds": 15}}` | Opt-in Antigravity cache keep-alive sidecar (`"off"`/`"shadow"` log-only/`"active"`; diag: `bin/cg_keepalive_sidecar.py --once`). |
+| `"keepalive"` | `{"antigravity": {"mode": "off", "interval_seconds": 210, "max_gap_seconds": 300, "max_pings": 6, "min_context_tokens": 100000, "max_idle_after_user_seconds": 1800, "poll_seconds": 15}}` | Opt-in Antigravity cache keep-alive sidecar (`"off"`/`"shadow"` log-only/`"active"`; diag: `bin/cg_keepalive_sidecar.py --once`). |
 | `"concise_rules"` | `"off"` | `"file"`: rules block or Antigravity `SessionStart` `injectSteps`; `"ab"`: Claude/Antigravity `SessionStart` A/B. |
 
 ## Running Tests
