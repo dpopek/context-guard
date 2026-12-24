@@ -5,6 +5,11 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and [Sem
 
 ## [Unreleased]
 
+## [5.11.1] - 2026-12-24
+
+### Fixed
+- **Windows CI (`tests/test_keepalive.py`):** Guard POSIX `0o600` mode check with `os.name != "nt"` to match `tests/test_spool.py`.
+
 ## [5.11.0] - 2026-12-24
 
 ### Added
