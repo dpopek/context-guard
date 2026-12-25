@@ -123,7 +123,7 @@ jobs:
           echo "TARGET_SHA=$TARGET_SHA run_macos=$run_macos"
 
   test-macos:
-    name: macos-latest (Python 3.9 + 3.13)
+    name: macos-15-intel (Python 3.9 + 3.13)
     needs: macos-gate
     # Skip duplicate macOS queue contention when a v* tag points at main/master tip.
     if: >-
@@ -134,7 +134,7 @@ jobs:
       )
     # Avoid macOS arm64 runner capacity timeouts; macos-15-intel is supported through 2027-11-29.
     runs-on: macos-15-intel
-    # Run both Python versions on one arm64 runner to halve macOS queue contention.
+    # Run both Python versions on one Intel runner to halve macOS queue contention.
     timeout-minutes: 20
     steps:
       - name: Checkout repository
