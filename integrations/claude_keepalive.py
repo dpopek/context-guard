@@ -30,6 +30,13 @@ from core.platform_io import (
 
 CLAUDE_KEEPALIVE_SCHEMA_VERSION = 1
 CLAUDE_KEEPALIVE_MODES: frozenset[str] = frozenset({"off", "shadow", "active"})
+CLAUDE_KEEPALIVE_AUTH_MODES: frozenset[str] = frozenset({"api_key", "any"})
+COMMERCIAL_PROVIDER_ENV_FLAGS: tuple[str, ...] = (
+    "CLAUDE_CODE_USE_BEDROCK",
+    "CLAUDE_CODE_USE_VERTEX",
+    "CLAUDE_CODE_USE_FOUNDRY",
+)
+_TRUTHY_ENV_VALUES: frozenset[str] = frozenset({"1", "true", "yes"})
 CLAUDE_KEEPALIVE_FAILURE_BACKOFF_SECONDS = 600
 CLAUDE_KEEPALIVE_INFLIGHT_RESERVE_SECONDS = 120
 CLAUDE_KEEPALIVE_STALE_PRUNE_SECONDS = 172_800
@@ -44,6 +51,7 @@ CLAUDE_HEARTBEAT_PROMPT_TEMPLATE = (
 
 DEFAULT_CLAUDE_KEEPALIVE_CONFIG: dict[str, Any] = {
     "mode": "off",
+    "auth_mode": "api_key",
     "interval_seconds": 3_000,
     "max_gap_seconds": 3_480,
     "max_pings": 3,
@@ -149,6 +157,11 @@ def parse_claude_keepalive_config(raw_ka: Any) -> tuple[dict[str, Any], str | No
         if not isinstance(mval, str) or mval not in CLAUDE_KEEPALIVE_MODES:
             return dict(DEFAULT_CLAUDE_KEEPALIVE_CONFIG), "invalid 'keepalive.claude.mode'"
         out["mode"] = mval
+    if "auth_mode" in raw_cl:
+        aval = raw_cl["auth_mode"]
+        if not isinstance(aval, str) or aval not in CLAUDE_KEEPALIVE_AUTH_MODES:
+            return dict(DEFAULT_CLAUDE_KEEPALIVE_CONFIG), "invalid 'keepalive.claude.auth_mode'"
+        out["auth_mode"] = aval
 
     int_specs = (
         ("interval_seconds", 1_800, 3_300),
@@ -196,6 +209,32 @@ def is_valid_claude_effort(value: Any) -> bool:
 def is_valid_claude_permission_mode(value: Any) -> bool:
     """Return True when `value` is a safe non-flag Claude permission mode."""
     return isinstance(value, str) and bool(_PERMISSION_MODE_RE.match(value))
+
+
+def has_commercial_claude_auth(env: Mapping[str, str] | None = None) -> bool:
+    """Return True when `env` provides an explicit API key or commercial 3P provider flag."""
+    source: Mapping[str, str] = os.environ if env is None else env
+    raw_key = source.get("ANTHROPIC_API_KEY")
+    if isinstance(raw_key, str) and raw_key.strip():
+        return True
+    for flag in COMMERCIAL_PROVIDER_ENV_FLAGS:
+        raw_flag = source.get(flag)
+        if isinstance(raw_flag, str) and raw_flag.strip().lower() in _TRUTHY_ENV_VALUES:
+            return True
+    return False
+
+
+def build_claude_ping_env(auth_mode: str, env: Mapping[str, str] | None = None) -> dict[str, str]:
+    """Copy `env` for a keep-alive CLI subprocess, stripping OAuth tokens in `api_key` mode."""
+    source: Mapping[str, str] = os.environ if env is None else env
+    child_env = dict(source)
+    if auth_mode == "api_key":
+        if os.name == "nt":
+            for key in [k for k in child_env if k.upper() == "CLAUDE_CODE_OAUTH_TOKEN"]:
+                child_env.pop(key, None)
+        else:
+            child_env.pop("CLAUDE_CODE_OAUTH_TOKEN", None)
+    return child_env
 
 
 def empty_claude_registry() -> dict[str, Any]:

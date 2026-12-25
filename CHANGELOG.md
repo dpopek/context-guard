@@ -5,6 +5,14 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and [Sem
 
 ## [Unreleased]
 
+## [5.12.1] - 2026-12-25
+
+### Added
+- **Claude keep-alive `auth_mode` (`claude_keepalive.py`, `claude_keepalive_daemon.py`):** Default `"api_key"` gate; strips OAuth env.
+
+### Changed
+- **CI macOS runner (`ci.yml`):** Switch `test-macos` from `macos-latest` to `macos-15-intel` to avoid arm64 queue timeouts.
+
 ## [5.12.0] - 2026-12-25
 
 ### Added

@@ -106,6 +106,7 @@ def test_default_config_claude_keepalive_off(tmp_path: Path) -> None:
     assert loaded["keepalive"]["antigravity"] == ag_ka.DEFAULT_KEEPALIVE_CONFIG
     assert loaded["keepalive"]["claude"] == cl_ka.DEFAULT_CLAUDE_KEEPALIVE_CONFIG
     assert loaded["keepalive"]["claude"]["mode"] == "off"
+    assert loaded["keepalive"]["claude"]["auth_mode"] == "api_key"
     assert loaded["keepalive"]["claude"]["interval_seconds"] == 3_000
     assert loaded["keepalive"]["claude"]["max_gap_seconds"] == 3_480
     assert loaded["keepalive"]["claude"]["max_pings"] == 3
@@ -116,6 +117,9 @@ def test_default_config_claude_keepalive_off(tmp_path: Path) -> None:
     "bad_block",
     [
         {"mode": "invalid"},
+        {"auth_mode": "oauth"},
+        {"auth_mode": "API_KEY"},
+        {"auth_mode": True},
         {"interval_seconds": 600},
         {"interval_seconds": 3_400},
         {"interval_seconds": 3_000, "max_gap_seconds": 3_030},
@@ -406,7 +410,11 @@ def test_send_ping_timeout_sets_cooldown_and_mutation_aborts(
     if hasattr(os, "killpg"):
         monkeypatch.setattr(os, "killpg", lambda _pid, _sig: None)
     t_res = cl_daemon.send_claude_keepalive_ping(
-        cand, "ping", cl_daemon.ClaudePingOptions(cfg=_active_cfg(), nonce="n1", now_fn=lambda: 2_000.0, cli_path=str(fake_cli))
+        cand,
+        "ping",
+        cl_daemon.ClaudePingOptions(
+            cfg=_active_cfg(), nonce="n1", now_fn=lambda: 2_000.0, cli_path=str(fake_cli), env={"ANTHROPIC_API_KEY": "sk-test"}
+        ),
     )
     assert t_res.ok is False and t_res.abort_session is False and t_res.error == "cli_timeout"
     row_after = cl_ka.record_claude_ping_attempt({"pings_sent": 1}, t_res)
@@ -420,7 +428,11 @@ def test_send_ping_timeout_sets_cooldown_and_mutation_aborts(
 
     monkeypatch.setattr(cl_daemon.subprocess, "Popen", _make_popen(_mutate_same_turn))
     m_res = cl_daemon.send_claude_keepalive_ping(
-        cand, "ping", cl_daemon.ClaudePingOptions(cfg=_active_cfg(), nonce="n2", now_fn=lambda: 2_010.0, cli_path=str(fake_cli))
+        cand,
+        "ping",
+        cl_daemon.ClaudePingOptions(
+            cfg=_active_cfg(), nonce="n2", now_fn=lambda: 2_010.0, cli_path=str(fake_cli), env={"ANTHROPIC_API_KEY": "sk-test"}
+        ),
     )
     assert m_res.ok is False and m_res.abort_session is True and m_res.error == "session_mutated"
 
@@ -431,7 +443,11 @@ def test_send_ping_timeout_sets_cooldown_and_mutation_aborts(
 
     monkeypatch.setattr(cl_daemon.subprocess, "Popen", _make_popen(_mutate_new_turn))
     c_res = cl_daemon.send_claude_keepalive_ping(
-        cand, "ping", cl_daemon.ClaudePingOptions(cfg=_active_cfg(), nonce="n3", now_fn=lambda: 2_020.0, cli_path=str(fake_cli))
+        cand,
+        "ping",
+        cl_daemon.ClaudePingOptions(
+            cfg=_active_cfg(), nonce="n3", now_fn=lambda: 2_020.0, cli_path=str(fake_cli), env={"ANTHROPIC_API_KEY": "sk-test"}
+        ),
     )
     assert c_res.ok is False and c_res.abort_session is False and c_res.error == "concurrent_user_turn"
 
@@ -646,3 +662,26 @@ def test_daemon_loop_sleeps_60s_when_both_off(tmp_path: Path) -> None:
             return True
 
     assert ag_daemon.run_daemon_loop(stop_event=_OneShotStop(), config_path=cfg_path) == 0
+
+
+def test_has_commercial_claude_auth_and_env_isolation() -> None:
+    assert cl_ka.has_commercial_claude_auth({}) is False
+    assert cl_ka.has_commercial_claude_auth({"ANTHROPIC_API_KEY": ""}) is False
+    assert cl_ka.has_commercial_claude_auth({"ANTHROPIC_API_KEY": "   "}) is False
+    assert cl_ka.has_commercial_claude_auth({"CLAUDE_CODE_USE_BEDROCK": "0"}) is False
+    assert cl_ka.has_commercial_claude_auth({"CLAUDE_CODE_USE_VERTEX": "false"}) is False
+    assert cl_ka.has_commercial_claude_auth({"CLAUDE_CODE_OAUTH_TOKEN": "tok-1"}) is False
+    assert cl_ka.has_commercial_claude_auth({"ANTHROPIC_API_KEY": "sk-test"}) is True
+    assert cl_ka.has_commercial_claude_auth({"CLAUDE_CODE_USE_BEDROCK": "1"}) is True
+    assert cl_ka.has_commercial_claude_auth({"CLAUDE_CODE_USE_VERTEX": "TRUE"}) is True
+    assert cl_ka.has_commercial_claude_auth({"CLAUDE_CODE_USE_FOUNDRY": "yes"}) is True
+
+    raw_env = {"ANTHROPIC_API_KEY": "sk-test", "CLAUDE_CODE_OAUTH_TOKEN": "oauth-secret", "PATH": "/bin"}
+    api_env = cl_ka.build_claude_ping_env("api_key", raw_env)
+    assert api_env["ANTHROPIC_API_KEY"] == "sk-test"
+    assert "CLAUDE_CODE_OAUTH_TOKEN" not in api_env
+    assert raw_env["CLAUDE_CODE_OAUTH_TOKEN"] == "oauth-secret"
+
+    any_env = cl_ka.build_claude_ping_env("any", raw_env)
+    assert any_env["CLAUDE_CODE_OAUTH_TOKEN"] == "oauth-secret"
+    assert any_env is not raw_env

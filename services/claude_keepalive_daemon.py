@@ -20,13 +20,16 @@ from core.platform_io import check_unsafe_link, coerce_float, coerce_int, resolv
 from hooks.config import load_runtime_config
 from integrations.claude_keepalive import (
     CLAUDE_HEARTBEAT_PROMPT_TEMPLATE,
+    CLAUDE_KEEPALIVE_AUTH_MODES,
     CLAUDE_KEEPALIVE_INFLIGHT_RESERVE_SECONDS,
     DEFAULT_CLAUDE_KEEPALIVE_CONFIG,
     DEFAULT_CLAUDE_KEEPALIVE_REGISTRY_PATH,
     DEFAULT_CLAUDE_PROJECTS_DIR,
     ClaudeCandidate,
     ClaudePingResult,
+    build_claude_ping_env,
     evaluate_claude_eligibility,
+    has_commercial_claude_auth,
     inspect_claude_transcript,
     is_valid_claude_effort,
     is_valid_claude_model,
@@ -60,6 +63,7 @@ class ClaudePingOptions:
     nonce: str
     now_fn: Callable[[], float]
     cli_path: str | None = None
+    env: Mapping[str, str] | None = None
 
 
 @dataclass(frozen=True)
@@ -75,6 +79,7 @@ class ClaudeTickOptions:
     send_fn: ClaudeSendFn | None = None
     seen_shadow: set[tuple[str, float]] | None = None
     cli_path: str | None = None
+    env: Mapping[str, str] | None = None
 
 
 def resolve_claude_keepalive_cfg(cfg: Mapping[str, Any] | None, config_path: Path | None = None) -> dict[str, Any]:
@@ -178,7 +183,9 @@ def _terminate_process_group(proc: subprocess.Popen[str]) -> None:
         pass
 
 
-def _run_cli_subprocess(cmd: list[str], cwd: str, timeout_s: int) -> subprocess.CompletedProcess[str]:
+def _run_cli_subprocess(
+    cmd: list[str], cwd: str, timeout_s: int, env: dict[str, str] | None = None
+) -> subprocess.CompletedProcess[str]:
     popen_kwargs: dict[str, Any] = {
         "cwd": cwd,
         "stdin": subprocess.DEVNULL,
@@ -188,6 +195,8 @@ def _run_cli_subprocess(cmd: list[str], cwd: str, timeout_s: int) -> subprocess.
         "encoding": "utf-8",
         "errors": "replace",
     }
+    if env is not None:
+        popen_kwargs["env"] = env
     if sys.platform == "win32":
         popen_kwargs["creationflags"] = subprocess.CREATE_NEW_PROCESS_GROUP
     else:
@@ -239,6 +248,12 @@ def send_claude_keepalive_ping(
         return ClaudePingResult(False, nonce, now_fn(), error="invalid_permission_mode", abort_session=True)
     if not cand.cwd or not os.path.isabs(cand.cwd) or not os.path.isdir(cand.cwd):
         return ClaudePingResult(False, nonce, now_fn(), error="invalid_cwd", abort_session=True)
+    raw_auth_mode = cfg.get("auth_mode")
+    auth_mode = DEFAULT_CLAUDE_KEEPALIVE_CONFIG["auth_mode"] if raw_auth_mode is None else raw_auth_mode
+    if not isinstance(auth_mode, str) or auth_mode not in CLAUDE_KEEPALIVE_AUTH_MODES:
+        return ClaudePingResult(False, nonce, now_fn(), error="invalid_auth_mode", abort_session=True)
+    if auth_mode == "api_key" and not has_commercial_claude_auth(options.env):
+        return ClaudePingResult(False, nonce, now_fn(), error="api_key_required", abort_session=False)
     cli_bin = resolve_claude_cli(cli_path)
     if cli_bin is None:
         return ClaudePingResult(False, nonce, now_fn(), error="cli_not_found", abort_session=False)
@@ -256,8 +271,9 @@ def send_claude_keepalive_ping(
     timeout_s = max(10, coerce_int(cfg.get("timeout_seconds"), DEFAULT_CLAUDE_KEEPALIVE_CONFIG["timeout_seconds"]))
     max_bytes = coerce_int(cfg.get("max_transcript_bytes"), DEFAULT_CLAUDE_KEEPALIVE_CONFIG["max_transcript_bytes"])
     cmd = build_claude_ping_command(cli_bin, cand, prompt)
+    child_env = build_claude_ping_env(auth_mode, options.env)
     try:
-        proc = _run_cli_subprocess(cmd, cand.cwd, timeout_s)
+        proc = _run_cli_subprocess(cmd, cand.cwd, timeout_s, env=child_env)
     except subprocess.TimeoutExpired:
         return ClaudePingResult(False, nonce, now_fn(), error="cli_timeout", abort_session=False)
     except OSError as exc:
@@ -453,10 +469,21 @@ def run_claude_keepalive_tick(options: ClaudeTickOptions | None = None) -> dict[
             update_claude_registry_locked(reg_path, lambda reg: prune_stale_claude_entries(reg, now=eff_now) > 0)
         return {"mode": mode, "checked": 0, "sent": 0, "shadow": 0, "failed": 0, "aborted": 0, "skipped": skipped}
 
-    if mode == "active" and opts.send_fn is None and resolve_claude_cli(opts.cli_path) is None:
-        warn("claude keepalive skipped: cli_not_found")
-        skipped["cli_not_found"] = len(paths)
-        return {"mode": mode, "checked": len(paths), "sent": 0, "shadow": 0, "failed": 0, "aborted": 0, "skipped": skipped}
+    raw_auth_mode = cl_cfg.get("auth_mode")
+    auth_mode = str(DEFAULT_CLAUDE_KEEPALIVE_CONFIG["auth_mode"]) if raw_auth_mode is None else raw_auth_mode
+    if mode == "active" and opts.send_fn is None:
+        if not isinstance(auth_mode, str) or auth_mode not in CLAUDE_KEEPALIVE_AUTH_MODES:
+            warn("claude keepalive skipped: invalid_auth_mode")
+            skipped["invalid_auth_mode"] = len(paths)
+            return {"mode": mode, "checked": len(paths), "sent": 0, "shadow": 0, "failed": 0, "aborted": 0, "skipped": skipped}
+        if auth_mode == "api_key" and not has_commercial_claude_auth(opts.env):
+            warn("claude keepalive skipped: api_key_required")
+            skipped["api_key_required"] = len(paths)
+            return {"mode": mode, "checked": len(paths), "sent": 0, "shadow": 0, "failed": 0, "aborted": 0, "skipped": skipped}
+        if resolve_claude_cli(opts.cli_path) is None:
+            warn("claude keepalive skipped: cli_not_found")
+            skipped["cli_not_found"] = len(paths)
+            return {"mode": mode, "checked": len(paths), "sent": 0, "shadow": 0, "failed": 0, "aborted": 0, "skipped": skipped}
 
     candidates: list[ClaudeCandidate] = []
     for path in paths:
@@ -500,7 +527,7 @@ def run_claude_keepalive_tick(options: ClaudeTickOptions | None = None) -> dict[
         if opts.send_fn is not None
         else (
             lambda cand, prompt, nonce: send_claude_keepalive_ping(
-                cand, prompt, ClaudePingOptions(cfg=cl_cfg, nonce=nonce, now_fn=now_fn, cli_path=opts.cli_path)
+                cand, prompt, ClaudePingOptions(cfg=cl_cfg, nonce=nonce, now_fn=now_fn, cli_path=opts.cli_path, env=opts.env)
             )
         )
     )
@@ -527,6 +554,8 @@ def run_claude_keepalive_tick(options: ClaudeTickOptions | None = None) -> dict[
                         "permission_mode": cand.permission_mode,
                         "context_tokens": cand.context_tokens,
                         "pings_sent": coerce_int(row.get("pings_sent"), 0),
+                        "auth_mode": auth_mode,
+                        "commercial_auth_ready": has_commercial_claude_auth(opts.env),
                     },
                 )
                 shadow += 1

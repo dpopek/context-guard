@@ -1,4 +1,4 @@
-# Context-Guard (v5.12.0)
+# Context-Guard (v5.12.1)
 
 Zero-prompt token and context optimizer for **Antigravity**, **Claude Code**, **Cursor IDE** and **OpenAI Codex** on macOS, Linux and Windows: guarded reads, outlines, reversible output spooling, compaction hints, cost telemetry. Pure Python 3.9+ stdlib.
 
@@ -79,9 +79,9 @@ Default `"auto"` and `"force"` apply strictly lossless output flags (including `
 Clone anywhere (`~/.gemini/config/plugins/context-guard` for Antigravity; `CONTEXT_GUARD_HOME` overrides):
 
 ```bash
-CG_DIR=~/tools/context-guard  # or unpack dist/context-guard-v5.12.0.zip
+CG_DIR=~/tools/context-guard  # or unpack dist/context-guard-v5.12.1.zip
 git clone https://github.com/dpopek/context-guard.git "$CG_DIR"
-python3 "$CG_DIR/bin/install_harnesses.py" --install  # hooks + advox.context-guard-statusbar-5.12.0
+python3 "$CG_DIR/bin/install_harnesses.py" --install  # hooks + advox.context-guard-statusbar-5.12.1
 python3 "$CG_DIR/bin/install_harnesses.py" --status   # also: --dry-run, --pack-source <dir>, --uninstall
 ```
 
@@ -119,7 +119,7 @@ Optional (`CONTEXT_GUARD_CONFIG_PATH`). Absent = universal optimizers only; malf
 | `"model_labels"` | `{}` | Harness model overrides (`antigravity`, `claude`, `cursor`, `codex`). |
 | `"workspace_root"` | `null` | Workspace root for packs/`InstallerHookSpec`. |
 | `"repo_map_path"` | `null` | Repo map path for verified packs. |
-| `"keepalive"` | `{"antigravity": {"mode": "off", ...}, "claude": {"mode": "off", "interval_seconds": 3000, "max_gap_seconds": 3480, "max_pings": 3, "min_context_tokens": 100000, "max_sessions": 3, "max_transcript_bytes": 536870912, "timeout_seconds": 45, "min_cache_read_ratio": 0.9, "max_cache_write_ratio": 0.25, "poll_seconds": 60}}` | Opt-in sidecar keep-alive (`"off"`/`"shadow"`/`"active"`); Antigravity `210s`/`300s`/`6`/`1800s`/`15s`. Claude handles daytime `1-4h` `1h`-TTL pauses; use `/compact` or `CLAUDE_CODE_IDLE_COMPACT_MIN_TOKENS` for `> 4h`. Diag: `bin/cg_keepalive_sidecar.py --once`. |
+| `"keepalive"` | `{"antigravity": {"mode": "off", ...}, "claude": {"mode": "off", "auth_mode": "api_key", "interval_seconds": 3000, "max_gap_seconds": 3480, "max_pings": 3, "min_context_tokens": 100000, "max_sessions": 3, "max_transcript_bytes": 536870912, "timeout_seconds": 45, "min_cache_read_ratio": 0.9, "max_cache_write_ratio": 0.25, "poll_seconds": 60}}` | Opt-in sidecar keep-alive (`"off"`/`"shadow"`/`"active"`); Antigravity `210s`/`300s`/`6`/`1800s`/`15s`. Claude `auth_mode`: `"api_key"` (default: requires `ANTHROPIC_API_KEY` or Bedrock/Vertex/Foundry env, strips `CLAUDE_CODE_OAUTH_TOKEN`) or `"any"`. Diag: `bin/cg_keepalive_sidecar.py --once`. |
 | `"concise_rules"` | `"off"` | `"file"`: rules block or Antigravity `SessionStart` `injectSteps`; `"ab"`: Claude/Antigravity `SessionStart` A/B. |
 
 ## Running Tests

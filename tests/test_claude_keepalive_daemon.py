@@ -255,13 +255,20 @@ def test_send_ping_happy_path_errors_and_defense_in_depth(
             },
         }
     )
+    api_env = {"ANTHROPIC_API_KEY": "sk-test", "CLAUDE_CODE_OAUTH_TOKEN": "oauth-drop"}
     res = cl_daemon.send_claude_keepalive_ping(
-        cand, "ping", cl_daemon.ClaudePingOptions(cfg={"timeout_seconds": 30}, nonce="abc12345", now_fn=lambda: 5_000.0, cli_path=cli_bin)
+        cand,
+        "ping",
+        cl_daemon.ClaudePingOptions(
+            cfg={"timeout_seconds": 30}, nonce="abc12345", now_fn=lambda: 5_000.0, cli_path=cli_bin, env=api_env
+        ),
     )
     assert res.ok is True
     assert res.duration_ms == 1_234
     assert captured["kwargs"]["cwd"] == str(root_cwd)
     assert captured["kwargs"]["stdin"] is subprocess.DEVNULL
+    assert "CLAUDE_CODE_OAUTH_TOKEN" not in captured["kwargs"]["env"]
+    assert captured["kwargs"]["env"]["ANTHROPIC_API_KEY"] == "sk-test"
     assert captured["timeout"] == 30
 
     # Non-zero exit extracts JSON error field cleanly and caps stderr to 240 chars.
@@ -269,7 +276,7 @@ def test_send_ping_happy_path_errors_and_defense_in_depth(
     captured["stdout"] = json.dumps({"error": "rate_limited", "secret": "ignore"})
     captured["stderr"] = ""
     err_json = cl_daemon.send_claude_keepalive_ping(
-        cand, "ping", cl_daemon.ClaudePingOptions(cfg={}, nonce="n2", now_fn=lambda: 5_000.0, cli_path=cli_bin)
+        cand, "ping", cl_daemon.ClaudePingOptions(cfg={}, nonce="n2", now_fn=lambda: 5_000.0, cli_path=cli_bin, env=api_env)
     )
     assert err_json.ok is False
     assert err_json.abort_session is False
@@ -277,7 +284,7 @@ def test_send_ping_happy_path_errors_and_defense_in_depth(
 
     captured["stderr"] = "E" * 300
     err_long = cl_daemon.send_claude_keepalive_ping(
-        cand, "ping", cl_daemon.ClaudePingOptions(cfg={}, nonce="n3", now_fn=lambda: 5_000.0, cli_path=cli_bin)
+        cand, "ping", cl_daemon.ClaudePingOptions(cfg={}, nonce="n3", now_fn=lambda: 5_000.0, cli_path=cli_bin, env=api_env)
     )
     assert err_long.error is not None and len(err_long.error) == 240
 
@@ -286,7 +293,7 @@ def test_send_ping_happy_path_errors_and_defense_in_depth(
     captured["stderr"] = ""
     captured["stdout"] = "{not-json"
     bad_json = cl_daemon.send_claude_keepalive_ping(
-        cand, "ping", cl_daemon.ClaudePingOptions(cfg={}, nonce="n4", now_fn=lambda: 5_000.0, cli_path=cli_bin)
+        cand, "ping", cl_daemon.ClaudePingOptions(cfg={}, nonce="n4", now_fn=lambda: 5_000.0, cli_path=cli_bin, env=api_env)
     )
     assert bad_json.ok is False
     assert bad_json.abort_session is True
@@ -294,7 +301,9 @@ def test_send_ping_happy_path_errors_and_defense_in_depth(
 
     # CLI missing returns non-aborting cli_not_found.
     missing = cl_daemon.send_claude_keepalive_ping(
-        cand, "ping", cl_daemon.ClaudePingOptions(cfg={}, nonce="n5", now_fn=lambda: 5_000.0, cli_path=str(tmp_path / "absent"))
+        cand,
+        "ping",
+        cl_daemon.ClaudePingOptions(cfg={}, nonce="n5", now_fn=lambda: 5_000.0, cli_path=str(tmp_path / "absent"), env=api_env),
     )
     assert missing.error == "cli_not_found"
     assert missing.abort_session is False
@@ -359,7 +368,11 @@ def test_send_ping_timeout_terminates_process_group(
     if hasattr(os, "killpg"):
         monkeypatch.setattr(os, "killpg", lambda pid, sig: events.append(f"killpg:{pid}:{sig}"))
     res = cl_daemon.send_claude_keepalive_ping(
-        cand, "ping", cl_daemon.ClaudePingOptions(cfg={"timeout_seconds": 15}, nonce="t1", now_fn=lambda: 5_000.0, cli_path=cli_bin)
+        cand,
+        "ping",
+        cl_daemon.ClaudePingOptions(
+            cfg={"timeout_seconds": 15}, nonce="t1", now_fn=lambda: 5_000.0, cli_path=cli_bin, env={"ANTHROPIC_API_KEY": "sk-test"}
+        ),
     )
     assert res.ok is False
     assert res.abort_session is False
@@ -595,3 +608,146 @@ def test_daemon_loop_warns_on_claude_config_error_when_both_off(
 
     assert ag_daemon.run_daemon_loop(stop_event=_OneShotStop(), config_path=cfg_path) == 0
     assert "claude keepalive forced off" in capsys.readouterr().err
+
+
+def test_send_ping_requires_api_key_by_default_and_allows_any(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    root_cwd = tmp_path / "project"
+    root_cwd.mkdir()
+    transcript = _write_jsonl(tmp_path / "projects", "auth-1", _base_rows(str(root_cwd)))
+    cli_bin = _make_fake_cli(tmp_path)
+    cand = cl_ka.ClaudeCandidate(
+        session_id="auth-1",
+        transcript_path=str(transcript),
+        cwd=str(root_cwd),
+        model="claude-opus-5-6",
+        effort="high",
+        permission_mode="auto",
+        last_call_ts=1_000.0,
+        context_tokens=150_000,
+        file_size=transcript.stat().st_size,
+        file_mtime_ns=transcript.stat().st_mtime_ns,
+    )
+    seen_envs: list[dict[str, str] | None] = []
+
+    class _FakePopen:
+        def __init__(self, _cmd: list[str], **kwargs: Any) -> None:
+            seen_envs.append(kwargs.get("env"))
+            self.pid = 5151
+            self.returncode = 0
+
+        def communicate(self, timeout: float | None = None) -> tuple[str, str]:
+            _ = timeout
+            return (
+                json.dumps(
+                    {
+                        "is_error": False,
+                        "duration_ms": 100,
+                        "usage": {
+                            "cache_read_input_tokens": 149_000,
+                            "cache_creation_input_tokens": 1_000,
+                            "cache_creation": {"ephemeral_1h_input_tokens": 1_000, "ephemeral_5m_input_tokens": 0},
+                        },
+                    }
+                ),
+                "",
+            )
+
+    monkeypatch.setattr(subprocess, "Popen", _FakePopen)
+
+    no_key = cl_daemon.send_claude_keepalive_ping(
+        cand,
+        "ping",
+        cl_daemon.ClaudePingOptions(cfg={}, nonce="a1", now_fn=lambda: 5_000.0, cli_path=cli_bin, env={"CLAUDE_CODE_OAUTH_TOKEN": "tok"}),
+    )
+    assert no_key.ok is False
+    assert no_key.error == "api_key_required"
+    assert no_key.abort_session is False
+    assert seen_envs == []
+
+    bad_mode = cl_daemon.send_claude_keepalive_ping(
+        cand,
+        "ping",
+        cl_daemon.ClaudePingOptions(
+            cfg={"auth_mode": "oauth"}, nonce="a2", now_fn=lambda: 5_000.0, cli_path=cli_bin, env={"ANTHROPIC_API_KEY": "sk-test"}
+        ),
+    )
+    assert bad_mode.ok is False
+    assert bad_mode.error == "invalid_auth_mode"
+    assert bad_mode.abort_session is True
+    assert seen_envs == []
+
+    bedrock_ok = cl_daemon.send_claude_keepalive_ping(
+        cand,
+        "ping",
+        cl_daemon.ClaudePingOptions(
+            cfg={"auth_mode": "api_key"},
+            nonce="a3",
+            now_fn=lambda: 5_000.0,
+            cli_path=cli_bin,
+            env={"CLAUDE_CODE_USE_BEDROCK": "1", "CLAUDE_CODE_OAUTH_TOKEN": "drop-me"},
+        ),
+    )
+    assert bedrock_ok.ok is True
+    assert seen_envs[-1] is not None and "CLAUDE_CODE_OAUTH_TOKEN" not in seen_envs[-1]
+
+    any_ok = cl_daemon.send_claude_keepalive_ping(
+        cand,
+        "ping",
+        cl_daemon.ClaudePingOptions(
+            cfg={"auth_mode": "any"},
+            nonce="a4",
+            now_fn=lambda: 5_000.0,
+            cli_path=cli_bin,
+            env={"CLAUDE_CODE_OAUTH_TOKEN": "keep-me"},
+        ),
+    )
+    assert any_ok.ok is True
+    assert seen_envs[-1] is not None and seen_envs[-1]["CLAUDE_CODE_OAUTH_TOKEN"] == "keep-me"
+
+
+def test_tick_skips_active_without_api_key_and_shadow_reports_readiness(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    projects = tmp_path / "projects"
+    root_cwd = tmp_path / "project"
+    root_cwd.mkdir()
+    now = 10_000.0
+    ts_iso = "1970-01-01T01:55:00.000Z"  # epoch 6900 -> idle 3100s (in 3000..3480s window)
+    _write_jsonl(projects, "tick-auth-1", _base_rows(str(root_cwd), ts=ts_iso), mtime=now - 60.0)
+    reg_path = tmp_path / "reg.json"
+    shadow_path = tmp_path / "shadow.jsonl"
+    cli_bin = _make_fake_cli(tmp_path)
+
+    active_res = cl_daemon.run_claude_keepalive_tick(
+        cl_daemon.ClaudeTickOptions(
+            projects_dir=projects,
+            registry_path=reg_path,
+            shadow_path=shadow_path,
+            cfg={"keepalive": {"claude": {"mode": "active"}}},
+            now=now,
+            cli_path=cli_bin,
+            env={},
+        )
+    )
+    assert active_res["sent"] == 0
+    assert active_res["skipped"]["api_key_required"] == 1
+    assert not reg_path.exists()
+    assert "api_key_required" in capsys.readouterr().err
+
+    for env_map, expected_ready in (({}, False), ({"ANTHROPIC_API_KEY": "sk-test"}, True)):
+        shadow_res = cl_daemon.run_claude_keepalive_tick(
+            cl_daemon.ClaudeTickOptions(
+                projects_dir=projects,
+                registry_path=reg_path,
+                shadow_path=shadow_path,
+                cfg={"keepalive": {"claude": {"mode": "shadow"}}},
+                now=now,
+                env=env_map,
+            )
+        )
+        assert shadow_res["shadow"] == 1
+        last_evt = json.loads(shadow_path.read_text(encoding="utf-8").splitlines()[-1])
+        assert last_evt["auth_mode"] == "api_key"
+        assert last_evt["commercial_auth_ready"] is expected_ready
