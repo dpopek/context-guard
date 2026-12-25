@@ -132,7 +132,8 @@ jobs:
         github.ref_type != 'tag' ||
         needs.macos-gate.outputs.run != 'false'
       )
-    runs-on: macos-latest
+    # Avoid macOS arm64 runner capacity timeouts; macos-15-intel is supported through 2027-11-29.
+    runs-on: macos-15-intel
     # Run both Python versions on one arm64 runner to halve macOS queue contention.
     timeout-minutes: 20
     steps:
