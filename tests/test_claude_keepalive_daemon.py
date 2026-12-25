@@ -350,7 +350,12 @@ def test_send_ping_timeout_terminates_process_group(
         def kill(self) -> None:
             events.append("killed")
 
+    def _fake_run(cmd: list[str], **_kwargs: Any) -> subprocess.CompletedProcess[str]:
+        events.append(f"run:{' '.join(cmd)}")
+        return subprocess.CompletedProcess(cmd, 0, "", "")
+
     monkeypatch.setattr(subprocess, "Popen", _TimeoutPopen)
+    monkeypatch.setattr(subprocess, "run", _fake_run)
     if hasattr(os, "killpg"):
         monkeypatch.setattr(os, "killpg", lambda pid, sig: events.append(f"killpg:{pid}:{sig}"))
     res = cl_daemon.send_claude_keepalive_ping(
@@ -360,7 +365,9 @@ def test_send_ping_timeout_terminates_process_group(
     assert res.abort_session is False
     assert res.error == "cli_timeout"
     assert "drained" in events
-    assert any(e.startswith("killpg:7777:") or e == "killed" for e in events)
+    assert any(
+        e.startswith(("killpg:7777:", "run:taskkill /PID 7777 ")) or e == "killed" for e in events
+    )
 
 
 def test_shadow_log_rotation_and_empty_path_prune_and_corrupt_registry(tmp_path: Path) -> None:

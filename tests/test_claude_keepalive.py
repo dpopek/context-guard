@@ -398,7 +398,11 @@ def test_send_ping_timeout_sets_cooldown_and_mutation_aborts(
     def _timeout(_timeout: float | None) -> tuple[str, str]:
         raise subprocess.TimeoutExpired(cmd=["claude"], timeout=45)
 
+    def _fake_run(cmd: list[str], **_kwargs: Any) -> subprocess.CompletedProcess[str]:
+        return subprocess.CompletedProcess(cmd, 0, "", "")
+
     monkeypatch.setattr(cl_daemon.subprocess, "Popen", _make_popen(_timeout))
+    monkeypatch.setattr(cl_daemon.subprocess, "run", _fake_run)
     if hasattr(os, "killpg"):
         monkeypatch.setattr(os, "killpg", lambda _pid, _sig: None)
     t_res = cl_daemon.send_claude_keepalive_ping(
