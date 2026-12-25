@@ -37,6 +37,7 @@ Production code is an 8-layer acyclic import DAG: `core` -> `policies` -> `spool
 | `integrations/atlassian_twg.py` | Opt-in CLI rewriter & JSON summarizer (`"atlassian_twg"`). |
 | `integrations/antigravity.py` | Antigravity `SessionStart` sentinel checks, `PostToolUse` `run_command` helpers & `invoke_subagent` down-tier rewriter. |
 | `integrations/antigravity_keepalive.py` | Opt-in Antigravity keep-alive fuse state machine & locked registry. |
+| `integrations/claude_keepalive.py` | Opt-in Claude keep-alive config, head/tail inspector, cache ratio gate & locked registry. |
 
 ## Hooks
 
@@ -100,6 +101,7 @@ Outliners and telemetry, also in `hooks/`:
 | `services/tariffs.py` | 2026 tariffs, Antigravity aliases (`TARIFF_EFFECTIVE_DATE`). |
 | `services/session_cost.py` | Per-session Claude cost from transcripts (tokens, input-equivalent, USD). |
 | `services/keepalive_daemon.py` | Opt-in sidecar daemon polling idle state and sending keep-alive pings. |
+| `services/claude_keepalive_daemon.py` | Opt-in Claude keep-alive runner (`--no-session-persistence`, `disableAllHooks`). |
 
 ## Evidence
 

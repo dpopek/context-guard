@@ -5,6 +5,9 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and [Sem
 
 ## [Unreleased]
 
+### Added
+- **Claude keep-alive (`claude_keepalive.py`, `claude_keepalive_daemon.py`):** Opt-in daytime `1-4h` cache pings (default `"off"`).
+
 ## [5.11.4] - 2026-12-24
 
 ### Fixed

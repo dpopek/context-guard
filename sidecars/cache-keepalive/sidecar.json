@@ -3,5 +3,5 @@
   "args": ["../../bin/cg_keepalive_sidecar.py"],
   "restart_policy": "always",
   "display_name": "Context-Guard Cache Keep-Alive",
-  "description": "Opt-in Antigravity prompt-cache keep-alive daemon (disabled by default via keepalive.antigravity.mode in config.json)."
+  "description": "Opt-in Antigravity and Claude prompt-cache keep-alive daemon (both disabled by default in config.json)."
 }

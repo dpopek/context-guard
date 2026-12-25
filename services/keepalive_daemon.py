@@ -31,6 +31,13 @@ from integrations.antigravity_keepalive import (
     update_registry_locked,
 )
 
+from integrations.claude_keepalive import DEFAULT_CLAUDE_KEEPALIVE_CONFIG
+from services.claude_keepalive_daemon import (
+    ClaudeTickOptions,
+    resolve_claude_keepalive_cfg,
+    run_claude_keepalive_tick,
+)
+
 DEFAULT_KEEPALIVE_SHADOW_LOG = resolve_plugin_root() / "telemetry" / "keepalive_shadow.jsonl"
 _DISABLED_SLEEP_SECONDS = 60
 _MAX_SHADOW_LOG_BYTES = 262_144
@@ -368,34 +375,157 @@ def run_keepalive_tick(options: TickOptions | None = None) -> dict[str, Any]:
     return {"mode": mode, "checked": len(candidates), "sent": sent, "shadow": shadow, "failed": failed, "skipped": skipped}
 
 
+class _ClaudeLoopRunner:
+    """Runs Claude keep-alive ticks on a non-overlapping daemon thread."""
+
+    def __init__(
+        self,
+        *,
+        claude_options: ClaudeTickOptions | None,
+        config_path: Path | None,
+        seen_shadow: set[tuple[str, float]],
+    ) -> None:
+        self._base = claude_options if claude_options is not None else ClaudeTickOptions()
+        self._config_path = config_path
+        self._seen_shadow = seen_shadow
+        self._lock = threading.Lock()
+        self._next_mono = 0.0
+        self._thread: threading.Thread | None = None
+
+    def _run_job(self, cl_cfg_snap: dict[str, Any], cl_err_snap: Any, cl_poll_s: float) -> None:
+        job_cfg: dict[str, Any] = {"keepalive": {"claude": cl_cfg_snap}}
+        if cl_err_snap:
+            job_cfg["claude_keepalive_config_error"] = cl_err_snap
+        try:
+            run_claude_keepalive_tick(
+                ClaudeTickOptions(
+                    projects_dir=self._base.projects_dir,
+                    registry_path=self._base.registry_path,
+                    shadow_path=self._base.shadow_path,
+                    cfg=job_cfg,
+                    config_path=self._config_path,
+                    seen_shadow=self._seen_shadow,
+                )
+            )
+        except Exception as exc:  # noqa: BLE001 -- sidecar loop must survive transient errors
+            warn(f"claude keepalive tick error: {type(exc).__name__}: {exc}")
+        finally:
+            with self._lock:
+                self._next_mono = time.monotonic() + cl_poll_s
+
+    def reset(self) -> None:
+        with self._lock:
+            self._next_mono = 0.0
+
+    def maybe_start(self, mono: float, cl_cfg: Mapping[str, Any], cl_err: Any) -> None:
+        cl_poll = float(
+            max(15, coerce_int(cl_cfg.get("poll_seconds"), DEFAULT_CLAUDE_KEEPALIVE_CONFIG["poll_seconds"]))
+        )
+        with self._lock:
+            alive = self._thread is not None and self._thread.is_alive()
+            if alive or mono < self._next_mono:
+                return
+            self._next_mono = mono + cl_poll
+            thread = threading.Thread(
+                target=self._run_job,
+                args=(dict(cl_cfg), cl_err, cl_poll),
+                name="cg-claude-keepalive",
+                daemon=True,
+            )
+            self._thread = thread
+            thread.start()
+
+    def remaining_wait(self, now_mono: float) -> float:
+        with self._lock:
+            alive = self._thread is not None and self._thread.is_alive()
+            rem = self._next_mono - now_mono
+        return max(1.0, rem) if alive else max(0.0, rem)
+
+    def join(self, timeout: float = 1.0) -> None:
+        with self._lock:
+            thread = self._thread
+        if thread is not None and thread.is_alive():
+            thread.join(timeout=timeout)
+
+
+def _run_antigravity_poll(
+    *,
+    registry_path: Path | None,
+    shadow_path: Path | None,
+    ag_cfg: Mapping[str, Any],
+    config_path: Path | None,
+    seen_shadow: set[tuple[str, float]],
+) -> float:
+    try:
+        run_keepalive_tick(
+            TickOptions(
+                registry_path=registry_path,
+                shadow_path=shadow_path,
+                cfg={"keepalive": {"antigravity": ag_cfg}},
+                config_path=config_path,
+                seen_shadow=seen_shadow,
+            )
+        )
+    except Exception as exc:  # noqa: BLE001 -- sidecar loop must survive transient errors
+        warn(f"keepalive tick error: {type(exc).__name__}: {exc}")
+    ag_poll = float(max(5, coerce_int(ag_cfg.get("poll_seconds"), DEFAULT_KEEPALIVE_CONFIG["poll_seconds"])))
+    return time.monotonic() + ag_poll
+
+
 def run_daemon_loop(
     *,
     stop_event: threading.Event | None = None,
     registry_path: Path | None = None,
     shadow_path: Path | None = None,
     config_path: Path | None = None,
+    claude_options: ClaudeTickOptions | None = None,
 ) -> int:
-    """Run continuously; sleeps 60s without I/O when disabled so `restart_policy: always` never spins."""
+    """Run continuously; sleeps 60s without I/O when both harnesses are disabled."""
     stopper = stop_event if stop_event is not None else threading.Event()
     seen_shadow: set[tuple[str, float]] = set()
-    while not stopper.is_set():
-        ka_cfg = _resolve_keepalive_cfg(None, config_path)
-        mode = str(ka_cfg.get("mode") or "off")
-        if mode == "off":
-            stopper.wait(_DISABLED_SLEEP_SECONDS)
-            continue
-        try:
-            run_keepalive_tick(
-                TickOptions(
+    claude_runner = _ClaudeLoopRunner(
+        claude_options=claude_options,
+        config_path=config_path,
+        seen_shadow=set(),
+    )
+    next_ag = 0.0
+    try:
+        while not stopper.is_set():
+            runtime = load_runtime_config(config_path)
+            ag_cfg = _resolve_keepalive_cfg(runtime, config_path)
+            cl_cfg = resolve_claude_keepalive_cfg(runtime, config_path)
+            cl_err = runtime.get("claude_keepalive_config_error") if isinstance(runtime, Mapping) else None
+            ag_mode = str(ag_cfg.get("mode") or "off")
+            cl_mode = str(cl_cfg.get("mode") or "off")
+            if ag_mode == "off" and cl_mode == "off":
+                next_ag = 0.0
+                claude_runner.reset()
+                if cl_err:
+                    warn(f"{cl_err}; claude keepalive forced off")
+                stopper.wait(_DISABLED_SLEEP_SECONDS)
+                continue
+            mono = time.monotonic()
+            if cl_mode != "off":
+                claude_runner.maybe_start(mono, cl_cfg, cl_err)
+            else:
+                claude_runner.reset()
+            if ag_mode != "off" and mono >= next_ag:
+                next_ag = _run_antigravity_poll(
                     registry_path=registry_path,
                     shadow_path=shadow_path,
-                    cfg={"keepalive": {"antigravity": ka_cfg}},
+                    ag_cfg=ag_cfg,
                     config_path=config_path,
                     seen_shadow=seen_shadow,
                 )
-            )
-        except Exception as exc:  # noqa: BLE001 -- sidecar loop must survive transient errors
-            warn(f"keepalive tick error: {type(exc).__name__}: {exc}")
-        poll = max(5, coerce_int(ka_cfg.get("poll_seconds"), DEFAULT_KEEPALIVE_CONFIG["poll_seconds"]))
-        stopper.wait(poll)
+            elif ag_mode == "off":
+                next_ag = 0.0
+            now_mono = time.monotonic()
+            waits: list[float] = []
+            if ag_mode != "off":
+                waits.append(max(0.0, next_ag - now_mono))
+            if cl_mode != "off":
+                waits.append(claude_runner.remaining_wait(now_mono))
+            stopper.wait(min(waits) if waits else _DISABLED_SLEEP_SECONDS)
+    finally:
+        claude_runner.join(timeout=1.0)
     return 0
