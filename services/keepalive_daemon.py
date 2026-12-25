@@ -435,10 +435,11 @@ class _ClaudeLoopRunner:
             self._thread = thread
             thread.start()
 
-    def remaining_wait(self, now_mono: float) -> float:
+    def remaining_wait(self) -> float:
         with self._lock:
             alive = self._thread is not None and self._thread.is_alive()
-            rem = self._next_mono - now_mono
+            # Sample inside the lock so _run_job cannot move _next_mono past now_mono.
+            rem = self._next_mono - time.monotonic()
         return max(1.0, rem) if alive else max(0.0, rem)
 
     def join(self, timeout: float = 1.0) -> None:
@@ -524,7 +525,7 @@ def run_daemon_loop(
             if ag_mode != "off":
                 waits.append(max(0.0, next_ag - now_mono))
             if cl_mode != "off":
-                waits.append(claude_runner.remaining_wait(now_mono))
+                waits.append(claude_runner.remaining_wait())
             stopper.wait(min(waits) if waits else _DISABLED_SLEEP_SECONDS)
     finally:
         claude_runner.join(timeout=1.0)

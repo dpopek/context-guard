@@ -13,6 +13,9 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and [Sem
 ### Changed
 - **CI macOS runner (`ci.yml`):** Switch `test-macos` from `macos-latest` to `macos-15-intel` to avoid arm64 queue timeouts.
 
+### Fixed
+- **Keep-alive wait race (`keepalive_daemon.py`):** Sample monotonic clock under lock so wait never exceeds `poll_seconds`.
+
 ## [5.12.0] - 2026-12-25
 
 ### Added

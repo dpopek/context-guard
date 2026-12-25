@@ -645,6 +645,67 @@ def test_daemon_loop_runs_claude_only_when_antigravity_off(
     assert ag_calls == []
 
 
+def test_daemon_loop_claude_wait_does_not_exceed_poll_on_worker_race(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    cfg_path = _write_cfg(
+        tmp_path / "config.json",
+        {"keepalive": {"antigravity": {"mode": "off"}, "claude": {"mode": "active", "poll_seconds": 75}}},
+    )
+    main_tid = threading.get_ident()
+    main_sampled = threading.Event()
+    worker_done = threading.Event()
+    main_calls = 0
+
+    def _fake_monotonic() -> float:
+        nonlocal main_calls
+        if threading.get_ident() == main_tid:
+            main_calls += 1
+            if main_calls == 1:
+                return 100.0
+            if main_calls == 2:
+                main_sampled.set()
+                worker_done.wait(timeout=2.0)
+                return 100.0001
+            return 100.0006
+        main_sampled.wait(timeout=2.0)
+        return 100.0005
+
+    def _fake_claude_tick(*_a: Any, **_k: Any) -> dict[str, Any]:
+        main_sampled.wait(timeout=2.0)
+        return {}
+
+    monkeypatch.setattr(ag_daemon.time, "monotonic", _fake_monotonic)
+    monkeypatch.setattr(ag_daemon, "run_claude_keepalive_tick", _fake_claude_tick)
+    class _ObservedThread(threading.Thread):
+        def run(self) -> None:
+            try:
+                super().run()
+            finally:
+                worker_done.set()
+
+    monkeypatch.setattr(ag_daemon.threading, "Thread", _ObservedThread)
+    waits: list[float | None] = []
+
+    class _OneShotStop(threading.Event):
+        def __init__(self) -> None:
+            super().__init__()
+            self.calls = 0
+
+        def is_set(self) -> bool:
+            return self.calls > 0
+
+        def wait(self, timeout: float | None = None) -> bool:
+            self.calls += 1
+            waits.append(timeout)
+            return True
+
+    assert ag_daemon.run_daemon_loop(stop_event=_OneShotStop(), config_path=cfg_path) == 0
+    assert len(waits) == 1
+    assert waits[0] is not None and 70.0 <= waits[0] <= 75.0
+    assert waits[0] == pytest.approx(74.9999)
+
+
 def test_daemon_loop_sleeps_60s_when_both_off(tmp_path: Path) -> None:
     cfg_path = _write_cfg(tmp_path / "config.json", {})
 
