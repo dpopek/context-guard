@@ -15,6 +15,7 @@ EVENT_KEYS = (
     "allowed_reads", "outlines", "wide_followup_blocks", "wide_followup_retries", "multi_file_blocks",
     "multi_file_retries", "rereads_blocked", "ranges_trimmed", "cli_rewrites", "mcp_guards",
     "credit_reversals", "outline_pulls", "outputs_spooled", "reliability_failures", "shell_edit_bypasses",
+    "hook_thrash_bounces",
 )
 HARNESS_KEYS = ("antigravity", "claude", "cursor", "codex")
 BINARY_MEDIA_EXTENSIONS = frozenset({

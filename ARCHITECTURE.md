@@ -21,6 +21,7 @@ Production code is an 8-layer acyclic import DAG: `core` -> `policies` -> `spool
 |---|---|
 | `policies/api.py` | `POLICY_API_VERSION = 1`, `CORE_SCHEMA_VERSIONS`, contracts. |
 | `policies/governor.py` | Governor modes, ceilings, persisted gate, breakers. |
+| `policies/hook_thrash.py` | Domain-agnostic PostToolUse commit/push hook-thrash state machine. |
 | `policies/loader.py` | Verified pack loader (`file_hashes`, `tree_sha256`). |
 | `policies/repeat_deny.py` | Session-scoped repeat-deny escalation note (fail-open). |
 
@@ -47,7 +48,7 @@ Production code is an 8-layer acyclic import DAG: `core` -> `policies` -> `spool
 | `hooks/pre_tool_use.py` | Policy passes, `range_trim`, CLI rewrites, `invoke_subagent` down-tier, regret. |
 | `hooks/pre_invocation.py` | Antigravity `SessionStart`, `O(delta)` scan, `125k`/`220k` compact sensor, probes; Claude cold-cache hint. |
 | `hooks/pre_compact.py` | `PreCompact` read-cache, `shadow_spools`, policy reset. |
-| `hooks/post_tool_use.py` | `PostToolUse`/`PostToolBatch` spooling, confirm, outcomes. |
+| `hooks/post_tool_use.py` | `PostToolUse`/`PostToolBatch` spooling, confirm, outcomes, hook-thrash. |
 | `hooks/session_end.py` | Clears `pending_reads`, closes windows, unlocked end. |
 | `hooks/harness_adapter.py` | 4-harness payload & spool normalization (`delete_file`). |
 | `hooks/read_planner.py` | Pure `decide_file_read`, TOCTOU commits, unwrap plan. |
