@@ -10,7 +10,7 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and [Sem
 - **Hook-thrash status (`services/status_service.py`):** Surface `hook_thrash_bounces` in `cg status` and `hook_thrash` outcomes.
 
 ### Fixed
-- **Hook-thrash fixes (`hooks/`, `policies/hook_thrash.py`):** `PostToolUseFailure` name, unknown outcomes, command families.
+- **Hook-thrash fixes (`hooks/`, `policies/hook_thrash.py`):** `PostToolUseFailure` name, unknown outcomes, compound gate overlap.
 
 ## [5.12.1] - 2026-12-25
 

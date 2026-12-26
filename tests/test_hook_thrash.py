@@ -370,12 +370,20 @@ def test_off_mode_is_noop() -> None:
     [
         ('git commit -m "fix"', True),
         ('git commit -n -m "bypass"', True),
+        ('git commit --status -m "with status"', True),
         ("git commit --dry-run", False),
+        ("git commit -h", False),
+        ("git commit --help", False),
+        ("git commit --short", False),
+        ("git commit --porcelain", False),
+        ("git commit --long", False),
         ('git -C /tmp/repo -c user.name=Dev --no-pager commit -m "ok"', True),
         ("git --git-dir=/tmp/.git --work-tree=/tmp push origin main", True),
         ("git push --dry-run origin main", False),
         ("git push -n origin main", False),
         ("git push -fn origin main", False),
+        ("git push -h", False),
+        ("git push --help", False),
         ("git status", False),
         ("git diff --stat", False),
         ("git log -n 5", False),
@@ -437,3 +445,50 @@ def test_is_gate_hook_command(command: str, expected: bool) -> None:
 )
 def test_is_benign_git_noop(output: str | None, expected: bool) -> None:
     assert is_benign_git_noop(output) is expected
+
+
+def test_compound_gate_family_overlap_and_narrowing() -> None:
+    # 1. git push fail -> edit -> git commit && git push fail => bounces == 2
+    s1: dict[str, object] = {}
+    t1 = advance_shell_thrash_state(
+        s1, ShellThrashEvent(command="git push origin main", outcome="fail", output="pre-push failed", step_hint=1, now_ts=100.0)
+    )
+    assert t1.bounces == 1 and not t1.emit_detected
+    assert record_mutation_in_thrash_state(s1, step_hint=2, now_ts=105.0) is True
+    t2 = advance_shell_thrash_state(
+        s1, ShellThrashEvent(command='git commit -m "fix" && git push origin main', outcome="fail", output="pre-push failed", step_hint=3, now_ts=110.0)
+    )
+    assert t2.bounces == 2 and t2.emit_detected and t2.hint == HOOK_THRASH_HINT
+
+    # 2. git commit && git push fail -> edit -> git commit ok -> git push fail => bounces == 2
+    s2: dict[str, object] = {}
+    advance_shell_thrash_state(
+        s2, ShellThrashEvent(command='git commit -m "a" && git push', outcome="fail", output="pre-push failed", step_hint=1, now_ts=100.0)
+    )
+    assert record_mutation_in_thrash_state(s2, step_hint=2, now_ts=105.0) is True
+    t_mid = advance_shell_thrash_state(
+        s2, ShellThrashEvent(command='git commit -m "b"', outcome="ok", output="[main 1234567] b", step_hint=3, now_ts=110.0)
+    )
+    assert t_mid.bounces == 1 and not t_mid.emit_resolved and HOOK_THRASH_STATE_KEY in s2
+    t_push = advance_shell_thrash_state(
+        s2, ShellThrashEvent(command="git push", outcome="fail", output="pre-push failed", step_hint=4, now_ts=115.0)
+    )
+    assert t_push.bounces == 2 and t_push.emit_detected
+
+    # Sequential commit ok + push ok resolves a >=2 compound window
+    t_push_ok = advance_shell_thrash_state(
+        s2, ShellThrashEvent(command="git push", outcome="ok", output="main -> main", step_hint=5, now_ts=120.0)
+    )
+    assert t_push_ok.emit_resolved and t_push_ok.bounces == 0 and HOOK_THRASH_STATE_KEY not in s2
+
+    # 3. Disjoint families (pre-commit run vs git push) still reset to 1
+    s3: dict[str, object] = {}
+    advance_shell_thrash_state(
+        s3, ShellThrashEvent(command="pre-commit run --all-files", outcome="fail", output="failed", step_hint=1, now_ts=100.0)
+    )
+    record_mutation_in_thrash_state(s3, step_hint=2, now_ts=105.0)
+    t_disjoint = advance_shell_thrash_state(
+        s3, ShellThrashEvent(command="git push", outcome="fail", output="rejected", step_hint=3, now_ts=110.0)
+    )
+    assert t_disjoint.bounces == 1 and not t_disjoint.emit_detected
+

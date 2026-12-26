@@ -439,6 +439,13 @@ def _emit_hook_thrash_telemetry(ctx: _PostCtx, payload: dict[str, Any], state_mo
         record_direct_outcome(ctx.harness, mod, "hook_thrash", "", ctx.out_p,
                               increment_total=False, recovery="targeted", regret="none", evidence="observed")
 
+def _fallback_error_text(payload: dict[str, Any]) -> str | None:
+    for key in ("error", "error_message"):
+        val = payload.get(key)
+        if isinstance(val, str) and val:
+            return val
+    return None
+
 def _apply_hook_thrash(
     ctx: _PostCtx, payload: dict[str, Any], call: ShellCall | None, *, had_mutation: bool, is_failure_event: bool,
 ) -> str | None:
@@ -454,7 +461,8 @@ def _apply_hook_thrash(
         else (payload.get("tool_response") or payload.get("toolResponse") or payload.get("tool_output") or payload.get("toolOutput"))
     )
     is_fail = is_failure_event or call.outcome == "fail" or _is_payload_error(payload, raw_r)
-    ev_obj = ShellThrashEvent(call.command, "fail" if is_fail else call.outcome, call.output, ctx.thrash_mode, ctx.step_hint, now_ts)
+    eff_out = call.output if call.output is not None else _fallback_error_text(payload)
+    ev_obj = ShellThrashEvent(call.command, "fail" if is_fail else call.outcome, eff_out, ctx.thrash_mode, ctx.step_hint, now_ts)
     with state_store.locked_state(ctx.sdir) as txn:
         tr = advance_shell_thrash_state(txn.state, ev_obj)
         if tr.dirty: txn.dirty = True

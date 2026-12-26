@@ -195,17 +195,24 @@ def _git_subcommand_and_args(tokens: Sequence[str]) -> tuple[str, list[str]] | N
     return None
 
 
+_READ_ONLY_COMMIT_FLAGS: frozenset[str] = frozenset(
+    {"--dry-run", "-h", "--help", "--short", "--porcelain", "--long"}
+)
+_HELP_FLAGS: frozenset[str] = frozenset({"-h", "--help"})
+
+
+def _is_push_dry_or_help(tok: str) -> bool:
+    if tok in _HELP_FLAGS or tok in ("--dry-run", "-n"):
+        return True
+    return tok.startswith("-") and not tok.startswith(("--", "-o")) and "n" in tok[1:]
+
+
 def _is_git_gate_subcommand(sub: str, args: Sequence[str]) -> bool:
     flag_args = args[: args.index("--")] if "--" in args else args
     if sub == "commit":
-        return "--dry-run" not in flag_args
+        return not any(tok in _READ_ONLY_COMMIT_FLAGS for tok in flag_args)
     if sub == "push":
-        return not any(
-            tok == "--dry-run"
-            or tok == "-n"
-            or (tok.startswith("-") and not tok.startswith(("--", "-o")) and "n" in tok[1:])
-            for tok in flag_args
-        )
+        return not any(_is_push_dry_or_help(tok) for tok in flag_args)
     return False
 
 
@@ -289,14 +296,22 @@ def record_mutation_in_thrash_state(
     return True
 
 
-def _window_family(entry: dict[str, Any]) -> str:
+def _window_families(entry: dict[str, Any]) -> tuple[str, ...]:
+    raw_list = entry.get("families")
+    if isinstance(raw_list, list):
+        fams = tuple(dict.fromkeys(f for f in raw_list if isinstance(f, str) and f))
+        if fams:
+            return fams
     raw = entry.get("family")
-    return raw if isinstance(raw, str) else ""
+    return (raw,) if isinstance(raw, str) and raw else ()
 
 
-def _new_window(family: str, bounces: int, step_hint: int, now_ts: float) -> dict[str, Any]:
+def _new_window(
+    families: tuple[str, ...], bounces: int, step_hint: int, now_ts: float
+) -> dict[str, Any]:
     return {
-        "family": family,
+        "family": families[0] if families else "",
+        "families": list(families),
         "bounces": bounces,
         "edited_since_reject": False,
         "last_step": int(step_hint),
@@ -326,9 +341,17 @@ def _handle_non_fail_thrash(
         return HookThrashTransition(
             dirty=True, emit_detected=False, emit_resolved=False, bounces=0, hint=None
         )
-    active_family = _window_family(active)
-    if active_family and active_family not in families:
-        return _noop_transition(prev_bounces)
+    active_families = _window_families(active)
+    if active_families:
+        remaining = tuple(f for f in active_families if f not in families)
+        if len(remaining) == len(active_families):
+            return _noop_transition(prev_bounces)
+        if remaining:
+            active["family"] = remaining[0]
+            active["families"] = list(remaining)
+            return HookThrashTransition(
+                dirty=True, emit_detected=False, emit_resolved=False, bounces=prev_bounces, hint=None
+            )
     state.pop(HOOK_THRASH_STATE_KEY, None)
     return HookThrashTransition(
         dirty=True, emit_detected=False, emit_resolved=(prev_bounces >= 2), bounces=0, hint=None
@@ -353,23 +376,24 @@ def advance_shell_thrash_state(
     if is_benign_git_noop(event.output):
         return _noop_transition()
 
-    primary_family = families[0]
-    active_family = _window_family(active) if active is not None else ""
-    if active is None or (active_family and active_family != primary_family):
-        state[HOOK_THRASH_STATE_KEY] = _new_window(primary_family, 1, event.step_hint, event.now_ts)
+    active_families = _window_families(active) if active is not None else ()
+    overlap = tuple(f for f in active_families if f in families)
+    if active is None or (active_families and not overlap):
+        state[HOOK_THRASH_STATE_KEY] = _new_window(families, 1, event.step_hint, event.now_ts)
         return HookThrashTransition(
             dirty=True, emit_detected=False, emit_resolved=False, bounces=1, hint=None
         )
 
+    eff_families = overlap or families
     prev_bounces = max(1, int(active["bounces"]))
     if active.get("edited_since_reject") is not True:
-        state[HOOK_THRASH_STATE_KEY] = _new_window(primary_family, prev_bounces, event.step_hint, event.now_ts)
+        state[HOOK_THRASH_STATE_KEY] = _new_window(eff_families, prev_bounces, event.step_hint, event.now_ts)
         return HookThrashTransition(
             dirty=True, emit_detected=False, emit_resolved=False, bounces=prev_bounces, hint=None
         )
 
     new_bounces = prev_bounces + 1
-    state[HOOK_THRASH_STATE_KEY] = _new_window(primary_family, new_bounces, event.step_hint, event.now_ts)
+    state[HOOK_THRASH_STATE_KEY] = _new_window(eff_families, new_bounces, event.step_hint, event.now_ts)
     detected = new_bounces >= 2
     hint = HOOK_THRASH_HINT if (detected and event.mode == "active") else None
     return HookThrashTransition(

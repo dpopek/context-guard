@@ -432,3 +432,21 @@ def test_status_markdown_and_outcomes_surface_hook_thrash() -> None:
         }
     )
     assert "| claude | claude-sonnet | hook_thrash | 2 |" in outcomes_md
+
+
+def test_cursor_failure_error_message_benign_git_noop_ignored(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _write_cfg(tmp_path, monkeypatch, {"hook_thrash_guidance": "active"})
+    sdir = tmp_path / "state"
+    fail_clean = {
+        "conversation_id": "cu-noop",
+        "call_id": "c1",
+        "stepIdx": 1,
+        "tool_name": "Shell",
+        "tool_input": {"command": 'git commit -m "a"'},
+        "error_message": "On branch main\nnothing to commit, working tree clean\n",
+    }
+    assert handle_post_tool_use("cursor", fail_clean, state_dir=sdir, event_name="PostToolUseFailure") == {}
+    assert HOOK_THRASH_STATE_KEY not in state_store.read_state_snapshot(sdir)
+
