@@ -7,6 +7,7 @@ from dataclasses import dataclass
 from typing import Any
 
 from core.shell_lexer import (
+    DEFAULT_EXEC_WRAPPERS,
     normalize_cmd_basename,
     split_shell_segments,
     strip_command_wrappers,
@@ -22,6 +23,7 @@ __all__ = [
     "MAX_THRASH_WINDOW_STEPS",
     "ShellThrashEvent",
     "advance_shell_thrash_state",
+    "gate_command_families",
     "is_benign_git_noop",
     "is_gate_hook_command",
     "record_mutation_in_thrash_state",
@@ -81,8 +83,13 @@ _GIT_BOOL_GLOBAL_FLAGS: frozenset[str] = frozenset(
     }
 )
 
+_EXEC_WRAPPERS: frozenset[str] = DEFAULT_EXEC_WRAPPERS | frozenset({"sudo", "nice", "taskpolicy", "timeout"})
 _HOOK_RUNNERS: frozenset[str] = frozenset({"pre-commit", "lefthook", "husky"})
-_READ_ONLY_RUNNER_ARGS: frozenset[str] = frozenset({"--version", "-V", "--help", "-h", "help", "version"})
+_READ_ONLY_RUNNER_ARGS: frozenset[str] = frozenset({
+    "--version", "-V", "--help", "-h", "help", "version",
+    "install", "uninstall", "autoupdate", "clean", "gc",
+    "init-templatedir", "sample-config", "validate-config", "validate-manifest",
+})
 
 _DIRECT_PKG_RUNNERS: dict[str, frozenset[str]] = {
     "npx": frozenset({"-p", "--package", "-c", "--call"}),
@@ -202,26 +209,39 @@ def _is_git_gate_subcommand(sub: str, args: Sequence[str]) -> bool:
     return False
 
 
+def _segment_gate_family(tokens: Sequence[str]) -> str | None:
+    if not tokens:
+        return None
+    cmd = normalize_cmd_basename(tokens[0])
+    if cmd == "git":
+        parsed = _git_subcommand_and_args(tokens)
+        if parsed is not None and _is_git_gate_subcommand(parsed[0], parsed[1]):
+            return parsed[0]
+        return None
+    if cmd in _HOOK_RUNNERS:
+        rest = tokens[1:]
+        if not rest or rest[0] not in _READ_ONLY_RUNNER_ARGS:
+            return "hook_runner"
+    return None
+
+
+def gate_command_families(command: str) -> tuple[str, ...]:
+    """Return deduplicated gate command families (`commit`, `push`, `hook_runner`) in segment order."""
+    if not isinstance(command, str) or not command.strip():
+        return ()
+    families: list[str] = []
+    for seg in split_shell_segments(command, include_subshells=True):
+        toks = strip_command_wrappers(tokenize_shell_segment(seg, fallback_split=True), wrappers=_EXEC_WRAPPERS)
+        toks = strip_command_wrappers(_strip_package_runner_prefix(toks), wrappers=_EXEC_WRAPPERS)
+        fam = _segment_gate_family(toks)
+        if fam is not None and fam not in families:
+            families.append(fam)
+    return tuple(families)
+
+
 def is_gate_hook_command(command: str) -> bool:
     """Return True when any shell segment invokes a git commit/push or hook runner gate."""
-    if not isinstance(command, str) or not command.strip():
-        return False
-    for seg in split_shell_segments(command, include_subshells=True):
-        toks = tokenize_shell_segment(seg, fallback_split=True)
-        toks = strip_command_wrappers(toks)
-        toks = _strip_package_runner_prefix(toks)
-        if not toks:
-            continue
-        cmd = normalize_cmd_basename(toks[0])
-        if cmd == "git":
-            parsed = _git_subcommand_and_args(toks)
-            if parsed is not None and _is_git_gate_subcommand(parsed[0], parsed[1]):
-                return True
-        elif cmd in _HOOK_RUNNERS:
-            rest = toks[1:]
-            if not rest or rest[0] not in _READ_ONLY_RUNNER_ARGS:
-                return True
-    return False
+    return bool(gate_command_families(command))
 
 
 def is_benign_git_noop(output: str | None) -> bool:
@@ -269,78 +289,89 @@ def record_mutation_in_thrash_state(
     return True
 
 
+def _window_family(entry: dict[str, Any]) -> str:
+    raw = entry.get("family")
+    return raw if isinstance(raw, str) else ""
+
+
+def _new_window(family: str, bounces: int, step_hint: int, now_ts: float) -> dict[str, Any]:
+    return {
+        "family": family,
+        "bounces": bounces,
+        "edited_since_reject": False,
+        "last_step": int(step_hint),
+        "last_ts": float(now_ts),
+    }
+
+
+def _noop_transition(bounces: int = 0) -> HookThrashTransition:
+    return HookThrashTransition(
+        dirty=False, emit_detected=False, emit_resolved=False, bounces=bounces, hint=None
+    )
+
+
+def _handle_non_fail_thrash(
+    state: dict[str, Any],
+    active: dict[str, Any] | None,
+    families: tuple[str, ...],
+    outcome: str,
+) -> HookThrashTransition:
+    prev_bounces = int(active["bounces"]) if active is not None else 0
+    if outcome not in ("ok", "pass"):
+        return _noop_transition(prev_bounces)
+    if active is None:
+        if HOOK_THRASH_STATE_KEY not in state:
+            return _noop_transition()
+        state.pop(HOOK_THRASH_STATE_KEY, None)
+        return HookThrashTransition(
+            dirty=True, emit_detected=False, emit_resolved=False, bounces=0, hint=None
+        )
+    active_family = _window_family(active)
+    if active_family and active_family not in families:
+        return _noop_transition(prev_bounces)
+    state.pop(HOOK_THRASH_STATE_KEY, None)
+    return HookThrashTransition(
+        dirty=True, emit_detected=False, emit_resolved=(prev_bounces >= 2), bounces=0, hint=None
+    )
+
+
 def advance_shell_thrash_state(
     state: dict[str, Any],
     event: ShellThrashEvent,
 ) -> HookThrashTransition:
     """Advance hook-thrash state after a PostToolUse shell execution."""
-    if (
-        event.mode not in HOOK_THRASH_MODES
-        or event.mode == "off"
-        or not is_gate_hook_command(event.command)
-    ):
-        return HookThrashTransition(
-            dirty=False, emit_detected=False, emit_resolved=False, bounces=0, hint=None
-        )
+    if event.mode not in HOOK_THRASH_MODES or event.mode == "off":
+        return _noop_transition()
+    families = gate_command_families(event.command)
+    if not families:
+        return _noop_transition()
 
     active = _read_active_window(state, step_hint=event.step_hint, now_ts=event.now_ts)
-
     if event.outcome != "fail":
-        if HOOK_THRASH_STATE_KEY not in state:
-            return HookThrashTransition(
-                dirty=False, emit_detected=False, emit_resolved=False, bounces=0, hint=None
-            )
-        state.pop(HOOK_THRASH_STATE_KEY, None)
-        resolved = active is not None and int(active["bounces"]) >= 2
-        return HookThrashTransition(
-            dirty=True, emit_detected=False, emit_resolved=resolved, bounces=0, hint=None
-        )
+        return _handle_non_fail_thrash(state, active, families, event.outcome)
 
     if is_benign_git_noop(event.output):
-        return HookThrashTransition(
-            dirty=False, emit_detected=False, emit_resolved=False, bounces=0, hint=None
-        )
+        return _noop_transition()
 
-    if active is None:
-        state[HOOK_THRASH_STATE_KEY] = {
-            "bounces": 1,
-            "edited_since_reject": False,
-            "last_step": int(event.step_hint),
-            "last_ts": float(event.now_ts),
-        }
+    primary_family = families[0]
+    active_family = _window_family(active) if active is not None else ""
+    if active is None or (active_family and active_family != primary_family):
+        state[HOOK_THRASH_STATE_KEY] = _new_window(primary_family, 1, event.step_hint, event.now_ts)
         return HookThrashTransition(
             dirty=True, emit_detected=False, emit_resolved=False, bounces=1, hint=None
         )
 
     prev_bounces = max(1, int(active["bounces"]))
     if active.get("edited_since_reject") is not True:
-        state[HOOK_THRASH_STATE_KEY] = {
-            "bounces": prev_bounces,
-            "edited_since_reject": False,
-            "last_step": int(event.step_hint),
-            "last_ts": float(event.now_ts),
-        }
+        state[HOOK_THRASH_STATE_KEY] = _new_window(primary_family, prev_bounces, event.step_hint, event.now_ts)
         return HookThrashTransition(
-            dirty=True,
-            emit_detected=False,
-            emit_resolved=False,
-            bounces=prev_bounces,
-            hint=None,
+            dirty=True, emit_detected=False, emit_resolved=False, bounces=prev_bounces, hint=None
         )
 
     new_bounces = prev_bounces + 1
-    state[HOOK_THRASH_STATE_KEY] = {
-        "bounces": new_bounces,
-        "edited_since_reject": False,
-        "last_step": int(event.step_hint),
-        "last_ts": float(event.now_ts),
-    }
+    state[HOOK_THRASH_STATE_KEY] = _new_window(primary_family, new_bounces, event.step_hint, event.now_ts)
     detected = new_bounces >= 2
     hint = HOOK_THRASH_HINT if (detected and event.mode == "active") else None
     return HookThrashTransition(
-        dirty=True,
-        emit_detected=detected,
-        emit_resolved=False,
-        bounces=new_bounces,
-        hint=hint,
+        dirty=True, emit_detected=detected, emit_resolved=False, bounces=new_bounces, hint=hint
     )

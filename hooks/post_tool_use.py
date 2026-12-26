@@ -448,9 +448,13 @@ def _apply_hook_thrash(
         with state_store.locked_state(ctx.sdir) as txn:
             if record_mutation_in_thrash_state(txn.state, step_hint=ctx.step_hint, now_ts=now_ts): txn.dirty = True
     if call is None or not is_gate_hook_command(call.command): return None
-    raw_r = payload["result"] if payload.get("result") is not None else (payload.get("tool_response") or payload.get("toolResponse"))
+    raw_r = (
+        payload["result"]
+        if payload.get("result") is not None
+        else (payload.get("tool_response") or payload.get("toolResponse") or payload.get("tool_output") or payload.get("toolOutput"))
+    )
     is_fail = is_failure_event or call.outcome == "fail" or _is_payload_error(payload, raw_r)
-    ev_obj = ShellThrashEvent(call.command, "fail" if is_fail else "ok", call.output, ctx.thrash_mode, ctx.step_hint, now_ts)
+    ev_obj = ShellThrashEvent(call.command, "fail" if is_fail else call.outcome, call.output, ctx.thrash_mode, ctx.step_hint, now_ts)
     with state_store.locked_state(ctx.sdir) as txn:
         tr = advance_shell_thrash_state(txn.state, ev_obj)
         if tr.dirty: txn.dirty = True
@@ -520,7 +524,7 @@ def handle_post_tool_use(harness: str, payload: dict[str, Any], stats_path: Path
         thrash_hint = _apply_hook_thrash(ctx, payload, call, had_mutation=had_mutation, is_failure_event=(ev == "PostToolUseFailure"))
         if any(isinstance(p, dict) and p.get("enabled", True) for p in (cfg.get("policy_packs") or ())):
             for h_item in (batch_items if ev == "PostToolBatch" else [payload]): _run_post_hook_for_item(harness, h_item, cfg, sdir, is_failure=(ev == "PostToolUseFailure"))
-        return harness_adapter.attach_post_tool_hint(harness, spool_resp, thrash_hint, raw_output=(call.output if call is not None else None))
+        return harness_adapter.attach_post_tool_hint(harness, spool_resp, thrash_hint, raw_output=(call.output if call is not None else None), event_name=ev)
     except Exception as exc:  # noqa: BLE001 - hook must never fail tool execution
         _warn_hook_error(exc, "post_tool_use")
         return {}

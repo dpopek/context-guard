@@ -12,6 +12,7 @@ sys.path[:0] = [r] if (r := str(Path(__file__).resolve().parent.parent)) not in 
 from core.platform_io import warn  # noqa: E402
 from hooks import config, policy_engine, state_store  # noqa: E402
 from hooks.outcomes import close_outcome_windows, ledger_path_for  # noqa: E402
+from policies.hook_thrash import HOOK_THRASH_STATE_KEY  # noqa: E402 -- sys.path setup precedes local imports
 
 def handle_session_end(payload: dict[str, Any], state_dir: str | None = None) -> dict[str, Any]:
     """Clear transient `pending_reads` markers and emit `session_end` transition event."""
@@ -32,6 +33,9 @@ def handle_session_end(payload: dict[str, Any], state_dir: str | None = None) ->
                 for entry in (files if isinstance(files, dict) else {}).values():
                     if isinstance(entry, dict) and entry.pop("pending_reads", None) is not None:
                         txn.dirty = True
+                if HOOK_THRASH_STATE_KEY in txn.state:
+                    txn.state.pop(HOOK_THRASH_STATE_KEY, None)
+                    txn.dirty = True
                 state_snapshot = copy.deepcopy(txn.state)
     except (OSError, ValueError, TypeError) as exc:
         warn(f"session_end skipped: {type(exc).__name__}: {exc}")

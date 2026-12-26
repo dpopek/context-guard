@@ -12,8 +12,8 @@ from hooks.file_io import count_file_lines_streaming
 from policies.api import HARNESS_OUTPUT_CAPABILITIES, RuntimeCapabilities
 
 __all__ = [
-    "AUTO_APPROVED_PERMISSION_MODES", "HarnessName", "NormalizedToolCall", "can_rewrite_shell_command",
-    "count_file_lines_streaming", "detect_harness", "extract_apply_patch_paths",
+    "AUTO_APPROVED_PERMISSION_MODES", "HarnessName", "NormalizedToolCall", "attach_post_tool_hint",
+    "can_rewrite_shell_command", "count_file_lines_streaming", "detect_harness", "extract_apply_patch_paths",
     "format_post_tool_spool_response", "format_pre_tool_output", "normalize_line_bounds",
     "normalize_pre_tool_payload", "probe_runtime_capabilities", "warn",
 ]
@@ -301,15 +301,18 @@ def format_post_tool_spool_response(harness: str, decision: SpoolDecision | None
 
 
 def attach_post_tool_hint(
-    harness: str, base_response: dict[str, Any], hint: str | None, *, raw_output: str | None,
+    harness: str, base_response: dict[str, Any], hint: str | None, *, raw_output: str | None, event_name: str = "PostToolUse",
 ) -> dict[str, Any]:
-    """Attach a lossless PostToolUse hint without discarding existing spool output or stderr."""
+    """Attach a lossless PostToolUse/PostToolUseFailure hint without discarding spool output or stderr."""
     if not hint:
         return base_response
     if harness == "claude":
         existing = base_response.get("hookSpecificOutput")
         hso = dict(existing) if isinstance(existing, Mapping) else {}
-        return {**base_response, "hookSpecificOutput": {"hookEventName": "PostToolUse", **hso, "additionalContext": hint}}
+        if not (isinstance(hso.get("hookEventName"), str) and hso["hookEventName"].strip()):
+            hso["hookEventName"] = "PostToolUseFailure" if event_name == "PostToolUseFailure" else "PostToolUse"
+        hso["additionalContext"] = hint
+        return {**base_response, "hookSpecificOutput": hso}
     if harness == "antigravity":
         if isinstance((prev := base_response.get("overwriteResult")), str) and prev:
             return {**base_response, "overwriteResult": f"{prev}\n\n{hint}"}
