@@ -220,15 +220,15 @@ def test_successful_gate_command_resolves_and_resets_state() -> None:
 
 
 @pytest.mark.parametrize(
-    ("mut_step", "mut_ts", "fail_step", "fail_ts"),
+    ("fail_step", "fail_ts"),
     [
-        (2, 101.0, 1 + MAX_THRASH_WINDOW_STEPS + 1, 120.0),
-        (2, 101.0, 3, 100.0 + MAX_THRASH_WINDOW_SECONDS + 1.0),
-        (0, 101.0, 0, 102.0),
+        (5 + MAX_THRASH_WINDOW_STEPS + 1, 120.0),  # step expiry only
+        (7, 100.0 + MAX_THRASH_WINDOW_SECONDS + 1.0),  # seconds expiry only
+        (3, 105.0),  # session step rewind only
     ],
 )
 def test_expired_window_by_steps_or_seconds_restarts_at_bounce_one(
-    mut_step: int, mut_ts: float, fail_step: int, fail_ts: float
+    fail_step: int, fail_ts: float
 ) -> None:
     state: dict[str, object] = {}
 
@@ -239,14 +239,25 @@ def test_expired_window_by_steps_or_seconds_restarts_at_bounce_one(
             outcome="fail",
             output="hook failed",
             mode="active",
+            step_hint=3,
+            now_ts=90.0,
+        ),
+    )
+    assert record_mutation_in_thrash_state(state, step_hint=4, now_ts=95.0) is True
+    t2 = advance_shell_thrash_state(
+        state,
+        ShellThrashEvent(
+            command="git commit",
+            outcome="fail",
+            output="hook failed",
+            mode="active",
             step_hint=5,
             now_ts=100.0,
         ),
     )
-    if mut_step < 5:
-        assert record_mutation_in_thrash_state(state, step_hint=mut_step, now_ts=mut_ts) is False
-    else:
-        assert record_mutation_in_thrash_state(state, step_hint=mut_step, now_ts=mut_ts) is True
+    assert t2.bounces == 2
+    assert t2.emit_detected is True
+    assert record_mutation_in_thrash_state(state, step_hint=6, now_ts=101.0) is True
 
     t_after = advance_shell_thrash_state(
         state,
@@ -273,14 +284,14 @@ def test_expired_window_does_not_arm_mutation() -> None:
             outcome="fail",
             output="hook failed",
             mode="active",
-            step_hint=1,
+            step_hint=5,
             now_ts=100.0,
         ),
     )
     assert (
         record_mutation_in_thrash_state(
             state,
-            step_hint=1 + MAX_THRASH_WINDOW_STEPS + 1,
+            step_hint=5 + MAX_THRASH_WINDOW_STEPS + 1,
             now_ts=110.0,
         )
         is False
@@ -288,11 +299,12 @@ def test_expired_window_does_not_arm_mutation() -> None:
     assert (
         record_mutation_in_thrash_state(
             state,
-            step_hint=2,
+            step_hint=6,
             now_ts=100.0 + MAX_THRASH_WINDOW_SECONDS + 1.0,
         )
         is False
     )
+    assert record_mutation_in_thrash_state(state, step_hint=3, now_ts=101.0) is False
 
 
 def test_telemetry_only_mode_suppresses_hint_but_emits_detected() -> None:
