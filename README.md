@@ -34,6 +34,7 @@ Code/Markdown reads never block; `cg-outline <path>` covers 21 exts (optional `t
 - Normalizes MCP calls across Antigravity (`mcp_<server>_<tool>`), Claude/Codex (`mcp__<server>__<tool>`), Cursor (`MCP:<tool>`), `call_mcp_tool`.
 - Loads verified packs from memory (`file_hashes` + `tree_sha256`) with Stage-2 scoped canonicalized fallbacks and `verify_security_policies_post_transform`.
 - **Repeat-Block & Edit-Loop Guard (`policies/repeat_deny.py`):** 2nd same-rule deny in 600 s warns to stop; optional `shell_edit_guard` skips `.gitignore`/scratch paths unless `Edit` failed.
+- **Hook-Thrash Guard (`policies/hook_thrash.py`):** 2nd post-edit commit/push hook rejection in 12 steps / 900 s emits a lossless `PostToolUse` hint and logs `hook_thrash_bounces` in `cg status`.
 - **Fail-Closed:** Claude `>= 2.1.295` `"onFailure": "block"`; Cursor `"failClosed": true` (`NATIVE_FAIL_CLOSED_DRIFT`); Antigravity `exit 2`; Codex `[features].hooks = true`.
 
 ### 3. Guardrailed Quiet CLI Rewrites (`PreToolUse`)
@@ -111,7 +112,7 @@ Optional (`CONTEXT_GUARD_CONFIG_PATH`). Absent = universal optimizers only; malf
 | Key | Default | Description |
 |---|---|---|
 | `"read_confirm_policy"` | `"strict"` | `"strict"`/`"bounded"` or per-harness dict. |
-| `"optimizers"` | `{"range_trim": "active", "auto_outline": "active", "cli_rewrites": "auto", "output_spool": "off", "subagent_model": "flash"}` | `active`/`shadow`/`off` (`cli_rewrites` `"auto"`/`"scoped"`/`"force"`, opt `shell_edit_guard`, `subagent_model` `"flash"`/`"flash_lite"`/`"off"`). |
+| `"optimizers"` | `{"range_trim": "active", "auto_outline": "active", "cli_rewrites": "auto", "output_spool": "off", "subagent_model": "flash", "hook_thrash_guidance": "active"}` | `active`/`shadow`/`off` (`cli_rewrites` `"auto"`/`"scoped"`/`"force"`, opt `shell_edit_guard`, `subagent_model` `"flash"`/`"flash_lite"`/`"off"`, `hook_thrash_guidance` `"active"`/`"telemetry_only"`/`"off"`). |
 | `"integrations"` | `{"atlassian_twg": "off", "cursor_spool_mcp": "off"}` | Opt-in adapters (`"active"`/`"off"`). |
 | `"spool"` | `{"isolation": "workspace", "max_spool_entry_bytes": 4194304}` | `"workspace"`/`"session"`/`"global"` isolation, byte cap. |
 | `"regret_window_steps"` | `2` | Regret window across steps. |

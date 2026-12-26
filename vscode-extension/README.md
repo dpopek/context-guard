@@ -44,6 +44,7 @@ This extension reads `telemetry/stats.json`, `token_usage.json`, `outcomes.json`
 - **Verified Policy API v1 (`PreToolUse`):** Evaluates external `policy_packs` pinned by `file_hashes` and `tree_sha256` in memory, with Pass-2 security checks and Stage-2 scoped fail-closed fallbacks.
 - **Two-Stage Auto-Compact Sensor & Preamble Attribution:** Tracks transcript steps (`O(delta)`) in Antigravity, resets caches on compaction, measures shell bytes, and splits CLI vs Desktop preamble overhead.
 - **Adaptive Governor (`policies/governor.py`):** Selects `active`/`shadow`/`passthrough` within attested harness capabilities, preserves security packs, and trips hysteresis breakers only on hard integrity failures.
+- **Hook-Thrash Guard (`PostToolUse`):** Emits `hook_thrash_guidance` hints and `hook_thrash_bounces` telemetry.
 
 ---
 

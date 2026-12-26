@@ -6,6 +6,7 @@ import os
 from typing import Any, Iterable, Mapping
 
 from hooks.state_store import filter_reads
+from policies.hook_thrash import HOOK_THRASH_STATE_KEY
 
 PENDING_READ_TTL_SECONDS = 3600.0
 MAX_PENDING_READS_PER_FILE = 32
@@ -170,6 +171,11 @@ def prune_state_on_rewind(state: dict[str, Any], current_step: int, inclusive: b
     for step_key in ("max_step_idx", "max_tool_step_idx"):
         if step_key in state and _int_or_zero(state.get(step_key)) > current_step:
             state[step_key] = current_step
+            mutated = True
+    if isinstance((thrash := state.get(HOOK_THRASH_STATE_KEY)), dict):
+        thrash_step = _int_or_zero(thrash.get("last_step"))
+        if current_step <= 0 or not keep_read(thrash_step):
+            state.pop(HOOK_THRASH_STATE_KEY, None)
             mutated = True
     if current_step == 0:
         if _pop_keys(state, _LEGACY_FALLBACK_KEYS):

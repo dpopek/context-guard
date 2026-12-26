@@ -23,7 +23,7 @@ from spool.spans import (
 
 SCHEMA_VERSION = OUTCOMES_SCHEMA_VERSION
 OUTCOMES = ("applied", "targeted_followup", "full_bypass", "shell_bypass")
-INTERVENTION_KINDS = OUTCOMES_KINDS = ("outline", "range_trim", "cli_rewrite", "outline_pull", "output_spool")
+INTERVENTION_KINDS = OUTCOMES_KINDS = ("outline", "range_trim", "cli_rewrite", "outline_pull", "output_spool", "hook_thrash")
 DEFAULT_OUTCOMES_PATH = resolve_plugin_root() / "telemetry" / "outcomes.json"
 _LEGACY_DIMS = {
     "targeted_followup": ("targeted", "unknown", "heuristic"),

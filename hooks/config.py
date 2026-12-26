@@ -13,6 +13,7 @@ from core.contracts import normalize_read_confirm_policy
 from core.platform_io import warn
 from integrations.antigravity_keepalive import DEFAULT_KEEPALIVE_CONFIG, parse_keepalive_config
 from integrations.claude_keepalive import DEFAULT_CLAUDE_KEEPALIVE_CONFIG, parse_claude_keepalive_config
+from policies.hook_thrash import HOOK_THRASH_MODES
 
 DEFAULT_USER_CONFIG_PATH = Path.home() / ".config" / "context-guard" / "config.json"
 KNOWN_HARNESSES = ("antigravity", "claude", "cursor", "codex")
@@ -155,6 +156,7 @@ def default_runtime_config() -> dict[str, Any]:
         "optimizers": {
             "range_trim": "active", "auto_outline": "active", "cli_rewrites": "auto",
             "output_spool": "off", "shell_edit_guard": "off", "subagent_model": "flash",
+            "hook_thrash_guidance": "active",
         },
         "integrations": {"atlassian_twg": "off", "cursor_spool_mcp": "off"},
         "spool": {"isolation": "workspace", "max_spool_entry_bytes": DEFAULT_MAX_SPOOL_ENTRY_BYTES},
@@ -194,6 +196,33 @@ def _parse_governor_config(raw_gov: Any) -> tuple[dict[str, Any] | None, str | N
     return gov_out, None
 
 
+_OPTIMIZER_MODE_SPECS: tuple[tuple[str, frozenset[str]], ...] = (
+    ("range_trim", OPTIMIZER_MODES),
+    ("auto_outline", OPTIMIZER_MODES),
+    ("output_spool", OPTIMIZER_MODES),
+    ("dynamic_tool_mutation", OPTIMIZER_MODES),
+    ("cli_rewrites", CLI_REWRITE_MODES),
+    ("shell_edit_guard", SHELL_EDIT_GUARD_MODES),
+    ("subagent_model", SUBAGENT_MODEL_MODES),
+    ("hook_thrash_guidance", HOOK_THRASH_MODES),
+)
+
+
+def _parse_optimizers_config(raw_opts: Any, default_opts: Mapping[str, Any]) -> tuple[dict[str, Any], str | None]:
+    opt_out = dict(default_opts)
+    if raw_opts is None:
+        return opt_out, None
+    if not isinstance(raw_opts, dict):
+        return opt_out, "invalid 'optimizers': expected object"
+    for key, allowed in _OPTIMIZER_MODE_SPECS:
+        if key in raw_opts:
+            val = raw_opts[key]
+            if not isinstance(val, str) or val not in allowed:
+                return opt_out, f"invalid 'optimizers.{key}'"
+            opt_out[key] = val
+    return opt_out, None
+
+
 def load_runtime_config(config_path: Path | None = None) -> dict[str, Any]:
     """Pure loader validating universal config.json schema without writing state or emitting warnings."""
     defaults = default_runtime_config()
@@ -208,32 +237,9 @@ def load_runtime_config(config_path: Path | None = None) -> dict[str, Any]:
     if read_policy is None:
         return {**defaults, "config_path": str(eff_path), "config_error": "invalid 'read_confirm_policy'"}
 
-    opt_out = dict(defaults["optimizers"])
-    raw_opts = raw.get("optimizers")
-    if raw_opts is not None:
-        if not isinstance(raw_opts, dict):
-            return {**defaults, "config_path": str(eff_path), "config_error": "invalid 'optimizers': expected object"}
-        for key in ("range_trim", "auto_outline", "output_spool", "dynamic_tool_mutation"):
-            if key in raw_opts:
-                val = raw_opts[key]
-                if not isinstance(val, str) or val not in OPTIMIZER_MODES:
-                    return {**defaults, "config_path": str(eff_path), "config_error": f"invalid 'optimizers.{key}'"}
-                opt_out[key] = val
-        if "cli_rewrites" in raw_opts:
-            cval = raw_opts["cli_rewrites"]
-            if not isinstance(cval, str) or cval not in CLI_REWRITE_MODES:
-                return {**defaults, "config_path": str(eff_path), "config_error": "invalid 'optimizers.cli_rewrites'"}
-            opt_out["cli_rewrites"] = cval
-        if "shell_edit_guard" in raw_opts:
-            sval = raw_opts["shell_edit_guard"]
-            if not isinstance(sval, str) or sval not in SHELL_EDIT_GUARD_MODES:
-                return {**defaults, "config_path": str(eff_path), "config_error": "invalid 'optimizers.shell_edit_guard'"}
-            opt_out["shell_edit_guard"] = sval
-        if "subagent_model" in raw_opts:
-            smval = raw_opts["subagent_model"]
-            if not isinstance(smval, str) or smval not in SUBAGENT_MODEL_MODES:
-                return {**defaults, "config_path": str(eff_path), "config_error": "invalid 'optimizers.subagent_model'"}
-            opt_out["subagent_model"] = smval
+    opt_out, opt_err = _parse_optimizers_config(raw.get("optimizers"), defaults["optimizers"])
+    if opt_err is not None:
+        return {**defaults, "config_path": str(eff_path), "config_error": opt_err}
 
     int_out = dict(defaults["integrations"])
     raw_ints = raw.get("integrations")
