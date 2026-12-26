@@ -6,7 +6,8 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and [Sem
 ## [Unreleased]
 
 ### Added
-- **Hook-thrash guard (`policies/hook_thrash.py`, `hooks/`):** PostToolUse state machine, telemetry, and lossless wire hints.
+- **Hook-thrash guard (`policies/hook_thrash.py`, `hooks/`):** PostToolUse state machine, `optimizers.hook_thrash_guidance`, and hints.
+- **Hook-thrash status (`services/status_service.py`):** Surface `hook_thrash_bounces` in `cg status` and `hook_thrash` outcomes.
 
 ## [5.12.1] - 2026-12-25
 

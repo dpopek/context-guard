@@ -13,6 +13,7 @@ from hooks import config as guard_config
 from hooks import harness_adapter, outcomes
 from hooks.post_tool_use import handle_post_tool_use
 from hooks.telemetry import load_telemetry_stats
+from services import outcomes_report, status_service
 from spool import store as spool_store
 from tests.helpers import read_outcomes_ledger
 from policies.hook_thrash import (
@@ -733,3 +734,29 @@ def test_telemetry_only_off_and_non_gate_shell_write_end_to_end(
     resp = handle_post_tool_use("claude", _claude_bash_fail('git commit -m "a"', "c2", 3, "pre-commit rejected again"), state_dir=sdir_sh, event_name="PostToolUseFailure")
     assert resp == {"hookSpecificOutput": {"hookEventName": "PostToolUse", "additionalContext": HOOK_THRASH_HINT}}
     assert load_telemetry_stats(sdir_sh / "telemetry_stats.json")["events"]["hook_thrash_bounces"] == 1
+
+
+def test_status_markdown_and_outcomes_surface_hook_thrash() -> None:
+    md_nonzero = status_service.render_markdown_report(
+        {"events": {"hook_thrash_bounces": 3}, "by_harness": {}}
+    )
+    assert "| Repeated Hook Rejection Loops (`hook_thrash_bounces`) | 3 |" in md_nonzero
+
+    md_zero = status_service.render_markdown_report(
+        {"events": {"hook_thrash_bounces": 0}, "by_harness": {}}
+    )
+    assert "hook_thrash_bounces" not in md_zero
+
+    outcomes_md = outcomes_report.render_outcomes_report(
+        {
+            "by_key": {
+                "claude|claude-sonnet|hook_thrash": {
+                    "total": 2,
+                    "recovery": {"targeted": 0, "full": 0},
+                    "regret": {"suspected": 0, "confirmed": 0},
+                }
+            }
+        }
+    )
+    assert "| claude | claude-sonnet | hook_thrash | 2 |" in outcomes_md
+

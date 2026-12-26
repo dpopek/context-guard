@@ -219,6 +219,7 @@ def render_markdown_report(stats: dict[str, Any]) -> str:
     ]
     for legacy_key, label in (
         ("outputs_spooled", "Oversized Outputs Spooled (`outputs_spooled`)"),
+        ("hook_thrash_bounces", "Repeated Hook Rejection Loops (`hook_thrash_bounces`)"),
         ("wide_followup_blocks", "Historical Wide Follow-Up Reads Blocked (`wide_followup_blocks`)"),
         ("multi_file_blocks", "Historical Multi-File Batch Reads Blocked (`multi_file_blocks`)"),
         ("rereads_blocked", "Historical Duplicate Re-Reads Blocked (`rereads_blocked`)"),
