@@ -298,3 +298,21 @@ def format_post_tool_spool_response(harness: str, decision: SpoolDecision | None
     if isinstance(out, Mapping): return {"updated_mcp_tool_output": dict(out)}
     if isinstance(out, str): return {"updated_mcp_tool_output": {"content": [{"type": "text", "text": out}]}}
     return {}
+
+
+def attach_post_tool_hint(
+    harness: str, base_response: dict[str, Any], hint: str | None, *, raw_output: str | None,
+) -> dict[str, Any]:
+    """Attach a lossless PostToolUse hint without discarding existing spool output or stderr."""
+    if not hint:
+        return base_response
+    if harness == "claude":
+        existing = base_response.get("hookSpecificOutput")
+        hso = dict(existing) if isinstance(existing, Mapping) else {}
+        return {**base_response, "hookSpecificOutput": {"hookEventName": "PostToolUse", **hso, "additionalContext": hint}}
+    if harness == "antigravity":
+        if isinstance((prev := base_response.get("overwriteResult")), str) and prev:
+            return {**base_response, "overwriteResult": f"{prev}\n\n{hint}"}
+        if isinstance(raw_output, str) and raw_output != "":
+            return {**base_response, "overwriteResult": f"{raw_output}\n\n{hint}"}
+    return base_response

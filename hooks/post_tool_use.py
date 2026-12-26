@@ -23,6 +23,9 @@ from hooks.telemetry import (record_credit_reversal, record_shell_output,  # noq
 from integrations.antigravity import parse_antigravity_shell_result  # noqa: E402 -- sys.path setup precedes local imports
 from policies.api import PolicyPostContext  # noqa: E402 -- sys.path setup precedes local imports
 from policies.governor import apply_runtime_governor  # noqa: E402 -- sys.path setup precedes local imports
+from policies.hook_thrash import (  # noqa: E402 -- sys.path setup precedes local imports
+    HookThrashTransition, ShellThrashEvent, advance_shell_thrash_state, is_gate_hook_command, record_mutation_in_thrash_state,
+)
 from policies.repeat_deny import is_shell_edit_bypass_target  # noqa: E402 -- sys.path setup precedes local imports
 from spool import receipts as spool_receipts, spans as spool_spans, store as spool_store  # noqa: E402 -- sys.path setup precedes local imports
 
@@ -238,6 +241,7 @@ class _PostCtx:
     out_p: Path | None
     ws_roots: tuple[str, ...]
     step_hint: int
+    thrash_mode: str = "active"
 
 def _apply_read_confirmation(ctx: _PostCtx, payload: dict[str, Any], cfg: dict[str, Any], *, eff_event: str) -> list[tuple[str, str, int, tuple[tuple[int, int], ...]]]:
     if not state_store.state_file_in(ctx.sdir).is_file(): return []
@@ -386,7 +390,8 @@ def _apply_shell_post_telemetry(ctx: _PostCtx, item: dict[str, Any], sc: ShellCa
                 if cli_d: txn.dirty = True
             if w_targets:
                 tracked_set, edit_cands, wr_d = _track_shell_writes_locked(txn.state, w_targets, ctx.step_hint)
-                if wr_d: txn.dirty = True
+                th_d = ctx.thrash_mode != "off" and not is_gate_hook_command(sc.command) and record_mutation_in_thrash_state(txn.state, step_hint=ctx.step_hint, now_ts=time.time())
+                if wr_d or th_d: txn.dirty = True
     if popped is not None and sc.outcome != "fail" and sc.output is not None:
         cap, actual_b = shell_parser.CLI_REWRITE_HEADER_CAPS.get(str(popped.get("rule") or ""), 0), len(sc.output.encode("utf-8", errors="ignore"))
         if (saved_b := min(cap, max(0, actual_b))) > 0:
@@ -420,6 +425,40 @@ def _process_post_item(ctx: _PostCtx, item: dict[str, Any], ev: str, eff_spool_d
         _apply_shell_post_telemetry(ctx, item, sc, has_pending_cli=has_pending_cli)
     return False, []
 
+def _emit_hook_thrash_telemetry(ctx: _PostCtx, payload: dict[str, Any], state_mod: str, tr: HookThrashTransition) -> None:
+    tr_path = payload.get("transcript_path") or payload.get("transcriptPath")
+    mod = state_mod if state_mod and state_mod != "unknown" else (
+        model_identity.detect_model(ctx.harness, ctx.sess_id, tr_path if isinstance(tr_path, str) else None, state_dir=ctx.sdir) or "unknown"
+    )
+    if tr.emit_detected:
+        cid = _extract_item_call_id(payload)
+        record_telemetry_event(ctx.harness, "hook_thrash_bounces", 0, 0, stats_path=ctx.sp, event_id=cid or None)
+        dispatch_direct_outcome(record_direct_outcome, ctx.harness, mod, "hook_thrash", "applied", ctx.out_p,
+                                session_id=ctx.outcomes_sess_id, step_idx=ctx.step_hint, call_id=cid or None)
+    if tr.emit_resolved:
+        record_direct_outcome(ctx.harness, mod, "hook_thrash", "", ctx.out_p,
+                              increment_total=False, recovery="targeted", regret="none", evidence="observed")
+
+def _apply_hook_thrash(
+    ctx: _PostCtx, payload: dict[str, Any], call: ShellCall | None, *, had_mutation: bool, is_failure_event: bool,
+) -> str | None:
+    if ctx.thrash_mode == "off": return None
+    now_ts = time.time()
+    if had_mutation and state_store.state_file_in(ctx.sdir).is_file():
+        with state_store.locked_state(ctx.sdir) as txn:
+            if record_mutation_in_thrash_state(txn.state, step_hint=ctx.step_hint, now_ts=now_ts): txn.dirty = True
+    if call is None or not is_gate_hook_command(call.command): return None
+    raw_r = payload["result"] if payload.get("result") is not None else (payload.get("tool_response") or payload.get("toolResponse"))
+    is_fail = is_failure_event or call.outcome == "fail" or _is_payload_error(payload, raw_r)
+    ev_obj = ShellThrashEvent(call.command, "fail" if is_fail else "ok", call.output, ctx.thrash_mode, ctx.step_hint, now_ts)
+    with state_store.locked_state(ctx.sdir) as txn:
+        tr = advance_shell_thrash_state(txn.state, ev_obj)
+        if tr.dirty: txn.dirty = True
+        state_mod = str(txn.state.get("model") or "")
+    if tr.emit_detected or tr.emit_resolved:
+        _emit_hook_thrash_telemetry(ctx, payload, state_mod, tr)
+    return tr.hint
+
 def _warn_hook_error(exc: BaseException, context: str) -> None:
     state_store.run_telemetry_safely(lambda: warn(f"shell output hook failed: {type(exc).__name__}"), context=context)
 
@@ -430,6 +469,7 @@ def handle_post_tool_use(harness: str, payload: dict[str, Any], stats_path: Path
         t0 = time.perf_counter()
         sp = stats_path or ((Path(state_dir) / "telemetry_stats.json") if state_dir else None)
         ev = str(event_name or payload.get("hook_event_name") or payload.get("event") or "PostToolUse")
+        call: ShellCall | None = None
         if ev in ("PostToolUse", "PostToolUseFailure") and (call := normalise_payload(harness, payload)):
             record_shell_output(harness, classify_family(call.command), measure(call.output, harness) if call.output is not None else None, call.outcome, sp)
         cfg = apply_runtime_governor(config.load_runtime_config(), harness, state_dir=(sd_str := str(state_dir) if state_dir is not None else None), payload=payload)
@@ -455,7 +495,8 @@ def handle_post_tool_use(harness: str, payload: dict[str, Any], stats_path: Path
         items = batch_items if ev == "PostToolBatch" else ([payload] if ev in ("PostToolUse", "PostToolUseFailure") else [])
         raw_s = payload.get("stepIdx")
         step_hint = raw_s if isinstance(raw_s, int) and not isinstance(raw_s, bool) and raw_s > 0 else max(1, int(snap.get("auto_step_seq") or 0))
-        ctx = _PostCtx(harness, sess_id, outcomes_sess_id, sdir, sp, sh_path, out_p, ws_roots, step_hint)
+        ctx = _PostCtx(harness, sess_id, outcomes_sess_id, sdir, sp, sh_path, out_p, ws_roots, step_hint,
+                       thrash_mode=str((cfg.get("optimizers") or {}).get("hook_thrash_guidance") or "active"))
         has_pending_cli, mut_paths, had_mutation = bool(snap.get("pending_cli_rewrites")), [], False
         for item in items:
             m_ok, m_res = _process_post_item(ctx, item, ev, eff_spool_dir, has_pending_cli=has_pending_cli)
@@ -476,9 +517,10 @@ def handle_post_tool_use(harness: str, payload: dict[str, Any], stats_path: Path
             open_outcome_window(harness, mod_rt, "range_trim", outcomes_sess_id, canon_rt, p_step, regret_window_steps=reg_win, ledger_path=out_p,
                                 meta={"trimmed_start": spans[0][0], "trimmed_end": spans[0][1], **({"trimmed_spans": [[s, e] for s, e in spans]} if len(spans) > 1 else {})})
         if had_mutation: reconcile_mutation_windows(outcomes_sess_id, mut_paths, ledger_path=out_p)
+        thrash_hint = _apply_hook_thrash(ctx, payload, call, had_mutation=had_mutation, is_failure_event=(ev == "PostToolUseFailure"))
         if any(isinstance(p, dict) and p.get("enabled", True) for p in (cfg.get("policy_packs") or ())):
             for h_item in (batch_items if ev == "PostToolBatch" else [payload]): _run_post_hook_for_item(harness, h_item, cfg, sdir, is_failure=(ev == "PostToolUseFailure"))
-        return spool_resp
+        return harness_adapter.attach_post_tool_hint(harness, spool_resp, thrash_hint, raw_output=(call.output if call is not None else None))
     except Exception as exc:  # noqa: BLE001 - hook must never fail tool execution
         _warn_hook_error(exc, "post_tool_use")
         return {}

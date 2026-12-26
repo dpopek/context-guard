@@ -20,7 +20,7 @@ def test_constants_and_ledger_path_helper(tmp_path: Path) -> None:
     assert not hasattr(outcomes, "WINDOW_STEPS")
     assert not hasattr(outcomes, "COVERAGE_THRESHOLD")
     assert outcomes.OUTCOMES_KINDS == outcomes.INTERVENTION_KINDS
-    assert set(outcomes.OUTCOMES_KINDS) == {"outline", "range_trim", "cli_rewrite", "outline_pull", "output_spool"}
+    assert set(outcomes.OUTCOMES_KINDS) == {"outline", "range_trim", "cli_rewrite", "outline_pull", "output_spool", "hook_thrash"}
     assert outcomes.ledger_path_for(None) is None
     assert outcomes.ledger_path_for("") is None
     assert outcomes.ledger_path_for(str(tmp_path)) == tmp_path / "outcomes.json"
