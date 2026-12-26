@@ -21,6 +21,7 @@ Production code is an 8-layer acyclic import DAG: `core` -> `policies` -> `spool
 |---|---|
 | `policies/api.py` | `POLICY_API_VERSION = 1`, `CORE_SCHEMA_VERSIONS`, contracts. |
 | `policies/governor.py` | Governor modes, ceilings, persisted gate, breakers. |
+| `policies/hook_thrash.py` | Domain-agnostic PostToolUse commit/push hook-thrash state machine. |
 | `policies/loader.py` | Verified pack loader (`file_hashes`, `tree_sha256`). |
 | `policies/repeat_deny.py` | Session-scoped repeat-deny escalation note (fail-open). |
 

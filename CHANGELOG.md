@@ -5,6 +5,9 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and [Sem
 
 ## [Unreleased]
 
+### Added
+- **Hook-thrash policy (`policies/hook_thrash.py`):** Domain-agnostic PostToolUse state machine for repeated gate rejections.
+
 ## [5.12.1] - 2026-12-25
 
 ### Added
